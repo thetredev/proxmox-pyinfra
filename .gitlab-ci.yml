@@ -1,0 +1,10 @@
+variables:
+  UV_LINK_MODE: copy
+
+
+test:
+  stage: test
+  image: astral/uv:python3.15-alpine3.23
+  script:
+    - uv run pytest
+  coverage: '/TOTAL.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
