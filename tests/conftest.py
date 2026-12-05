@@ -1,8 +1,16 @@
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from proxmox import pve
+
+
+@pytest.fixture(autouse=True)
+def isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Run every test in an empty directory so no real ``.env`` is picked up."""
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
 
 
 class FakeVersionEndpoint:

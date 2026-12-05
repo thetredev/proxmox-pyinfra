@@ -11,6 +11,22 @@ def test_version_prints_pve_version(pve_env, fake_proxmox_api, capsys):
     assert capsys.readouterr().out == "8.2.4\n"
 
 
+def test_version_reads_credentials_from_dotenv(isolated_cwd, fake_proxmox_api, monkeypatch, capsys):
+    for name in ("PROXMOX_HOST", "PROXMOX_USER", "PROXMOX_TOKEN_NAME", "PROXMOX_TOKEN_VALUE"):
+        monkeypatch.delenv(name, raising=False)
+    (isolated_cwd / ".env").write_text(
+        "PROXMOX_HOST=pve.example.invalid\n"
+        "PROXMOX_USER=root@pam\n"
+        "PROXMOX_TOKEN_NAME=proxmox-cli\n"
+        "PROXMOX_TOKEN_VALUE=from-dotenv\n"
+    )
+
+    assert cli.main(["version"]) == 0
+
+    assert capsys.readouterr().out == "8.2.4\n"
+    assert fake_proxmox_api.instances[0].kwargs["token_value"] == "from-dotenv"
+
+
 def test_version_uses_env_credentials(pve_env, fake_proxmox_api):
     cli.main(["version"])
 

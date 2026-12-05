@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from proxmox.config import ConfigError, PveConfig
@@ -62,9 +64,133 @@ def test_verify_ssl_rejects_unknown_value():
         PveConfig.from_env({**VALID_ENV, "PROXMOX_VERIFY_SSL": "maybe"})
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "pve.example.invalid",
+        "pve.example.invalid:8006",
+        "https://pve.example.invalid",
+        "https://pve.example.invalid/",
+        "HTTPS://pve.example.invalid:8006",
+        "  https://pve.example.invalid  ",
+    ],
+)
+def test_host_accepts_bare_host_or_https_url(raw):
+    config = PveConfig.from_env({**VALID_ENV, "PROXMOX_HOST": raw})
+
+    assert config.host in ("pve.example.invalid", "pve.example.invalid:8006")
+    assert "://" not in config.host
+
+
+def test_host_strips_https_scheme_and_keeps_port():
+    config = PveConfig.from_env({**VALID_ENV, "PROXMOX_HOST": "https://pve.example.invalid:8006/"})
+
+    assert config.host == "pve.example.invalid:8006"
+
+
+@pytest.mark.parametrize("raw", ["http://pve.example.invalid", "ftp://pve.example.invalid"])
+def test_host_rejects_non_https_scheme(raw):
+    with pytest.raises(ConfigError, match="https://"):
+        PveConfig.from_env({**VALID_ENV, "PROXMOX_HOST": raw})
+
+
+@pytest.mark.parametrize("raw", ["https://", "https://pve.example.invalid/api2/json", "/"])
+def test_host_rejects_empty_or_path(raw):
+    with pytest.raises(ConfigError, match="PROXMOX_HOST"):
+        PveConfig.from_env({**VALID_ENV, "PROXMOX_HOST": raw})
+
+
 def test_from_env_defaults_to_os_environ(monkeypatch):
     for name, value in VALID_ENV.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("PROXMOX_VERIFY_SSL", raising=False)
 
     assert PveConfig.from_env().host == "pve.example.invalid"
+
+
+def write_env_file(directory: Path, content: str) -> Path:
+    path = directory / ".env"
+    path.write_text(content)
+    return path
+
+
+def test_from_env_reads_dotenv_in_cwd(isolated_cwd):
+    write_env_file(isolated_cwd, "\n".join(f"{k}={v}" for k, v in VALID_ENV.items()))
+
+    config = PveConfig.from_env({})
+
+    assert config.host == "pve.example.invalid"
+    assert config.token_value == "secret"
+
+
+def test_from_env_reads_explicit_env_file(tmp_path):
+    env_file = write_env_file(tmp_path, "\n".join(f"{k}={v}" for k, v in VALID_ENV.items()))
+
+    config = PveConfig.from_env({}, env_file=env_file)
+
+    assert config.token_name == "proxmox-cli"
+
+
+def test_from_env_works_without_dotenv(isolated_cwd):
+    assert not (isolated_cwd / ".env").exists()
+
+    with pytest.raises(ConfigError, match="missing required"):
+        PveConfig.from_env({})
+
+
+def test_dotenv_overrides_environment(isolated_cwd):
+    write_env_file(isolated_cwd, "PROXMOX_HOST=from-file.invalid\n")
+
+    config = PveConfig.from_env({**VALID_ENV, "PROXMOX_HOST": "from-env.invalid"})
+
+    assert config.host == "from-file.invalid"
+
+
+def test_dotenv_overrides_os_environ(isolated_cwd, monkeypatch):
+    write_env_file(isolated_cwd, "PROXMOX_TOKEN_VALUE=from-file\n")
+    monkeypatch.setenv("PROXMOX_TOKEN_VALUE", "from-shell")
+    monkeypatch.setenv("PROXMOX_HOST", "pve.example.invalid")
+    monkeypatch.setenv("PROXMOX_USER", "root@pam")
+    monkeypatch.setenv("PROXMOX_TOKEN_NAME", "proxmox-cli")
+
+    assert PveConfig.from_env().token_value == "from-file"
+
+
+def test_dotenv_fills_gaps_left_by_environment(isolated_cwd):
+    write_env_file(isolated_cwd, "PROXMOX_HOST=from-file.invalid\n")
+    environ = {k: v for k, v in VALID_ENV.items() if k != "PROXMOX_HOST"}
+
+    config = PveConfig.from_env(environ)
+
+    assert config.host == "from-file.invalid"
+
+
+def test_empty_environment_value_does_not_hide_dotenv(isolated_cwd):
+    write_env_file(isolated_cwd, "PROXMOX_HOST=from-file.invalid\n")
+
+    config = PveConfig.from_env({**VALID_ENV, "PROXMOX_HOST": ""})
+
+    assert config.host == "from-file.invalid"
+
+
+def test_empty_dotenv_value_does_not_hide_environment(isolated_cwd):
+    write_env_file(isolated_cwd, "PROXMOX_HOST=\n")
+
+    config = PveConfig.from_env(VALID_ENV)
+
+    assert config.host == "pve.example.invalid"
+
+
+def test_empty_dotenv_value_is_missing(isolated_cwd):
+    write_env_file(isolated_cwd, "PROXMOX_HOST=\n")
+
+    with pytest.raises(ConfigError, match="PROXMOX_HOST"):
+        PveConfig.from_env({k: v for k, v in VALID_ENV.items() if k != "PROXMOX_HOST"})
+
+
+def test_verify_ssl_can_be_set_in_dotenv(isolated_cwd):
+    write_env_file(isolated_cwd, "PROXMOX_VERIFY_SSL=off\n")
+
+    config = PveConfig.from_env(VALID_ENV)
+
+    assert config.verify_ssl is False

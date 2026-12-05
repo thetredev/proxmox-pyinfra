@@ -3,6 +3,11 @@
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import dotenv_values
+
+DEFAULT_ENV_FILE = Path(".env")
 
 ENV_HOST = "PROXMOX_HOST"
 ENV_USER = "PROXMOX_USER"
@@ -31,29 +36,67 @@ class PveConfig:
     verify_ssl: bool = True
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | None = None) -> "PveConfig":
-        """Build the configuration from environment variables.
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+        env_file: Path | None = DEFAULT_ENV_FILE,
+    ) -> "PveConfig":
+        """Build the configuration from environment variables and an optional .env file.
 
         Required: PROXMOX_HOST, PROXMOX_USER, PROXMOX_TOKEN_NAME, PROXMOX_TOKEN_VALUE.
         Optional: PROXMOX_VERIFY_SSL (default: true).
+
+        Values come from ``environ`` (default: ``os.environ``) and ``env_file``
+        (if it exists). Variables in ``env_file`` always take precedence over
+        ``environ``. Empty values are treated as unset at both layers.
 
         Raises:
             ConfigError: if a required variable is missing or empty, or if
                 PROXMOX_VERIFY_SSL is not a recognised boolean.
         """
-        env = os.environ if environ is None else environ
+        env = _merge_sources(os.environ if environ is None else environ, env_file)
 
         missing = [name for name in REQUIRED_ENV_VARS if not env.get(name)]
         if missing:
             raise ConfigError(f"missing required environment variables: {', '.join(missing)}")
 
         return cls(
-            host=env[ENV_HOST],
+            host=_normalize_host(env[ENV_HOST]),
             user=env[ENV_USER],
             token_name=env[ENV_TOKEN_NAME],
             token_value=env[ENV_TOKEN_VALUE],
             verify_ssl=_parse_bool(env.get(ENV_VERIFY_SSL, "true"), ENV_VERIFY_SSL),
         )
+
+
+def _merge_sources(environ: Mapping[str, str], env_file: Path | None) -> dict[str, str]:
+    """Overlay the ``.env`` file on top of ``environ``; empty values are dropped.
+
+    The file always wins over ``environ`` for any key it sets to a non-empty value.
+    """
+    merged: dict[str, str] = {key: value for key, value in environ.items() if value}
+    if env_file is not None and env_file.is_file():
+        merged.update({key: value for key, value in dotenv_values(env_file).items() if value})
+    return merged
+
+
+def _normalize_host(value: str) -> str:
+    """Return ``host`` or ``host:port`` for ``PROXMOX_HOST``.
+
+    Accepts a bare host (``pve.example.invalid``), a host with port, or an
+    ``https://`` URL, which is reduced to the same form. The PVE API is only
+    reachable over HTTPS through proxmoxer, so ``http://`` is rejected.
+    """
+    host = value.strip()
+    if "://" in host:
+        scheme, _, rest = host.partition("://")
+        if scheme.lower() != "https":
+            raise ConfigError(f"{ENV_HOST} must use https:// (or no scheme), got {value!r}")
+        host = rest
+    host = host.rstrip("/")
+    if not host or "/" in host:
+        raise ConfigError(f"{ENV_HOST} must be a host name or https:// URL, got {value!r}")
+    return host
 
 
 def _parse_bool(value: str, name: str) -> bool:
