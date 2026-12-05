@@ -4,7 +4,10 @@ version = "0.1.0"
 description = "CLI tool to configure my PVE node"
 readme = "README.md"
 requires-python = ">=3.15"
-dependencies = []
+dependencies = [
+    "proxmoxer>=2.3.0",
+    "requests>=2.34.2",
+]
 
 [project.scripts]
 proxmox = "proxmox.cli:main"
