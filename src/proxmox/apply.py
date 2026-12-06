@@ -20,7 +20,7 @@ import requests
 from proxmoxer import ResourceException
 
 from proxmox.ct_model import diff_config, manages_lxc
-from proxmox.ct_raw import RAW_KEYS, replace_raw_options
+from proxmox.ct_raw import DEVICES_KEY, RAW_KEYS, is_device_entry, replace_devices, replace_raw_options
 from proxmox.ct_validation import is_cgroup_device_rule
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import Confirm, plan_desired
@@ -278,11 +278,14 @@ def _validate_raw_step(step: Step, path: str) -> None:
     """An edit over SSH only sets the managed lxc.* options, to rules LXC accepts."""
     if step.path != path:
         raise ApplyError(f"refusing step with an unexpected path: {step.path!r}")
-    allowed = set(RAW_KEYS.values())
+    allowed = {*RAW_KEYS.values(), DEVICES_KEY}
     for key, rules in step.params.items():
         if key not in allowed:
             raise ApplyError(f"refusing to set the raw LXC option {key!r}")
-        if not isinstance(rules, list) or not all(is_cgroup_device_rule(rule) for rule in rules):
+        if key == DEVICES_KEY:
+            if not isinstance(rules, list) or not all(is_device_entry(rule) for rule in rules):
+                raise ApplyError(f"refusing step: devices must be a list of /dev/... entries, got {rules!r}")
+        elif not isinstance(rules, list) or not all(is_cgroup_device_rule(rule) for rule in rules):
             raise ApplyError(f"refusing step: {key} must be a list of device rules, got {rules!r}")
 
 
@@ -291,7 +294,13 @@ def _run_raw(shell: NodeShell | None, step: Step, node: str | None, vmid: int) -
         raise ApplyError("raw LXC options are written over SSH, but no SSH login is configured")
     try:
         before = shell.read_ct_config(str(node), vmid)
-        shell.write_ct_config(str(node), vmid, before, replace_raw_options(before, step.params))
+        text = before
+        if DEVICES_KEY in step.params:
+            text = replace_devices(text, step.params[DEVICES_KEY])
+        options = {key: rules for key, rules in step.params.items() if key != DEVICES_KEY}
+        if options:
+            text = replace_raw_options(text, options)
+        shell.write_ct_config(str(node), vmid, before, text)
     except ShellError as exc:
         raise ApplyError(str(exc)) from exc
 

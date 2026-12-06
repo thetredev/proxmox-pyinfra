@@ -7,6 +7,8 @@ from proxmox.ct_raw import (
     lxc_from_conf,
     raw_options,
     raw_params,
+    is_device_entry,
+    replace_devices,
     replace_raw_options,
 )
 
@@ -127,3 +129,56 @@ def test_an_empty_file_can_be_filled():
 def test_other_raw_options_cannot_be_replaced():
     with pytest.raises(ValueError, match="not a managed raw LXC option: lxc.apparmor.profile"):
         replace_raw_options("", {"lxc.apparmor.profile": ["unconfined"]})
+
+
+# --- devices ---------------------------------------------------------------------------
+
+DEVICES_CONF = "arch: amd64\ndev0: /dev/net/tun\ndev2: /dev/fuse,gid=100\nhostname: x\n\n[snap]\ndev0: /dev/old\n"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["/dev/net/tun", "/dev/fuse,deny-write=1", "/dev/x,deny-write=0,gid=100,mode=0660,uid=0", "/dev/dri/card0,mode=02660"],
+)
+def test_device_entries_that_are_accepted(entry):
+    assert is_device_entry(entry)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["", "/etc/passwd", "/dev", "/dev/", "/dev/../etc", "/dev/a b", "/dev/a,", "/dev/a,uid=x", "/dev/a,mode=660",
+     "/dev/a,evil=1", "/dev/a;b", "/dev/a\nb", 5, None, ["/dev/a"]],
+)
+def test_device_entries_that_are_refused(entry):
+    assert not is_device_entry(entry)
+
+
+def test_devices_keep_their_slots_and_new_ones_take_the_lowest_free_one():
+    new = replace_devices(DEVICES_CONF, ["/dev/fuse,gid=100", "/dev/dri/card0", "/dev/net/tun"])
+
+    main, _, snapshot = new.partition("\n[snap]\n")
+    assert main.splitlines() == [
+        "arch: amd64",
+        "hostname: x",
+        "dev0: /dev/net/tun",
+        "dev1: /dev/dri/card0",
+        "dev2: /dev/fuse,gid=100",
+    ]
+    assert snapshot == "dev0: /dev/old\n"
+
+
+def test_devices_are_removed_and_options_updated():
+    new = replace_devices(DEVICES_CONF, ["/dev/fuse,gid=5"])
+
+    assert "dev0:" not in new.split("[snap]")[0] and "dev2: /dev/fuse,gid=5\n" in new
+
+
+def test_no_devices_removes_every_device_line_of_the_main_section():
+    new = replace_devices(DEVICES_CONF, [])
+
+    assert new == "arch: amd64\nhostname: x\n\n[snap]\ndev0: /dev/old\n"
+
+
+def test_devices_are_written_into_an_empty_file():
+    assert replace_devices("", ["/dev/a", "/dev/b"]) == "dev0: /dev/a\ndev1: /dev/b\n"
+    assert replace_devices("", []) == ""

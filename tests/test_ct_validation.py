@@ -2327,3 +2327,8 @@ def test_lxc_and_cgroup2_allow_only_one_block():
 def test_lxc_and_cgroup2_must_be_blocks(value):
     assert_invalid(lambda c: c.update(lxc=value), "lxc must be a block")
     assert_invalid(lambda c: c["lxc"][0].update(cgroup2=value), "cgroup2 must be a block")
+
+
+@pytest.mark.parametrize("path", ["/dev/a;b", "/dev/a=b", "/dev/a$b", "/dev/a'b", "/dev/ä"])
+def test_device_paths_must_be_ones_that_can_be_written_into_the_config_file(path):
+    assert_invalid(lambda c: c.update(devices=[path]), "devices: expected a path like /dev/net/tun")

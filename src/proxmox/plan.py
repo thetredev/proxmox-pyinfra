@@ -26,6 +26,13 @@ from proxmox.plan_model import (
 Confirm = Callable[[Guest], bool]
 
 
+_DEVICES_NEED_SSH = (
+    "the configuration sets devices, which only root@pam may set through the API (an API token "
+    "never may), so they are written over SSH: set PROXMOX_SSH_PUBKEY to the path of your "
+    "public SSH key (see configs/ct.hcl)"
+)
+
+
 class PlanError(Exception):
     """The plan cannot be made (an ambiguous target, a missing node, an unconfirmed CT, ...)."""
 
@@ -123,6 +130,8 @@ def _plan_create(
     desired: dict[str, Any], reader: PveReader, guests: list[Guest], common: dict[str, Any]
 ) -> Plan:
     _require_creatable(desired)
+    if reader.shell is None and desired.get("devices"):
+        raise PlanError(_DEVICES_NEED_SSH)
     if reader.shell is None and any(rules for body in desired.get("lxc", {}).values() for rules in body.values()):
         raise PlanError(
             "the configuration sets raw LXC options, which are written over SSH: set "
@@ -137,7 +146,7 @@ def _plan_create(
     ]
     changes = diff_config(desired, {}, existing=False)
     checks = run_checks(desired, {}, changes, Probe(reader, node), create=True)
-    checks += _ssh_checks(desired, reader)
+    checks += _ssh_checks(desired, reader, devices=bool(desired.get("devices")))
     return Plan(
         action=ACTION_CREATE,
         node=node,
@@ -169,8 +178,11 @@ def _plan_update(
     }
     changes = diff_config(comparable, current.canonical, existing=True)
     _require_new_volumes(desired, changes)
+    devices_change = any(change.path.startswith("device[") for change in changes)
+    if devices_change and reader.shell is None:
+        raise PlanError(_DEVICES_NEED_SSH)
     checks = run_checks(desired, current.canonical, changes, Probe(reader, target.node), create=False)
-    checks += _ssh_checks(desired, reader)
+    checks += _ssh_checks(desired, reader, devices=devices_change)
 
     steps = update_steps(
         target.node,
@@ -228,9 +240,9 @@ def _require_new_volumes(desired: Mapping[str, Any], changes: list[Change]) -> N
         raise PlanError(f"a new mount point needs a volume; the configuration must set: {', '.join(missing)}")
 
 
-def _ssh_checks(desired: Mapping[str, Any], reader: PveReader) -> list[Check]:
+def _ssh_checks(desired: Mapping[str, Any], reader: PveReader, *, devices: bool) -> list[Check]:
     """Whether the node can be reached over SSH, if the configuration needs that."""
-    if not manages_lxc(desired):
+    if not (manages_lxc(desired) or devices):
         return []
     if reader.shell is None:
         detail = "not compared: raw LXC options are read over SSH, but PROXMOX_SSH_PUBKEY is not set"

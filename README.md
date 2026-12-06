@@ -1,23 +1,14 @@
-# proxmox - CLI tool to configure my PVE node
+# proxmox - CLI tool to configure Proxmox CTs and VMs
 
 ... using [pyinfra](https://github.com/pyinfra-dev/pyinfra) and [proxmoxer](https://github.com/proxmoxer/proxmoxer).
 
-Written in Python, of course.
+Think of [Terraform](https://developer.hashicorp.com/terraform), but specific to Proxmox. Written in Python, of course.
 
-## CLI commands
+## CT and VM definitions via HCL2
 
-| Command | Description |
-| --- | --- |
-| `proxmox version` | Print the currently running PVE version. |
-| `proxmox ct <config file> --json` | Only parse and validate `<config file>` and print it as JSON. Does not talk to PVE. |
-| `proxmox ct <config file> --yes` | Answer yes when asked whether an existing CT with the same hostname is the one meant (needed when there is no terminal). Set `vmid` in the config file to name the CT explicitly. |
-| `proxmox ct <config file>` | Read `<config file>` (HCL2 format) and check against the PVE API for changes. Print the diff. Always a dry run: it only reads. Exit status 1 if a check failed. |
-| `proxmox ct <config file> --store <output plan file>` | Same as above but store a plan file to disk instead of printing it. A plan that cannot be applied (a failed check) is printed instead and not stored. |
-| `proxmox ct --apply <plan file>` | Apply a stored plan. Like `git push`, it does nothing if the node changed since the plan was made. Waits for Proxmox tasks, stops at the first failing step and then checks that the CT matches the configuration. |
-| `proxmox ct --apply <plan file> --force` | Apply even though the node changed: the stored configuration is planned again against the node as it is now and that plan is applied (like `git push -f`). Never creates a CT over an ID that is already in use. |
-| `proxmox ct <config file> --store - \| proxmox ct --apply -` | Plan and apply in one go, nothing written to disk (like `--store -` piped into `--apply -`). Shows the plan, then applies it; a plan with a failed check is not applied. `-` is standard output (the binary plan; all messages go to standard error) / standard input. E.g. `proxmox ct app.hcl --store - \| proxmox ct --apply -`. |
-| `proxmox ct <config file> --apply` | Same as the `--store - \| --apply -` combo above. |
+See [tests/ct/minimal.hcl](tests/ct/minimal.hcl) for a minimal example.
 
+See [configs/ct.hcl](configs/ct.hcl) for documentation of all avalable options. Read this one carefully.
 
 ## Configuration
 
@@ -25,14 +16,216 @@ The PVE API login is read from the environment or from a `.env` file in the work
 (the file wins): `PROXMOX_HOST`, `PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`, and
 optionally `PROXMOX_VERIFY_SSL`.
 
-The raw `lxc { }` block of a CT definition (`lxc.*` lines such as `lxc.cgroup2.devices.allow`)
-cannot be set through the API, so it is read and written over SSH, with proxmoxer's
-`ssh_paramiko` session:
+Two things cannot be done with an API token, so they are read and written over SSH, with
+proxmoxer's `ssh_paramiko` session:
+
+- the raw `lxc { }` block of a CT definition (`lxc.*` lines such as `lxc.cgroup2.devices.allow`),
+  which the API cannot set at all;
+- device passthrough (`devices` and `device "<path>" { }`), which Proxmox only allows for the user
+  `root@pam` itself ("configuring device passthrough is only allowed for root@pam"), never for an
+  API token, even one of `root@pam`. The `devN` lines of the CT's config file are written instead.
 
 | Variable | Description |
 | --- | --- |
-| `PROXMOX_SSH_PUBKEY` | Path to your public SSH key file. The matching private key must be in your SSH agent. Optional: without it the `lxc` block of an existing CT is left out of the comparison (the plan shows `[unchecked] lxc`). Needed to create a CT with raw rules and to change them. |
+| `PROXMOX_SSH_PUBKEY` | Path to your public SSH key file. The matching private key must be in your SSH agent. Optional: without it the `lxc` block of an existing CT is left out of the comparison (the plan shows `[unchecked] lxc`). Needed to create a CT with raw rules or devices, and to change them. |
 | `PROXMOX_SSH_USER` | SSH user, default `root`. |
 | `PROXMOX_SSH_PORT` | SSH port, default `22`. |
 
-The node's host key must be in `~/.ssh/known_hosts`; unknown hosts are refused.
+The node's host key must be in `~/.ssh/known_hosts`; unknown hosts are refused. Both kinds of
+change only take effect after a reboot of a running CT; the plan says so.
+
+## TLDR
+
+... assuming the following prerequisites are met:
+- An API token for a non-root user is created
+- A `.env` file is setup for the `proxmox` CLI to use
+
+Prepare the Proxmox host:
+```
+# create a new role ProxmoxCliGuestAdmin
+pveum role add ProxmoxCliGuestAdmin -privs "Datastore.AllocateSpace Datastore.Audit VM.Allocate VM.Audit VM.Backup VM.Config.CDROM VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network VM.Config.Options VM.PowerMgmt"
+
+# create a new user and API token pair
+pveum user add pyinfra@pve --comment "proxmox CLI automation"
+pveum user token add pyinfra@pve proxmox-cli --privsep 1 --comment "proxmox CLI"
+
+# note the API token value or regenerate it to save it to .env
+
+# give permissions to the user and API token pair
+pveum aclmod /vms --users 'pyinfra@pve' --tokens 'pyinfra@pve!proxmox-cli' -role ProxmoxCliGuestAdmin
+pveum aclmod /storage/<storage name> --users 'pyinfra@pve' --tokens 'pyinfra@pve!proxmox-cli' -role ProxmoxCliGuestAdmin
+pveum acl modify /storage/<storage name> --users 'pyinfra@pve' --tokens 'pyinfra@pve!proxmox-cli' --roles PVEAuditor
+pveum acl modify /sdn/zones/localnetwork --users 'pyinfra@pve' --tokens 'pyinfra@pve!proxmox-cli' --roles PVESDNUser
+```
+
+Create a `.env` file for authentication with PVE API + SSH:
+```
+cat > .env <<EOF
+PROXMOX_HOST=my-proxmox-host:8006
+PROXMOX_VERIFY_SSL=false
+PROXMOX_USER=pyinfra@pve
+PROXMOX_TOKEN_NAME=proxmox-cli
+PROXMOX_TOKEN_VALUE=<API token value>
+PROXMOX_SSH_PUBKEY=~/.ssh/my-ssh-key.pub
+EOF
+```
+
+Create a CT from an HCL2 config file:
+```
+cat > /tmp/my-ct.hcl <<EOF
+
+hostname      = "alma"
+ostype        = "centos"
+ostemplate    = "local:vztmpl/almalinux-10-default_20250930_amd64.tar.xz"
+architecture  = "amd64"
+unprivileged  = true
+start_on_boot = true
+
+description = <<-EOT
+## Some AlmaLinux CT
+EOT
+
+features {
+  nesting = true
+}
+
+cpu {
+  cores = 1
+}
+
+memory {
+  dedicated = 512
+  swap      = 128
+}
+
+rootfs {
+  storage       = "ct"
+  size          = "8G"
+  mount_options = ["discard", "lazytime", "noatime", "nosuid"]
+}
+
+mount_point "/srv" {
+  storage       = "ct"
+  size          = "1G"
+  backup        = true
+  mount_options = ["discard", "lazytime", "noatime", "nosuid"]
+}
+
+devices = ["/dev/net/tun"]
+
+dns {
+  domain = "infra.example.com"
+}
+
+network "net0" {
+  name     = "eth0"
+  bridge   = "vmbr0"
+  firewall = true
+  ip6      = "2001:db8::10/64"
+  gateway6 = "2001:db8::2"
+}
+
+network "net1" {
+  name     = "eth1"
+  bridge   = "vmbr1"
+  firewall = true
+  ip       = "dhcp"
+  ip6      = "dhcp"
+}
+
+firewall {
+  enable = true
+  radv   = false
+
+  rule {
+    type      = "in"
+    action    = "ACCEPT"
+    iface     = "net1"
+    ipversion = 6
+    proto     = "ipv6-icmp"
+  }
+
+  rule {
+    type   = "in"
+    action = "ACCEPT"
+    iface  = "net1"
+    macro  = "DNS"
+  }
+
+  rule {
+    type      = "in"
+    action    = "ACCEPT"
+    iface     = "net0"
+    ipversion = 6
+    proto     = "udp"
+    dest      = "2001:db8::10/128"
+    dport     = 51820
+  }
+
+  rule {
+    type   = "group"
+    action = "http"
+    iface  = "net1"
+  }
+
+  rule {
+    type   = "in"
+    action = "ACCEPT"
+    iface  = "net1"
+    macro  = "DNS"
+  }
+
+  rule {
+    type   = "in"
+    action = "ACCEPT"
+    iface  = "net1"
+    macro  = "DHCPv6"
+  }
+}
+
+lxc {
+  cgroup2 {
+    # c 10:200 is /dev/net/tun; also deny mknod of block devices
+    devices_allow = ["c 10:200 rwm"]
+    devices_deny  = ["b *:* m"]
+  }
+}
+EOF
+
+# Plan/validate
+proxmox ct /tmp/my-ct.hcl
+
+# Apply
+proxmox ct /tmp/my-ct.hcl --apply
+```
+
+## CLI commands
+
+```
+# Print the currently running PVE version.
+proxmox version
+
+# Parse and validate `<config file>` and print it as JSON. Does not talk to PVE.
+proxmox ct <config file> --json
+
+# Answer yes when asked whether an existing CT with the same hostname is the one meant (needed when there is no terminal). Set `vmid` in the config file to name the CT explicitly.
+proxmox ct <config file> --yes
+
+# Read `<config file>` (HCL2 format) and check against the PVE API for changes. Print the diff. Always a dry run: it only reads. Exit status 1 if a check failed.
+proxmox ct <config file>
+
+# Same as above but store a plan file to disk instead of printing it. A plan that cannot be applied (a failed check) is printed instead and not stored.
+proxmox ct <config file> --store <output plan file>
+
+# Apply a stored plan. Like `git push`, it does nothing if the node changed since the plan was made. Waits for Proxmox tasks, stops at the first failing step and then checks that the CT matches the configuration
+proxmox ct --apply <plan file>
+
+# Apply even though the node changed: the stored configuration is planned again against the node as it is now and that plan is applied (like `git push -f`). Never creates a CT over an ID that is already in use.
+proxmox ct --apply <plan file> --force
+
+# Plan and apply in one go, nothing written to disk (like `--store -` piped into `--apply -`). Shows the plan, then applies it; a plan with a failed check is not applied. `-` is standard output (the binary plan; all messages go to standard error) / standard input. E.g. `proxmox ct app.hcl --store - \| proxmox ct --apply -`.
+proxmox ct <config file> --store - \| proxmox ct --apply -
+
+# Same as the `--store - \| --apply -` combo above.
+proxmox ct <config file> --apply
+```

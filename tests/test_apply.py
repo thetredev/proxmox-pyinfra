@@ -279,7 +279,7 @@ def test_a_new_ct_gets_a_free_id_and_the_task_is_awaited():
     assert all(path.startswith("nodes/pve/lxc/101/firewall") for _, path, _ in firewall)
     assert sleeps == [3.0]  # the task was still running once
     assert result.vmid == 101 and result.remaining == []
-    assert "Applying 9 step(s) to CT 101 on node pve:" in messages[1]
+    assert "Applying 10 step(s) to CT 101 on node pve:" in messages[1]
 
 
 def test_a_configured_id_is_used_without_asking_for_one():
@@ -384,7 +384,7 @@ def test_a_failed_task_stops_the_apply_and_shows_the_log():
         run(plan, api)
 
     message = str(raised.value)
-    assert "step 1/9 (create the container) failed" in message
+    assert "step 1/10 (create the container) failed" in message
     assert "task failed (unable to create CT 101 - boom); last log lines:" in message
     assert "    tar: error" in message
     assert "0 earlier step(s) were applied and are not rolled back" in message
@@ -417,7 +417,7 @@ def test_a_task_that_finishes_with_warnings_succeeded():
 
     result, _, _ = run(plan, api)
 
-    assert result.executed == 9
+    assert result.executed == 10
 
 
 def test_a_task_that_never_finishes_times_out():
@@ -622,8 +622,10 @@ def test_a_new_ct_gets_its_raw_options_written_after_it_is_created():
     result, _, _ = run(plan, api, shell=shell)
 
     assert result.remaining == []
-    ((node, vmid, text),) = shell.writes
-    assert (node, vmid) == ("pve", 101)
+    assert [(node, vmid) for node, vmid, _ in shell.writes] == [("pve", 101), ("pve", 101)]
+    devices, text = (written for _, _, written in shell.writes)
+    assert "dev0: /dev/net/tun\n" in devices and "lxc.cgroup2" not in devices
+    assert "dev0: /dev/net/tun\n" in text  # the second edit kept what the first one wrote
     assert "lxc.cgroup2.devices.allow: c 10:200 rwm\n" in text
     assert "lxc.cgroup2.devices.deny: b *:* m\n" in text
     assert text.startswith("arch: amd64\nhostname: alma\n")
@@ -708,3 +710,44 @@ def test_a_raw_step_in_a_plan_that_never_needed_ssh_is_refused_without_a_login()
 
     with pytest.raises(ApplyError, match="written over SSH, but no SSH login is configured"):
         run(plan, FakeApi(alma_responses()), shell=None)
+
+
+# --- devices (over SSH, because an API token may not set them) ---------------------------
+
+
+def device_drift():
+    """A plan whose only difference is a device, and the shell it was made against."""
+    shell = alma_shell()
+    config = parse('vmid = 100\ndevices = ["/dev/net/tun", "/dev/fuse"]\nlxc {\n}\n')
+    return build(alma_responses(), config, shell=shell)[0], shell
+
+
+def test_devices_are_written_into_the_config_file_and_not_through_the_api():
+    plan, shell = device_drift()
+    responses = alma_responses()
+    responses["nodes/pve/lxc/100/config"]["dev1"] = "/dev/fuse"  # what the API reports afterwards
+    api = FakeApi(alma_responses(), on_write=lambda *_: None)
+
+    result, messages, _ = run(plan, api, shell=shell)
+
+    assert api.writes == []
+    assert result.executed == 1 and "[1/1] set the devices (/dev/net/tun, /dev/fuse)" in messages
+    ((node, vmid, text),) = shell.writes
+    assert (node, vmid) == ("pve", 100)
+    assert "\ndev0: /dev/net/tun\n" not in "\n" + ALMA_CONF  # the sample had no devices yet
+    assert "dev0: /dev/net/tun\ndev1: /dev/fuse\n" in text
+    assert "[before-update]" in text  # the rest of the file is kept
+
+
+def test_devices_must_be_device_entries():
+    plan, shell = device_drift()
+    for entry in ("/etc/passwd", "/dev/../etc/passwd", "/dev/x;rm -rf /", "/dev/x,uid=a", "/dev/x\nlxc.x: 1", 5):
+        bad = replace(plan, steps=[Step("SSH", "nodes/pve/lxc/100/raw", {"devices": [entry]}, "evil")])
+
+        with pytest.raises(ApplyError, match="refusing step: devices must be a list of /dev/... entries"):
+            run(bad, FakeApi(alma_responses()), shell=shell)
+
+    assert shell.writes == []
+    not_a_list = replace(plan, steps=[Step("SSH", "nodes/pve/lxc/100/raw", {"devices": "/dev/fuse"}, "evil")])
+    with pytest.raises(ApplyError, match="refusing step"):
+        run(not_a_list, FakeApi(alma_responses()), shell=shell)

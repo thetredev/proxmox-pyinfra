@@ -268,6 +268,31 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def error_locations(error: BaseException) -> list[str]:
+    """Where an error was raised (``file:line in function``), then where its causes were.
+
+    Paths are relative to the current directory when they are below it.
+    """
+    lines = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        traceback = current.__traceback__
+        while traceback is not None and traceback.tb_next is not None:
+            traceback = traceback.tb_next
+        if traceback is not None:
+            path = Path(traceback.tb_frame.f_code.co_filename)
+            try:
+                path = path.relative_to(Path.cwd())
+            except ValueError:
+                pass
+            where = f"{path}:{traceback.tb_lineno} in {traceback.tb_frame.f_code.co_name}"
+            lines.append(f"  at {where}" if current is error else f"  caused by {type(current).__name__} at {where}")
+        current = current.__cause__ or (None if current.__suppress_context__ else current.__context__)
+    return lines
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return the process exit code."""
     args = build_parser().parse_args(argv)
@@ -286,4 +311,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         requests.RequestException,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)
+        for line in error_locations(exc):
+            print(line, file=sys.stderr)
         return 1

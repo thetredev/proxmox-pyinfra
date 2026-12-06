@@ -39,12 +39,17 @@ class FakeAgentKey:
 class FakeAgent:
     keys: list[FakeAgentKey] = []
     closed = 0
+    open_now = 0
+
+    def __init__(self):
+        type(self).open_now += 1
 
     def get_keys(self):
         return tuple(self.keys)
 
     def close(self):
         type(self).closed += 1
+        type(self).open_now -= 1
 
 
 class FakeChannel:
@@ -82,6 +87,8 @@ class FakeSshClient:
         self.calls.append(("policy", (policy,), {}))
 
     def connect(self, *args, **kwargs):
+        # logging in signs through the agent, so it must still be open (the key uses it)
+        assert FakeAgent.open_now == 1, "the SSH agent was closed before the login"
         if self.connect_error:
             raise self.connect_error
         self.calls.append(("connect", args, kwargs))
@@ -102,6 +109,7 @@ def fake_paramiko(monkeypatch):
     FakeSshClient.reply = (b"ok\n", b"", 0)
     FakeAgent.keys = [FakeAgentKey(b"another key"), FakeAgentKey(BLOB)]
     FakeAgent.closed = 0
+    FakeAgent.open_now = 0
     monkeypatch.setattr(ssh.paramiko, "SSHClient", FakeSshClient)
     monkeypatch.setattr(ssh.paramiko, "Agent", FakeAgent)
     return FakeSshClient
@@ -382,3 +390,12 @@ def test_connect_with_public_key_uses_the_login(fake_paramiko, ssh_config):
     _, args, kwargs = fake_paramiko.instances[0].calls[-1]
     assert args == ("h",) and kwargs["username"] == "admin" and kwargs["port"] == 2200
     assert kwargs["timeout"] == ssh.CONNECT_TIMEOUT
+
+
+def test_the_agent_is_closed_after_the_login_even_if_it_fails(fake_paramiko, pubkey):
+    fake_paramiko.connect_error = paramiko.AuthenticationException("denied")
+
+    with pytest.raises(paramiko.AuthenticationException):
+        PublicKeySession("pve.example.invalid", "root", pubkey, 22, 5)
+
+    assert FakeAgent.closed == 1 and FakeAgent.open_now == 0

@@ -390,8 +390,40 @@ def plan_without_ssh(responses, config=None):
 
 
 def test_a_new_ct_with_raw_options_needs_an_ssh_login():
+    config = {key: value for key, value in alma_config().items() if key not in ("devices",)}
+
     with pytest.raises(PlanError, match="raw LXC options, which are written over SSH: set PROXMOX_SSH_PUBKEY"):
+        plan_without_ssh(new_ct_responses(), config)
+
+
+def test_a_new_ct_with_devices_needs_an_ssh_login():
+    with pytest.raises(PlanError, match="devices, which only root@pam may set through the API.*PROXMOX_SSH_PUBKEY"):
         plan_without_ssh(new_ct_responses())
+
+
+def test_a_device_change_of_an_existing_ct_needs_an_ssh_login():
+    config = parse('vmid = 100\ndevices = ["/dev/net/tun", "/dev/fuse"]\n')
+
+    with pytest.raises(PlanError, match="devices, which only root@pam may set"):
+        plan_without_ssh(alma_responses(), config)
+
+
+def test_an_existing_ct_whose_devices_match_needs_no_ssh_login():
+    plan = plan_without_ssh(alma_responses(), parse('vmid = 100\ndevices = ["/dev/net/tun"]\n'))
+
+    assert plan.action == ACTION_NONE and all(check.subject != "lxc" for check in plan.checks)
+
+
+def test_a_device_change_is_planned_as_an_ssh_step_and_the_login_is_checked():
+    config = parse('vmid = 100\ndevices = ["/dev/net/tun", "/dev/fuse"]\n')
+
+    plan, _ = build(alma_responses(), config)
+
+    assert [(c.path, c.op) for c in plan.changes] == [("device[/dev/fuse]", OP_ADD)]
+    assert [(s.method, s.params) for s in plan.steps] == [
+        ("SSH", {"devices": ["/dev/net/tun", "/dev/fuse"]})
+    ]
+    assert any(check.subject == "lxc" and check.status == "ok" for check in plan.checks)
 
 
 def test_a_new_ct_with_only_empty_raw_options_needs_no_ssh_login():

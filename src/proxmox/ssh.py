@@ -52,30 +52,31 @@ class PublicKeySession(SshParamikoSession):
         client = paramiko.SSHClient()
         client.load_system_host_keys()
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        client.connect(
-            self.host,
-            username=self.user,
-            pkey=self._agent_key(),
-            allow_agent=False,
-            look_for_keys=False,
-            timeout=self.timeout,
-            port=self.port,
-        )
+        agent = paramiko.Agent()
+        try:
+            # The key signs the login through the agent, so the agent stays open until connected.
+            client.connect(
+                self.host,
+                username=self.user,
+                pkey=self._agent_key(agent),
+                allow_agent=False,
+                look_for_keys=False,
+                timeout=self.timeout,
+                port=self.port,
+            )
+        finally:
+            agent.close()
         return client
 
-    def _agent_key(self) -> paramiko.AgentKey:
+    def _agent_key(self, agent: paramiko.Agent) -> paramiko.AgentKey:
         try:
             fields = self.public_key_file.read_text(encoding="utf-8").split()
             wanted = base64.b64decode(fields[1], validate=True)
         except (OSError, IndexError, ValueError) as exc:
             raise ShellError(f"{self.public_key_file} is not an OpenSSH public key file") from exc
-        agent = paramiko.Agent()
-        try:
-            for key in agent.get_keys():
-                if key.asbytes() == wanted:
-                    return key
-        finally:
-            agent.close()
+        for key in agent.get_keys():
+            if key.asbytes() == wanted:
+                return key
         raise ShellError(
             f"the SSH agent has no private key for {self.public_key_file}; "
             f"load it with ssh-add (is SSH_AUTH_SOCK set?)"

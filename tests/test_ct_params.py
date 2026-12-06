@@ -136,9 +136,14 @@ def test_rule_params():
 def test_create_steps_of_the_alma_config():
     desired = canonicalize(parse(FULL_CT))
 
-    first, raw, *firewall = create_steps("pve", 205, desired)
+    first, devices, raw, *firewall = create_steps("pve", 205, desired)
 
     assert (first.method, first.path) == ("POST", "nodes/pve/lxc")
+    assert (devices.method, devices.path) == ("SSH", "nodes/pve/lxc/205/raw")
+    assert devices.params == {
+        "devices": ["/dev/net/tun", "/dev/fuse,deny-write=0,gid=100,mode=0660,uid=100"]
+    }
+    assert devices.description == "set the devices (/dev/net/tun, /dev/fuse)"
     assert (raw.method, raw.path) == ("SSH", "nodes/pve/lxc/205/raw")
     assert first.params["vmid"] == 205
     assert first.params["ostemplate"] == "local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst"
@@ -158,8 +163,7 @@ def test_create_steps_of_the_alma_config():
     assert first.params["rootfs"].startswith("local-lvm:8,acl=1,idmap=passthrough,")
     assert first.params["mp0"].startswith("local-lvm:1,acl=0,backup=1,")
     assert first.params["mp1"] == "/srv/media,ro=1,shared=1,mp=/mnt/media"
-    assert first.params["dev0"] == "/dev/net/tun"
-    assert first.params["dev1"].startswith("/dev/fuse,deny-write=0")
+    assert not any(key.startswith("dev") for key in first.params)  # devices go over SSH
     assert first.params["net1"] == "name=eth1,bridge=vmbr1,ip=dhcp,ip6=auto"
     assert all(step.path.startswith("nodes/pve/lxc/205/firewall") for step in firewall)
 
@@ -205,9 +209,10 @@ def test_create_steps_firewall_order_is_options_aliases_ipsets_rules():
 def test_what_create_sends_is_what_the_api_reports_back():
     """Parameters built for `create` must parse back to the configuration."""
     desired = canonicalize(parse(FULL_CT))
-    (post, *_) = create_steps("pve", 205, desired)
+    (post, devices, *_) = create_steps("pve", 205, desired)
     create_only = {"vmid", "ostemplate", "password", "pool", "ssh-public-keys", "start", "ha-managed"}
     api = {key: value for key, value in post.params.items() if key not in create_only}
+    api.update({f"dev{n}": entry for n, entry in enumerate(devices.params["devices"])})
 
     live, slots = config_from_api(api)
 
@@ -390,18 +395,36 @@ def test_update_removed_mount_point_frees_its_slot_for_a_new_one():
     assert params["mp1"] == "ct:1,mp=/new"
 
 
-def test_update_devices():
+def test_update_devices_are_written_over_ssh_as_all_configured_devices():
     api = {**ALMA_CONFIG, "dev1": "/dev/fuse"}
     extra = (
         'device "/dev/net/tun" {\n  mode = "0660"\n}\n'
         'device "/dev/dri/card0" {\n  gid = 5\n}\n'
     )
 
-    params = config_step(steps_for(extra, api)).params
+    steps = steps_for(extra, api)
 
-    assert params["dev0"] == "/dev/net/tun,mode=0660"
-    assert params["dev2"] == "/dev/dri/card0,gid=5"
-    assert params["delete"] == "dev1"
+    assert not any(key.startswith("dev") for key in config_step(steps).params) if config_step_exists(steps) else True
+    (step,) = [s for s in steps if s.method == "SSH"]
+    assert step.path == "nodes/pve/lxc/100/raw"
+    assert step.params == {"devices": ["/dev/net/tun,mode=0660", "/dev/dri/card0,gid=5"]}
+    assert step.description == "set the devices (/dev/net/tun, /dev/dri/card0)"
+
+
+def config_step_exists(steps):
+    return any(s.path == "nodes/pve/lxc/100/config" for s in steps)
+
+
+def test_removing_every_device_writes_an_empty_list():
+    steps = steps_for("devices = []\n")
+
+    (step,) = steps
+    assert step.method == "SSH" and step.params == {"devices": []}
+    assert step.description == "set the devices (none)"
+
+
+def test_matching_devices_need_no_step():
+    assert steps_for('devices = ["/dev/net/tun"]\n') == []
 
 
 def test_update_networks_are_merged_added_and_removed():

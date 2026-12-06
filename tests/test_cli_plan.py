@@ -1,4 +1,5 @@
 import io
+import re
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -775,3 +776,43 @@ def test_the_question_goes_to_standard_error_when_standard_output_carries_the_pl
     assert questions == [""]  # the prompt text was written to stderr instead
     assert b"Is this the CT you mean? [y/N] " in captured.err
     assert loads(captured.out).action == ACTION_NONE
+
+
+# --- where an error was raised ---------------------------------------------------------
+
+
+def test_an_error_says_where_it_was_raised_and_what_caused_it(pve, tmp_path, capsys):
+    responses = new_ct_responses()
+    responses["cluster/nextid"] = "106"
+    responses["POST nodes/pve/lxc"] = ResourceException(403, "Forbidden", "Permission check failed")
+    pve(responses)
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 1
+
+    err = capsys.readouterr().err.splitlines()
+    assert err[0].startswith("error: step 1/10 (create the container) failed: 403 Forbidden")
+    assert re.fullmatch(r"  at .*apply\.py:\d+ in apply_plan", err[1])
+    assert re.fullmatch(r"  caused by ApplyError at .*apply\.py:\d+ in _run", err[2])
+    assert re.fullmatch(r"  caused by ResourceException at .*fake_pve\.py:\d+ in request", err[3])
+    assert len(err) == 4
+
+
+def test_error_locations_of_an_error_that_was_never_raised_are_empty():
+    assert cli.error_locations(ValueError("x")) == []
+
+
+def test_error_locations_are_relative_to_the_current_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(Path(cli.__file__).parents[2])
+    try:
+        raise cli.ConfigError("boom")
+    except cli.ConfigError as exc:
+        (line,) = cli.error_locations(exc)
+
+    assert line.startswith("  at tests/test_cli_plan.py:") and line.endswith("in test_error_locations_are_relative_to_the_current_directory")
+
+
+def test_a_cycle_in_the_causes_ends_the_list():
+    first, second = ValueError("a"), ValueError("b")
+    first.__cause__, second.__cause__ = second, first
+
+    assert cli.error_locations(first) == []

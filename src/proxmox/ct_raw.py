@@ -1,7 +1,9 @@
-"""The raw ``lxc.*`` lines of a container's config file (``/etc/pve/nodes/<node>/lxc/<vmid>.conf``).
+"""Lines of a container's config file (``/etc/pve/nodes/<node>/lxc/<vmid>.conf``) that are written
+as text over SSH instead of through the API.
 
-The Proxmox API cannot read or write these lines, so they are handled as text. Only the options
-in ``RAW_KEYS`` are managed; every other line of the file stays exactly as it is. Like the other
+These are the raw ``lxc.*`` lines, which the API cannot read or write, and the ``devN`` lines
+(device passthrough), which the API only lets ``root@pam`` set, never an API token. Only the
+options in ``RAW_KEYS`` and the ``devN`` lines are managed; every other line stays exactly as it is. Like the other
 collections, a managed option is replaced as a whole: all of its lines in the file become the
 rules of the configuration.
 
@@ -10,7 +12,7 @@ starts at a line in square brackets and ends the main section.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 # canonical option (``lxc.<controller>.<name>``) -> the key in the config file
@@ -20,6 +22,12 @@ RAW_KEYS: dict[str, str] = {
 }
 _OPTION_BY_RAW_KEY = {raw: option for option, raw in RAW_KEYS.items()}
 # how Proxmox reads a raw line: "lxc.key: value" or "lxc.key = value"
+# the key of a step's params that holds the device entries ("<path>,deny-write=1,gid=100,...")
+DEVICES_KEY = "devices"
+_DEV_LINE = re.compile(r"(dev[0-9]+):\s*(.*?)\s*")
+_DEVICE_ENTRY = re.compile(
+    r"/dev/[A-Za-z0-9_.+/-]+(?:,(?:deny-write=[01]|gid=[0-9]+|uid=[0-9]+|mode=0[0-7]{3,4}))*"
+)
 _LINE = re.compile(r"(lxc\.[a-z0-9_.-]+)(?::|\s*=)\s*(.*?)\s*")
 
 
@@ -65,6 +73,28 @@ def raw_params(lxc: Mapping[str, Mapping[str, list[str]]]) -> dict[str, list[str
     }
 
 
+def is_device_entry(entry: Any) -> bool:
+    """True for a device as ``dev0:`` takes it after the slot: a path and a few known options."""
+    return (
+        isinstance(entry, str)
+        and _DEVICE_ENTRY.fullmatch(entry) is not None
+        and ".." not in entry.partition(",")[0].split("/")
+    )
+
+
+def _rewrite(text: str, drop: Callable[[str], bool], added: list[str]) -> str:
+    """The file without the main-section lines ``drop`` selects, and ``added`` at its end."""
+    lines = text.splitlines()
+    end = _main_section(lines)
+    main = [line for line in lines[:end] if not drop(line)]
+    rest = lines[end:]
+    while main and not main[-1].strip():  # new lines go before the blank lines that end the section
+        main.pop()
+        rest.insert(0, "")
+    result = "\n".join([*main, *added, *rest])
+    return result + "\n" if result else result
+
+
 def replace_raw_options(text: str, options: Mapping[str, list[str]]) -> str:
     """The file with the lines of each key in ``options`` replaced by the given values.
 
@@ -74,18 +104,30 @@ def replace_raw_options(text: str, options: Mapping[str, list[str]]) -> str:
     if unknown:
         raise ValueError(f"not a managed raw LXC option: {', '.join(unknown)}")
 
-    lines = text.splitlines()
-    end = _main_section(lines)
-    main, rest = lines[:end], lines[end:]
-
     def replaced(line: str) -> bool:
         match = _LINE.fullmatch(line)
         return bool(match) and match[1] in options
 
-    main = [line for line in main if not replaced(line)]
-    while main and not main[-1].strip():  # new lines go before the blank lines that end the section
-        main.pop()
-        rest.insert(0, "")
     added = [f"{key}: {value}" for key, values in options.items() for value in values]
-    result = "\n".join([*main, *added, *rest])
-    return result + "\n" if result else result
+    return _rewrite(text, replaced, added)
+
+
+def replace_devices(text: str, entries: list[str]) -> str:
+    """The file with its ``devN`` lines replaced by ``entries`` (``/dev/x,gid=1``, ...).
+
+    A device that is already in the file keeps its slot; new ones take the lowest free one.
+    """
+    slots = {}
+    for line in text.splitlines()[: _main_section(text.splitlines())]:
+        match = _DEV_LINE.fullmatch(line)
+        if match:
+            slots[match[2].partition(",")[0]] = match[1]
+    used = set(slots.values())
+    numbered = []
+    for entry in entries:
+        slot = slots.get(entry.partition(",")[0])
+        if slot is None:
+            slot = next(f"dev{n}" for n in range(len(used) + 1) if f"dev{n}" not in used)
+            used.add(slot)
+        numbered.append((int(slot[3:]), f"{slot}: {entry}"))
+    return _rewrite(text, lambda line: _DEV_LINE.fullmatch(line) is not None, [l for _, l in sorted(numbered)])

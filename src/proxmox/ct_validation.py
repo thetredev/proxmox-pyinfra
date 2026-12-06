@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from proxmox.config import ConfigError
+from proxmox.ct_raw import is_device_entry
 from proxmox.pve_firewall_data import (
     ICMP_TYPE_NAMES,
     ICMPV6_TYPE_NAMES,
@@ -726,7 +727,13 @@ def _validate_devices(data: Mapping[str, Any]) -> None:
 
 
 def _is_device_path(value: Any) -> bool:
-    return isinstance(value, str) and value.startswith("/dev/") and _is_clean_absolute_path(value)
+    # devices are written into the CT's config file over SSH, so the path must be one it accepts
+    return (
+        isinstance(value, str)
+        and value.startswith("/dev/")
+        and _is_clean_absolute_path(value)
+        and is_device_entry(value)
+    )
 
 
 # --- lxc -------------------------------------------------------------------------------

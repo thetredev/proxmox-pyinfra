@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from proxmox.ct_model import Slots, gib, manages_lxc, touched_options
-from proxmox.ct_raw import RAW_KEYS, raw_params
+from proxmox.ct_raw import DEVICES_KEY, RAW_KEYS, raw_params
 from proxmox.plan_model import METHOD_SSH, OP_REMOVE, VMID_PLACEHOLDER, Change, Step
 
 _SCALAR_PARAMS = {
@@ -162,11 +162,35 @@ def create_steps(node: str, vmid: int | None, desired: Mapping[str, Any]) -> lis
     params.update(_config_params(desired))
 
     steps = [Step("POST", f"nodes/{node}/lxc", params, "create the container")]
+    steps.extend(device_steps(node, vmid_value, desired, {}, force=bool(desired.get("devices"))))
     if manages_lxc(desired):
         raw = {key: rules for key, rules in raw_params(desired["lxc"]).items() if rules}
         steps.extend(_raw_lxc_steps(node, vmid_value, raw))
     steps.extend(firewall_steps(f"nodes/{node}/lxc/{vmid_value}/firewall", desired, {}, None))
     return steps
+
+
+def device_steps(
+    node: str,
+    vmid: Any,
+    desired: Mapping[str, Any],
+    current: Mapping[str, Any],
+    *,
+    force: bool,
+) -> list[Step]:
+    """The edit of the CT's ``devN`` lines over SSH, as all configured devices.
+
+    Only ``root@pam`` may set devices through the API, an API token never may, so they are
+    written into the CT's config file. ``force``: there is a device change to make.
+    """
+    if not force:
+        return []
+    entries = [
+        device_string(path, {**current.get("devices", {}).get(path, {}), **body})
+        for path, body in desired.get("devices", {}).items()
+    ]
+    paths = ", ".join(desired.get("devices", {})) or "none"
+    return [Step(METHOD_SSH, f"nodes/{node}/lxc/{vmid}/raw", {DEVICES_KEY: entries}, f"set the devices ({paths})")]
 
 
 def _raw_lxc_steps(node: str, vmid: Any, raw: Mapping[str, list[str]]) -> list[Step]:
@@ -205,9 +229,7 @@ def _config_params(desired: Mapping[str, Any]) -> dict[str, Any]:
     params["rootfs"] = volume_string(desired["rootfs"])  # required, so always present
     for path, body in desired.get("mount_points", {}).items():
         params[free_slot("mp", set(params))] = volume_string(body, mount_path=path)
-    for path, body in desired.get("devices", {}).items():
-        params[free_slot("dev", set(params))] = device_string(path, body)
-    for label, body in desired.get("networks", {}).items():
+    for label, body in desired.get("networks", {}).items():  # devices: see device_steps
         params[label] = network_string(body)
     return params
 
@@ -240,6 +262,15 @@ def update_steps(
         steps.append(
             Step("PUT", f"nodes/{node}/lxc/{vmid}/resize", {"disk": disk, "size": size}, f"grow {disk} to {size}")
         )
+    steps.extend(
+        device_steps(
+            node,
+            vmid,
+            desired,
+            current,
+            force=any(change.path.startswith("device[") for change in changes),
+        )
+    )
     if "lxc" in touched:
         raw = raw_params(desired["lxc"])
         changed = {
@@ -350,13 +381,11 @@ def _update_items(
     changes: list[Change],
 ) -> None:
     mount_slots = dict(slots.mount_points)
-    device_slots = dict(slots.devices)
     used_mp = set(mount_slots.values())
-    used_dev = set(device_slots.values())
 
     for change in changes:
         match = _PATH.fullmatch(change.path)
-        if not match or match["name"] not in ("network", "mount_point", "device"):
+        if not match or match["name"] not in ("network", "mount_point"):
             continue
         name, label, key = match["name"], match["label"], match["key"]
         removing = change.op == OP_REMOVE and key is None
@@ -367,17 +396,6 @@ def _update_items(
             else:
                 merged = {**current.get("networks", {}).get(label, {}), **desired["networks"][label]}
                 params[label] = network_string(merged)
-        elif name == "device":
-            if removing:
-                delete.append(device_slots[label])
-                used_dev.discard(device_slots.pop(label))
-                continue
-            slot = device_slots.get(label)
-            if slot is None:
-                slot = device_slots[label] = free_slot("dev", used_dev)
-                used_dev.add(slot)
-            merged = {**current.get("devices", {}).get(label, {}), **desired["devices"][label]}
-            params[slot] = device_string(label, merged)
         else:
             if removing:
                 delete.append(mount_slots[label])

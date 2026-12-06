@@ -313,7 +313,17 @@ rootfs {
 ## =============================================================================================
 ## Paths start with /dev/, are absolute and clean (no '..', empty or '.' parts, no trailing '/',
 ## spaces or commas). A path may be given once, either in the `devices` list or as a `device`
-## block. At most 256 devices in total.
+## block. At most 256 devices in total. Besides that, a path may only use letters, digits and
+## `_ . + - /`.
+##
+## Written over SSH: Proxmox only lets `root@pam` set device passthrough through its API, never
+## an API token (even one that belongs to root@pam: "configuring device passthrough is only
+## allowed for root@pam"). So the `devN` lines of the CT's config file are written over SSH, the
+## same way as the `lxc` block below (see there for PROXMOX_SSH_PUBKEY and the host key). All
+## configured devices are written together and a device that is already there keeps its slot.
+## Without PROXMOX_SSH_PUBKEY, a config that creates a CT with devices, or changes them on an
+## existing one, cannot be planned; a config whose devices already match needs nothing. A
+## running CT only picks up changed devices after a reboot (the plan says so).
 ##
 ## devices: a list for devices that need no options.
 # devices = ["/dev/net/tun"]
