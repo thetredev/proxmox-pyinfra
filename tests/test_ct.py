@@ -123,6 +123,14 @@ def test_load_ct_config_parses_almalinux_dns():
     assert "servers" not in dns
 
 
+def test_load_ct_config_parses_almalinux_lxc():
+    data = load_ct_config(ALMALINUX_SAMPLE)
+
+    assert data["lxc"] == [
+        {"cgroup2": [{"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}]}
+    ]
+
+
 def test_dns_block_with_servers(isolated_cwd):
     path = write_file(
         isolated_cwd,

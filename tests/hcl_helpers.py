@@ -214,4 +214,11 @@ firewall {
     comment = "web servers"
   }
 }
+
+lxc {
+  cgroup2 {
+    devices_allow = ["c 10:200 rwm", "c 226:128 rw"]
+    devices_deny  = ["b *:* m"]
+  }
+}
 """

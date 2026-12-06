@@ -107,6 +107,7 @@ _TOP_LEVEL_KEYS = (
     "dns",
     "network",
     "firewall",
+    "lxc",
 )
 _REQUIRED_TOP_LEVEL_KEYS = ("hostname", "rootfs")
 _BOOLEAN_OPTIONS = (
@@ -190,6 +191,8 @@ _RULE_KEYS = (
     "icmp_type",
 )
 _GROUP_RULE_KEYS = ("type", "action", "iface", "enable", "comment")
+_LXC_KEYS = ("cgroup2",)
+_CGROUP2_KEYS = ("devices_allow", "devices_deny")
 
 _MAX_DESCRIPTION_LENGTH = 8192
 _MIN_VMID, _MAX_VMID = 100, 999999999
@@ -253,6 +256,8 @@ _IPSET = re.compile(r"\+(?:guest/|dc/|sdn/)?[A-Za-z][A-Za-z0-9_-]+")
 _PORT_NUMBER = re.compile(r"[0-9]+")
 _PORT_RANGE = re.compile(r"([0-9]+):([0-9]+)")
 _PREFIX_LENGTH = re.compile(r"[0-9]{1,3}")
+# A device cgroup rule as LXC takes it: "a" (all devices) or "<c|b> <major>:<minor> <rwm>".
+_CGROUP_DEVICE_RULE = re.compile(r"a|[cb] (?:\*|[0-9]+):(?:\*|[0-9]+) [rwm]{1,3}")
 
 
 def validate_ct_config(data: Mapping[str, Any]) -> None:
@@ -278,6 +283,7 @@ def validate_ct_config(data: Mapping[str, Any]) -> None:
     _validate_dns(data)
     networks = _validate_networks(data)
     _validate_firewall(data, networks)
+    _validate_lxc(data)
 
 
 # --- generic helpers -------------------------------------------------------------------
@@ -724,6 +730,31 @@ def _validate_devices(data: Mapping[str, Any]) -> None:
 
 def _is_device_path(value: Any) -> bool:
     return isinstance(value, str) and value.startswith("/dev/") and _is_clean_absolute_path(value)
+
+
+# --- lxc -------------------------------------------------------------------------------
+
+
+def _validate_lxc(data: Mapping[str, Any]) -> None:
+    """Raw LXC options, i.e. the ``lxc.*`` lines of the container's config file on the node."""
+    block = _single_block(data, "lxc", _LXC_KEYS)
+    if block is None:
+        return
+    cgroup2 = _single_block(block, "cgroup2", _CGROUP2_KEYS)
+    if cgroup2 is None:
+        return
+    for key in _CGROUP2_KEYS:
+        if key in cgroup2:
+            for rule in _check_str_list("lxc.cgroup2", key, cgroup2[key]):
+                _check_cgroup_device_rule(f"lxc.cgroup2: {key}", rule)
+
+
+def _check_cgroup_device_rule(where: str, rule: str) -> None:
+    hint = 'a device rule like "c 10:200 rwm" (type c or b, major:minor or *, access from r, w, m)'
+    _check_pattern(where, "rule", rule, _CGROUP_DEVICE_RULE, hint)
+    access = rule.rpartition(" ")[2]
+    if rule != "a" and len(set(access)) != len(access):
+        raise ConfigError(f"{where}: rule must be {hint}, got {rule!r}")
 
 
 # --- dns -------------------------------------------------------------------------------

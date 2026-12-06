@@ -2,7 +2,7 @@ import copy
 
 import pytest
 from fake_pve import ALMA_CONFIG, ALMA_RULES
-from hcl_helpers import canon
+from hcl_helpers import FULL_CT, canon, parse
 
 from proxmox.ct_model import (
     canonical_address_spec,
@@ -889,3 +889,12 @@ def test_touched_options():
     ]
 
     assert touched_options(changes) == {"memory", "network", "firewall", "hostname", "mount_point"}
+
+
+def test_lxc_block_is_not_managed():
+    """Raw lxc.* options cannot be read or written through the API, so they never show in a diff."""
+    desired = canonicalize(parse(FULL_CT))
+    current, _ = config_from_api(ALMA_CONFIG)
+
+    assert "lxc" not in desired
+    assert all(not change.path.startswith("lxc") for change in diff_config(desired, current, existing=True))

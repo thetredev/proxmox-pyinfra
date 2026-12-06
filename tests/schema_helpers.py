@@ -39,6 +39,10 @@ def assert_uses_every_schema_option(data: dict[str, Any]) -> None:
         validation._NETWORK_KEYS
     )
 
+    (lxc,) = data["lxc"]
+    assert set(lxc) == set(validation._LXC_KEYS)
+    assert set(lxc["cgroup2"][0]) == set(validation._CGROUP2_KEYS)
+
     firewall = data["firewall"][0]
     assert _union(firewall["rule"]) == set(validation._RULE_KEYS)
     assert _union(body for item in firewall["alias"] for body in item.values()) == set(

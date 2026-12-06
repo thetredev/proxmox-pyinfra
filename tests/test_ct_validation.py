@@ -2276,3 +2276,73 @@ def test_rule_icmp_type_cannot_be_combined_with_dport():
         lambda c: add_in_rule(c, proto="icmp", icmp_type="echo-request", dport=80),
         "does not support ports",
     )
+
+
+# --- lxc -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "rule",
+    ["a", "c 10:200 rwm", "b *:* m", "c *:* r", "c 1:3 wr", "b 8:0 rw", "c 226:128 rwm"],
+)
+def test_lxc_cgroup2_device_rule_valid(rule):
+    assert_valid(lambda c: c["lxc"][0]["cgroup2"][0].update(devices_allow=[rule]))
+    assert_valid(lambda c: c["lxc"][0]["cgroup2"][0].update(devices_deny=[rule]))
+
+
+@pytest.mark.parametrize(
+    "rule",
+    ["", "x", "c", "c 10:200", "c 10:200 ", "c 10:200 x", "c 10:200 rr", "c 10:200 rwmw",
+     "p 10:200 rwm", "c 10 rwm", "c a:b rwm", "c -1:0 rwm", "c *:*:* rwm", "a rwm", "A", " c 10:200 rwm"],
+)
+@pytest.mark.parametrize("key", ["devices_allow", "devices_deny"])
+def test_lxc_cgroup2_device_rule_invalid(key, rule):
+    assert_invalid(
+        lambda c: c["lxc"][0]["cgroup2"][0].update({key: [rule]}),
+        f"lxc.cgroup2: {key}: rule must be",
+    )
+
+
+@pytest.mark.parametrize("key", ["devices_allow", "devices_deny"])
+@pytest.mark.parametrize("value", ["c 10:200 rwm", [5], None, {"a": 1}])
+def test_lxc_cgroup2_devices_must_be_a_list_of_strings(key, value):
+    assert_invalid(
+        lambda c: c["lxc"][0]["cgroup2"][0].update({key: value}),
+        f"lxc.cgroup2: {key} must be a list of strings",
+    )
+
+
+@pytest.mark.parametrize("key", ["devices_allow", "devices_deny"])
+def test_lxc_cgroup2_devices_reject_duplicates(key):
+    assert_invalid(
+        lambda c: c["lxc"][0]["cgroup2"][0].update({key: ["c 1:3 rw", "c 1:3 rw"]}),
+        f"lxc.cgroup2: {key} must not contain duplicates",
+    )
+
+
+def test_lxc_block_may_be_empty_or_omitted():
+    assert_valid(lambda c: c.update(lxc=[{}]))
+    assert_valid(lambda c: c.update(lxc=[{"cgroup2": [{}]}]))
+    assert_valid(lambda c: c.update(lxc=[{"cgroup2": [{"devices_allow": []}]}]))
+    assert_valid(lambda c: c.pop("lxc"))
+
+
+def test_lxc_rejects_unknown_options():
+    assert_invalid(lambda c: c["lxc"][0].update(bogus=1), "lxc: unknown option(s): bogus")
+    assert_invalid(
+        lambda c: c["lxc"][0]["cgroup2"][0].update(bogus=1), "cgroup2: unknown option(s): bogus"
+    )
+
+
+def test_lxc_and_cgroup2_allow_only_one_block():
+    assert_invalid(lambda c: c.update(lxc=c["lxc"] * 2), "only one lxc block is allowed")
+    assert_invalid(
+        lambda c: c["lxc"][0].update(cgroup2=c["lxc"][0]["cgroup2"] * 2),
+        "only one cgroup2 block is allowed",
+    )
+
+
+@pytest.mark.parametrize("value", ["x", 5, None, {"a": 1}])
+def test_lxc_and_cgroup2_must_be_blocks(value):
+    assert_invalid(lambda c: c.update(lxc=value), "lxc must be a block")
+    assert_invalid(lambda c: c["lxc"][0].update(cgroup2=value), "cgroup2 must be a block")

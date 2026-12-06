@@ -106,3 +106,11 @@ firewall {
     macro  = "DHCPv6"
   }
 }
+
+lxc {
+  cgroup2 {
+    # c 10:200 is /dev/net/tun; also deny mknod of block devices
+    devices_allow = ["c 10:200 rwm"]
+    devices_deny  = ["b *:* m"]
+  }
+}

@@ -533,3 +533,23 @@ network "net0" {
 #     comment = "web servers"
 #   }
 # }
+
+
+## =============================================================================================
+## lxc { }  - raw LXC options (single block)
+## =============================================================================================
+## These are the `lxc.*` lines of the container's config file on the node. Proxmox's API cannot
+## set them, so this tool only checks the block: `plan` and `apply` do not manage it.
+##
+## cgroup2 { }  - `lxc.cgroup2.devices.*` lines (single block)
+##   devices_allow  list of device rules the container may use
+##   devices_deny   list of device rules the container may not use
+## A device rule is "a" (all devices) or "<type> <major>:<minor> <access>": type c (character)
+## or b (block), major and minor a number or '*', access one or more of r (read), w (write),
+## m (mknod) without repeats, e.g. "c 10:200 rwm" (/dev/net/tun) or "b *:* m".
+# lxc {
+#   cgroup2 {
+#     devices_allow = ["c 10:200 rwm"]
+#     devices_deny  = ["b *:* m"]
+#   }
+# }
