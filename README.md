@@ -12,6 +12,8 @@ See [tests/ct/minimal.hcl](tests/ct/minimal.hcl) for a minimal example.
 
 See [configs/ct.hcl](configs/ct.hcl) for documentation of all avalable options. Read this one carefully.
 
+See https://gitlab.com/thetre.dev/cli/proxmox/examples for more examples.
+
 ## What the configuration removes
 
 For a CT that already exists, the HCL2 file is the whole truth: whatever it does not set is reset to
