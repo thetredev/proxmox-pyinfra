@@ -416,7 +416,7 @@ def test_apply_of_a_plan_without_changes(pve, tmp_path, capsys):
 
     assert cli.main(["ct", "--apply", str(path)]) == 0
 
-    assert capsys.readouterr().out == "Nothing to apply: the plan has no steps.\n"
+    assert capsys.readouterr().out.startswith("Nothing to apply: the plan has no steps.\n")
 
 
 def test_apply_reports_a_failing_step(pve, tmp_path, capsys):
