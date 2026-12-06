@@ -1,5 +1,4 @@
 """Loading of container (CT) definitions written in HCL2."""
-
 from pathlib import Path
 from typing import Any
 

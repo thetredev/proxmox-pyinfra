@@ -22,6 +22,8 @@ from proxmox.pve_firewall_data import (
     PROTOCOL_NUMBERS,
 )
 
+from samples import ALMALINUX_SAMPLE
+
 ALMALINUX_SAMPLE = Path(__file__).resolve().parent / "ct" / "almalinux.hcl"
 
 Mutation = Callable[[dict[str, Any]], object]

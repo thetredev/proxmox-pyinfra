@@ -23,25 +23,78 @@ class FakeVersionEndpoint:
             raise self._error
         return self._response
 
+class FakeEndpoint:
+    def __init__(self, response: Any, error: Exception | None = None):
+        self._response = response
+        self._error = error
+
+    def get(self, **params: Any) -> Any:
+        if self._error:
+            raise self._error
+        return self._response
+
 
 class FakeProxmoxAPI:
     """Stand-in for ``proxmoxer.ProxmoxAPI`` that never touches the network."""
 
     instances: list["FakeProxmoxAPI"] = []
-    response: Any = {"version": "8.2.4", "release": "8.2", "repoid": "abc"}
+    responses: dict[str, Any] = {}
     error: Exception | None = None
 
     def __init__(self, host: str, **kwargs: Any) -> None:
         self.host = host
         self.kwargs = kwargs
-        self.version = FakeVersionEndpoint(self.response, self.error)
+        self.version = FakeVersionEndpoint(self.responses, self.error)
         FakeProxmoxAPI.instances.append(self)
+
+    def __call__(self, path: str) -> FakeEndpoint:
+        return FakeEndpoint(
+            self.responses.get(path, []),
+            self.error,
+        )
 
 
 @pytest.fixture
 def fake_proxmox_api(monkeypatch: pytest.MonkeyPatch) -> type[FakeProxmoxAPI]:
     FakeProxmoxAPI.instances = []
-    FakeProxmoxAPI.response = {"version": "8.2.4", "release": "8.2", "repoid": "abc"}
+    FakeProxmoxAPI.responses = {
+        "version": "8.2.4",
+        "nodes": [
+            {"node": "pve1"},
+        ],
+        "cluster/resources": [],
+        "nodes/pve1/storage": [
+            {
+                "storage": "local",
+                "type": "dir",
+                "active": 1,
+                "enabled": 1,
+                "content": "iso,vztmpl,backup",
+            },
+            {
+                "storage": "ct",
+                "type": "zfs",
+                "active": 1,
+                "enabled": 1,
+                "content": "images,rootdir",
+            },
+        ],
+        "nodes/pve1/network": [
+            {
+                "iface": "vmbr0",
+                "type": "bridge",
+                "active": 1,
+                "autostart": 1,
+            },
+        ],
+        "nodes/pve1/storage/local/content": [
+            {
+                "volid": "local:vztmpl/almalinux-9-default_20240911_amd64.tar.xz",
+                "content": "vztmpl",
+                "format": "tgz",
+            },
+        ]
+    }
     FakeProxmoxAPI.error = None
     monkeypatch.setattr(pve, "ProxmoxAPI", FakeProxmoxAPI)
     return FakeProxmoxAPI

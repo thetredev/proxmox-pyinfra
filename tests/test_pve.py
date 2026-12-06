@@ -31,6 +31,7 @@ def test_create_client_passes_token_credentials(fake_proxmox_api):
 def test_get_version_returns_version_string(fake_proxmox_api):
     client = create_client(make_config())
 
+    print(get_version(client))
     assert get_version(client) == "8.2.4"
 
 

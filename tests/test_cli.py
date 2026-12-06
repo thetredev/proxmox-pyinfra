@@ -1,4 +1,5 @@
 import json
+import logging
 
 import pytest
 import requests
@@ -6,14 +7,14 @@ from proxmoxer import ResourceException
 
 from proxmox import cli
 
-# The smallest valid CT config: hostname and rootfs are required.
-MINIMAL_CT = 'hostname = "app"\n\nrootfs {\n  storage = "ct"\n  size    = "8G"\n}\n\n'
+from samples import MINIMAL_CT
 
 
 def test_version_prints_pve_version(pve_env, fake_proxmox_api, capsys):
     assert cli.main(["version"]) == 0
 
-    assert capsys.readouterr().out == "8.2.4\n"
+    captured = capsys.readouterr().out
+    assert captured == "8.2.4\n"
 
 
 def test_version_reads_credentials_from_dotenv(isolated_cwd, fake_proxmox_api, monkeypatch, capsys):
@@ -28,7 +29,8 @@ def test_version_reads_credentials_from_dotenv(isolated_cwd, fake_proxmox_api, m
 
     assert cli.main(["version"]) == 0
 
-    assert capsys.readouterr().out == "8.2.4\n"
+    captured = capsys.readouterr().out
+    assert captured == "8.2.4\n"
     assert fake_proxmox_api.instances[0].kwargs["token_value"] == "from-dotenv"
 
 
@@ -78,21 +80,41 @@ def test_version_reports_connection_error(pve_env, fake_proxmox_api, capsys):
     assert "host unreachable" in capsys.readouterr().err
 
 
-def test_ct_prints_parsed_config_as_json(isolated_cwd, capsys):
-    (isolated_cwd / "app.hcl").write_text(
-        f'{MINIMAL_CT}cpu {{\n  cores = 2\n}}\n\nnetwork "net0" {{\n'
-        f'  name   = "eth0"\n  bridge = "vmbr0"\n}}\n'
-    )
+def test_ct_prints_parsed_config_as_json(isolated_cwd, capsys, caplog, pve_env, fake_proxmox_api):
+    (isolated_cwd / "app.hcl").write_text(MINIMAL_CT)
+    exit_code = cli.main(["ct", "app.hcl", "--json"])
 
-    assert cli.main(["ct", "app.hcl"]) == 0
+    captured = capsys.readouterr()
+    out = captured.out
+    err = captured.err
 
-    out = capsys.readouterr().out
+    with caplog.at_level(logging.INFO):
+        logging.info("---------------- CLI OUTPUT ----------------")
+        logging.info("%s", out)
+        logging.info("---------------- CLI ERROR ----------------")
+        logging.info("%s", err)
+        logging.info("---------------- hcl file ----------------")
+        logging.info((isolated_cwd / "app.hcl").read_text())
+
+    print(json.loads(out))
+
+    assert exit_code == 0
     assert json.loads(out) == {
         "hostname": "app",
-        "rootfs": [{"storage": "ct", "size": "8G"}],
-        "cpu": [{"cores": 2}],
-        "network": [{"net0": {"name": "eth0", "bridge": "vmbr0"}}],
+        "ostype": "centos",
+        "ostemplate": "local:vztmpl/almalinux-9-default_20240911_amd64.tar.xz",
+        "cpu": [{
+            "cores": 1
+        }],
+        "memory": [{ "dedicated": 512 }],
+        "rootfs": [{
+            "storage": "local-lvm", "size": "8G"
+        }],
+        "network": [{
+            "net0": { "name": "eth0", "bridge": "vmbr0" }
+        }]
     }
+
 
 
 def test_ct_reports_missing_file(isolated_cwd, capsys):
@@ -124,10 +146,11 @@ def test_ct_reports_missing_required_options(isolated_cwd, capsys):
 
 
 def test_ct_requires_config_file(capsys):
-    with pytest.raises(SystemExit) as exc_info:
-        cli.main(["ct"])
+    assert cli.main(["ct"]) == 1
 
-    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "give a configuration file to plan, or --apply <plan file>" in captured.err
 
 
 def test_main_requires_a_command():

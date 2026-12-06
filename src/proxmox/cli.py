@@ -1,6 +1,7 @@
 """Command-line entry point for the proxmox tool."""
 
 import argparse
+import hashlib
 import json
 import sys
 from collections.abc import Callable, Sequence
@@ -11,6 +12,10 @@ from proxmoxer import AuthenticationError, ResourceException
 
 from proxmox.config import ConfigError, PveConfig
 from proxmox.ct import load_ct_config
+from proxmox.ct_state import Guest, PveReader
+from proxmox.plan import Confirm, PlanError, build_plan
+from proxmox.plan_render import headline, render_plan, summary
+from proxmox.planfile import PlanFileError, read_plan, write_plan
 from proxmox.pve import create_client, get_version
 
 
@@ -21,11 +26,79 @@ def print_version(_args: argparse.Namespace) -> int:
     return 0
 
 
-def print_ct_config(args: argparse.Namespace) -> int:
-    """Parse an HCL2 CT definition and print it as JSON."""
+def confirmer(assume_yes: bool) -> Confirm:
+    """Ask whether an existing CT is the one meant (or answer yes without asking)."""
+
+    def confirm(guest: Guest) -> bool:
+        question = (
+            f"A CT named {guest.name!r} already exists: CT {guest.vmid} - {guest.name} "
+            f"(node {guest.node}). Is this the CT you mean?"
+        )
+        if assume_yes:
+            print(f"{question} yes (--yes)")
+            return True
+        if not sys.stdin.isatty():
+            raise PlanError(
+                f"{question} Cannot ask here; pass --yes to confirm, or set vmid in the "
+                f"configuration"
+            )
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+    return confirm
+
+
+def run_ct(args: argparse.Namespace) -> int:
+    """Plan a container (the default), optionally store the plan, or apply a stored plan."""
+    if args.apply is not None:
+        return apply_plan(args)
+    if args.config_file is None:
+        raise ConfigError("give a configuration file to plan, or --apply <plan file>")
+    if args.force:
+        raise ConfigError("--force only works together with --apply")
+
+    if not args.config_file.exists():
+        raise ConfigError(f"cannot read config file {args.config_file.as_posix()}: not found")
+
     config = load_ct_config(args.config_file)
-    print(json.dumps(config, indent=2))
+
+    if args.json:
+        print(json.dumps(config, indent=2))
+        return 0
+
+    sha256 = hashlib.sha256(args.config_file.read_bytes()).hexdigest()
+    reader = PveReader(create_client(PveConfig.from_env()))
+    plan = build_plan(
+        config,
+        reader,
+        config_path=str(args.config_file),
+        config_sha256=sha256,
+        confirm=confirmer(args.yes),
+    )
+    if args.store is None:
+        print(render_plan(plan))
+        return 0 if plan.ok else 1
+
+    # --store: save the plan instead of printing the diff; show the diff only if it cannot be saved
+    if not plan.ok:
+        print(render_plan(plan))
+        print(f"error: not storing a plan that cannot be applied: {args.store}", file=sys.stderr)
+        return 1
+    write_plan(plan, args.store)
+    print(f"{headline(plan)}\n{summary(plan)}\nPlan saved to {args.store}")
     return 0
+
+
+def apply_plan(args: argparse.Namespace) -> int:
+    """Apply a stored plan (not implemented yet)."""
+    if args.config_file is not None:
+        raise ConfigError("--apply takes a plan file, not a configuration file")
+    if args.store is not None:
+        raise ConfigError("--store cannot be combined with --apply")
+    plan = read_plan(args.apply)
+    raise ConfigError(
+        f"{args.apply} is a valid plan for CT {plan.hostname!r} ({len(plan.steps)} step(s)), but "
+        f"applying plans is not implemented yet"
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -40,10 +113,36 @@ def build_parser() -> argparse.ArgumentParser:
 
     ct_parser = subparsers.add_parser(
         "ct",
-        help="parse an HCL2 container definition and print it as JSON",
+        help="plan a container: compare an HCL2 definition with the node (nothing is changed)",
+        description=(
+            "Compare a container definition with the node and print what would change. This is "
+            "always a dry run; it never changes anything on the node."
+        ),
     )
-    ct_parser.add_argument("config_file", type=Path, metavar="CONFIG_FILE")
-    ct_parser.set_defaults(handler=print_ct_config)
+    ct_parser.add_argument("config_file", nargs="?", type=Path, metavar="CONFIG_FILE")
+    ct_parser.add_argument("--json", action="store_true", help="Pretty print the parsed and validated HCL2 configuration as JSON")
+    ct_parser.add_argument(
+        "--store",
+        type=Path,
+        metavar="PLAN_FILE",
+        help="also save the plan to a (binary) file that --apply can use",
+    )
+    ct_parser.add_argument(
+        "--apply",
+        type=Path,
+        metavar="PLAN_FILE",
+        help="apply a stored plan, unless the node changed since the plan was made",
+    )
+    ct_parser.add_argument(
+        "--force", action="store_true", help="with --apply: apply even if the node has changed"
+    )
+    ct_parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="answer yes when asked whether an existing CT with the same hostname is meant",
+    )
+    ct_parser.set_defaults(handler=run_ct)
 
     return parser
 
@@ -55,6 +154,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         return handler(args)
-    except (ConfigError, AuthenticationError, ResourceException, requests.RequestException) as exc:
+    except (
+        ConfigError,
+        PlanError,
+        PlanFileError,
+        AuthenticationError,
+        ResourceException,
+        requests.RequestException,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

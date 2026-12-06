@@ -1,0 +1,169 @@
+"""Building a plan: compare the configuration with the live CT and decide what has to be done.
+
+Like ``terraform plan`` this only reads; it never changes anything on the node.
+"""
+
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+from typing import Any
+
+from proxmox.ct_checks import Probe, run_checks
+from proxmox.ct_model import CREATE_ONLY_KEYS, canonicalize, diff_config
+from proxmox.ct_params import create_steps, update_steps
+from proxmox.ct_state import Guest, PveReader
+from proxmox.plan_model import (
+    ACTION_CREATE,
+    ACTION_NONE,
+    ACTION_UPDATE,
+    Plan,
+    state_digest,
+)
+
+Confirm = Callable[[Guest], bool]
+
+
+class PlanError(Exception):
+    """The plan cannot be made (an ambiguous target, a missing node, an unconfirmed CT, ...)."""
+
+
+def build_plan(
+    config: Mapping[str, Any],
+    reader: PveReader,
+    *,
+    config_path: str,
+    config_sha256: str,
+    confirm: Confirm,
+    now: datetime | None = None,
+) -> Plan:
+    """Plan what it takes to make the CT described by ``config`` exist and match it.
+
+    ``config`` is a validated config (see ``load_ct_config``). ``confirm`` is asked whether an
+    existing CT with the same hostname is the one meant.
+    """
+    desired = canonicalize(config)
+    hostname = desired["hostname"]
+    guests = reader.guests()
+    target = _find_target(desired, guests, confirm)
+    created = (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    common: dict[str, Any] = {
+        "hostname": hostname,
+        "config_file": config_path,
+        "config_sha256": config_sha256,
+        "created": created,
+        "desired": desired,
+    }
+
+    if target is None:
+        return _plan_create(desired, reader, guests, common)
+    return _plan_update(desired, reader, target, common)
+
+
+def _find_target(desired: Mapping[str, Any], guests: list[Guest], confirm: Confirm) -> Guest | None:
+    """The existing CT the configuration is about, or None if a new one has to be created."""
+    vmid = desired.get("vmid")
+    if vmid is not None:
+        match = next((guest for guest in guests if guest.vmid == vmid), None)
+        if match is not None and match.kind != "lxc":
+            raise PlanError(f"ID {vmid} belongs to a virtual machine ({match.name}), not a CT")
+        return match
+
+    hostname = desired["hostname"]
+    named = [guest for guest in guests if guest.kind == "lxc" and guest.name == hostname]
+    if len(named) > 1:
+        ids = ", ".join(str(guest.vmid) for guest in named)
+        raise PlanError(f"several CTs are named {hostname!r} (IDs {ids}); set vmid to choose one")
+    if named and not confirm(named[0]):
+        raise PlanError(
+            f"CT {named[0].vmid} - {hostname} was not confirmed; set vmid in the configuration "
+            f"to name the CT explicitly"
+        )
+    return named[0] if named else None
+
+
+def _choose_node(desired: Mapping[str, Any], nodes: list[str]) -> str:
+    node = desired.get("node")
+    if node is not None:
+        if node not in nodes:
+            raise PlanError(f"node {node!r} does not exist (nodes: {', '.join(nodes)})")
+        return node
+    if len(nodes) == 1:
+        return nodes[0]
+    raise PlanError(f"the cluster has several nodes ({', '.join(nodes)}); set node in the configuration")
+
+
+def _plan_create(
+    desired: dict[str, Any], reader: PveReader, guests: list[Guest], common: dict[str, Any]
+) -> Plan:
+    node = _choose_node(desired, reader.nodes())
+    warnings = [
+        f"a CT named {desired['hostname']!r} already exists (ID {guest.vmid}); the new one has "
+        f"ID {desired['vmid']}"
+        for guest in guests
+        if guest.kind == "lxc" and guest.name == desired["hostname"]
+    ]
+    changes = diff_config(desired, {}, existing=False)
+    checks = run_checks(desired, {}, changes, Probe(reader, node), create=True)
+    return Plan(
+        action=ACTION_CREATE,
+        node=node,
+        vmid=desired.get("vmid"),
+        prior=None,
+        prior_digest=None,
+        api_digest=None,
+        changes=changes,
+        checks=checks,
+        steps=create_steps(node, desired.get("vmid"), desired),
+        warnings=warnings,
+        **common,
+    )
+
+
+def _plan_update(
+    desired: dict[str, Any], reader: PveReader, target: Guest, common: dict[str, Any]
+) -> Plan:
+    if desired.get("node") not in (None, target.node):
+        raise PlanError(
+            f"CT {target.vmid} is on node {target.node!r}, but the configuration says "
+            f"{desired['node']!r}; moving a CT to another node is not part of the plan"
+        )
+    current = reader.read_ct(target, with_firewall="firewall" in desired)
+    changes = diff_config(desired, current.canonical, existing=True)
+    checks = run_checks(desired, current.canonical, changes, Probe(reader, target.node), create=False)
+
+    steps = update_steps(
+        target.node,
+        target.vmid,
+        desired,
+        current.canonical,
+        current.slots,
+        changes,
+        api_digest=current.api_digest,
+    )
+    return Plan(
+        action=ACTION_UPDATE if changes else ACTION_NONE,
+        node=target.node,
+        vmid=target.vmid,
+        prior=current.canonical,
+        prior_digest=state_digest(current.canonical),
+        api_digest=current.api_digest,
+        changes=changes,
+        checks=checks,
+        steps=steps,
+        warnings=_ignored_warnings(desired),
+        **common,
+    )
+
+
+def _ignored_warnings(desired: Mapping[str, Any]) -> list[str]:
+    """Create-only options in the configuration are ignored for a CT that already exists."""
+    warnings = []
+    if "ostemplate" in desired:
+        warnings.append("ostemplate is ignored: the CT already has a root filesystem")
+    ignored = [
+        key
+        for key in CREATE_ONLY_KEYS
+        if key in desired and key not in ("ostemplate", "vmid", "node")
+    ]
+    if ignored:
+        warnings.append(f"only used when a CT is created, so ignored: {', '.join(ignored)}")
+    return warnings
