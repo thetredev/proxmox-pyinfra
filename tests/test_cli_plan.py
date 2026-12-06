@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -8,7 +9,7 @@ from plan_samples import drifted_responses, new_ct_responses
 from samples import ALMALINUX_SAMPLE
 
 from proxmox import cli
-from proxmox.plan_model import ACTION_NONE, ACTION_UPDATE
+from proxmox.plan_model import ACTION_NONE, ACTION_UPDATE, Change
 from proxmox.planfile import read_plan
 from proxmox.ssh import ShellError
 
@@ -281,16 +282,97 @@ def test_apply_shows_the_plan_in_color_on_a_terminal(pve, tmp_path, monkeypatch,
     assert "\033[38;5;208m[requires reboot]\033[0m" in out
 
 
-def test_apply_reports_what_still_differs(pve, tmp_path, capsys):
+def test_apply_plans_again_and_reports_what_still_differs(pve, tmp_path, capsys):
     path = stored_plan(pve, tmp_path)
-    pve(drifted_responses())  # the node does not change when written to
+    api = pve(drifted_responses())  # the node does not change when written to
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 1
+
+    out = capsys.readouterr().out
+    assert "Applied 6 step(s), but CT 100 still differs:" in out
+    assert "Planning " in out and "again ..." in out
+    assert "Applied 6 more step(s), but CT 100 still differs:" in out
+    assert "~ memory.dedicated: 256 -> 512" in out
+    assert len(api.writes) == 12  # the same steps, once per round
+
+
+def test_apply_applies_what_the_second_plan_finds(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+    rounds = []
+
+    def after_write(method, path_, params):
+        if path_.endswith("/lxc/100/config"):  # the first round leaves one difference behind
+            rounds.append(params)
+            responses.update(alma_responses())
+            if len(rounds) == 1:
+                responses["nodes/pve/lxc/100/config"]["memory"] = 256
+
+    pve(responses, on_write=after_write)
     capsys.readouterr()
 
     assert cli.main(["ct", "--apply", str(path)]) == 0
 
     out = capsys.readouterr().out
     assert "Applied 6 step(s), but CT 100 still differs:" in out
-    assert "~ memory.dedicated: 256 -> 512" in out
+    assert "  ~ memory.dedicated: 256 -> 512" in out
+    assert "Applying 1 step(s) to CT 100 on node pve:" in out
+    assert "Applied 1 more step(s). CT 100 now matches the configuration." in out
+    assert [p["memory"] for p in rounds if "memory" in p] == [512, 512]
+
+
+def test_the_second_plan_may_find_nothing_left(pve, tmp_path, capsys, monkeypatch):
+    path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+    pve(responses, **converging(responses, alma_responses))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "Applied 6 step(s). CT 100 now matches the configuration." in out
+    assert "Planning" not in out  # nothing differed after the first round
+
+
+def test_the_second_plan_needs_the_unchanged_configuration_file(pve, tmp_path, capsys):
+    config = tmp_path / "ct.hcl"
+    config.write_text(Path(CONFIG).read_text(encoding="utf-8"), encoding="utf-8")
+    pve(drifted_responses())
+    plan_path = tmp_path / "plan.bin"
+    cli.main(["ct", str(config), "--yes", "--store", str(plan_path)])
+    config.write_text(config.read_text(encoding="utf-8") + "\ntty = 3\n", encoding="utf-8")
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(plan_path)]) == 1
+
+    captured = capsys.readouterr()
+    assert "Applied 6 step(s), but CT 100 still differs:" in captured.out
+    assert "Not planning again" in captured.err and "gone or changed" in captured.err
+
+    config.unlink()
+    pve(drifted_responses())
+
+    assert cli.main(["ct", "--apply", str(plan_path)]) == 1
+    assert "Not planning again" in capsys.readouterr().err
+
+
+def test_a_second_plan_that_cannot_be_applied_is_not_applied(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+
+    def after_write(method, path_, params):
+        responses["nodes/pve/network"] = [{"iface": "vmbr0", "type": "bridge"}]  # vmbr1 vanishes
+
+    api = pve(responses, on_write=after_write)
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 1
+
+    captured = capsys.readouterr()
+    assert "[FAILED] network[net1].bridge" in captured.out
+    assert "not applying a plan that cannot be applied" in captured.err
+    assert len(api.writes) == 6  # only the first round ran
 
 
 def test_apply_refuses_when_the_node_changed(pve, tmp_path, capsys):
@@ -526,3 +608,34 @@ def test_apply_reports_ssh_errors(pve, tmp_path, capsys):
     assert cli.main(["ct", "--apply", str(path)]) == 1
 
     assert "error: SSH to root@pve:22 failed: refused" in capsys.readouterr().err
+
+
+def test_a_second_plan_with_nothing_to_do_is_a_success(pve, tmp_path, capsys, monkeypatch):
+    path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+    pve(responses, **converging(responses, alma_responses))
+    # the first round's leftovers are gone by the time the node is planned again
+    monkeypatch.setattr(cli, "apply_plan", _apply_with_leftovers(cli.apply_plan))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 0
+
+    assert "Nothing to apply" in capsys.readouterr().out
+
+
+def _apply_with_leftovers(real):
+    from dataclasses import replace
+
+    calls = []
+
+    def apply(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if not calls:
+            calls.append(1)
+            return replace(result, remaining=_FAKE_LEFTOVER)
+        return result
+
+    return apply
+
+
+_FAKE_LEFTOVER = [Change("memory.dedicated", "change", 256, 512)]

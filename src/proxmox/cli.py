@@ -7,6 +7,7 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import requests
 from proxmoxer import AuthenticationError, ResourceException
@@ -14,12 +15,14 @@ from proxmoxer import AuthenticationError, ResourceException
 from proxmox.apply import ApplyError, apply_plan
 from proxmox.config import ConfigError, PveConfig
 from proxmox.ct import load_ct_config
+from proxmox.ct_model import canonicalize
 from proxmox.ct_state import Guest, PveReader
-from proxmox.plan import Confirm, PlanError, build_plan
+from proxmox.plan import Confirm, PlanError, build_plan, plan_desired
+from proxmox.plan_model import Plan
 from proxmox.plan_render import describe_change, headline, render_plan, summary
 from proxmox.planfile import PlanFileError, read_plan, write_plan
 from proxmox.pve import create_client, get_version
-from proxmox.ssh import ShellError, create_shell
+from proxmox.ssh import NodeShell, ShellError, create_shell
 
 
 def print_version(_args: argparse.Namespace) -> int:
@@ -106,10 +109,12 @@ def run_apply(args: argparse.Namespace) -> int:
 
     plan = read_plan(args.apply)
     pve_config = PveConfig.from_env()
+    client = create_client(pve_config)
+    shell = create_shell(pve_config)
     result = apply_plan(
         plan,
-        create_client(pve_config),
-        shell=create_shell(pve_config),
+        client,
+        shell=shell,
         force=args.force,
         confirm=confirmer(args.yes),
         progress=print,
@@ -120,8 +125,55 @@ def run_apply(args: argparse.Namespace) -> int:
     if result.remaining:
         print(f"\nApplied {result.executed} step(s), but CT {result.vmid} still differs:")
         print("\n".join(f"  {describe_change(change)}" for change in result.remaining))
-    else:
-        print(f"\nApplied {result.executed} step(s). CT {result.vmid} now matches the configuration.")
+        return apply_again(plan, result.vmid, client, shell, args)
+    print(f"\nApplied {result.executed} step(s). CT {result.vmid} now matches the configuration.")
+    return 0
+
+
+def apply_again(
+    plan: Plan, vmid: int | None, client: Any, shell: NodeShell | None, args: argparse.Namespace
+) -> int:
+    """Plan the same configuration file again after an apply, and apply what is still left.
+
+    Some things only settle once the first round is done (the order of firewall rules, for one),
+    so the second plan is made against the node as it is now. This happens once.
+    """
+    path = Path(plan.config_file)
+    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != plan.config_sha256:
+        print(
+            f"\nNot planning again: {plan.config_file} is gone or changed since the plan was made.",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"\nPlanning {plan.config_file} again ...")
+    desired = canonicalize(load_ct_config(path))
+    desired["vmid"] = vmid
+    second = plan_desired(
+        desired,
+        PveReader(client, shell),
+        config_path=plan.config_file,
+        config_sha256=plan.config_sha256,
+        confirm=lambda guest: True,  # the CT was just applied to: the ID says which one it is
+    )
+    if not second.ok:
+        print(render_plan(second, color=use_color()))
+        print("error: not applying a plan that cannot be applied", file=sys.stderr)
+        return 1
+    result = apply_plan(
+        second,
+        client,
+        shell=shell,
+        force=False,
+        confirm=confirmer(args.yes),
+        progress=print,
+        color=use_color(),
+    )
+    if result.remaining:
+        print(f"\nApplied {result.executed} more step(s), but CT {result.vmid} still differs:")
+        print("\n".join(f"  {describe_change(change)}" for change in result.remaining))
+        return 1
+    print(f"\nApplied {result.executed} more step(s). CT {result.vmid} now matches the configuration.")
     return 0
 
 

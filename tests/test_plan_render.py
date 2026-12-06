@@ -344,3 +344,13 @@ def test_checks_have_no_color_by_default():
 
     assert "\033[" not in text
     assert "  [ok] a: fine\n  [FAILED] b: bad" in text
+
+
+def test_a_plan_without_checks_has_no_checks_section():
+    plan, _ = build(drifted_responses())
+    plan.checks = []
+
+    text = render_plan(plan)
+
+    assert "Checks:" not in text
+    assert "Changes:" in text and "Warnings:" in text
