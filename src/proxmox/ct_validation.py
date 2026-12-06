@@ -81,6 +81,8 @@ _TOP_LEVEL_KEYS = (
     "ssh_public_keys",
     "start",
     "ha_managed",
+    # after applying
+    "boot",
     # general behaviour
     "ostype",
     "architecture",
@@ -119,6 +121,7 @@ _BOOLEAN_OPTIONS = (
     "console",
     "start",
     "ha_managed",
+    "boot",
 )
 _FEATURE_FLAGS = ("force_rw_sys", "fuse", "keyctl", "mknod", "nesting")
 _FEATURES_KEYS = (*_FEATURE_FLAGS, "mount")

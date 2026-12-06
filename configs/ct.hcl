@@ -122,6 +122,15 @@ ostemplate = "local:vztmpl/almalinux-9-default_20240911_amd64.tar.xz"
 ##   Add the container as an HA resource after creating it.
 # ha_managed = false
 
+## boot (boolean, default false)
+##   Boot the container once `proxmox ct --apply` has succeeded (both rounds, if a second one was
+##   needed). Unlike `start`, which only acts when the CT is created, `boot` is checked after
+##   every successful apply: a CT that is stopped is started, one that runs is left alone, and
+##   `boot = false` (or leaving it out) never stops anything. Not compared with the CT; an apply
+##   that fails or leaves differences behind boots nothing. Changes that only take effect after
+##   a reboot (the plan says so) are not applied by this: it does not restart a running CT.
+# boot = true
+
 
 ## =============================================================================================
 ## General behaviour

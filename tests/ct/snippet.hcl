@@ -12,6 +12,7 @@ password        = "change-me"
 ssh_public_keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl a@b"]
 start           = true
 ha_managed      = false
+boot            = true
 
 ostype        = "debian"
 architecture  = "amd64"

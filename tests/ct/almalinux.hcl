@@ -4,6 +4,7 @@ ostemplate    = "local:vztmpl/almalinux-10-default_20250930_amd64.tar.xz"
 architecture  = "amd64"
 unprivileged  = true
 start_on_boot = true
+boot          = true
 
 description = <<-EOT
 ## Some AlmaLinux CT

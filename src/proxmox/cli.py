@@ -12,7 +12,7 @@ from typing import Any
 import requests
 from proxmoxer import AuthenticationError, ResourceException
 
-from proxmox.apply import ApplyError, apply_plan
+from proxmox.apply import ApplyError, apply_plan, start_ct
 from proxmox.destroy import destroy_ct, referenced_disks
 from proxmox.config import ConfigError, PveConfig
 from proxmox.ct import load_ct_config
@@ -155,7 +155,18 @@ def loads_plan_from_stdin() -> Plan:
 def apply_and_report(
     plan: Plan, pve_config: PveConfig, shell: NodeShell | None, args: argparse.Namespace
 ) -> int:
+    """Apply (and apply again if something is left), then boot the CT if ``boot = true``."""
     client = create_client(pve_config)
+    status, vmid = apply_rounds(plan, client, shell, args)
+    if status == 0 and plan.desired.get("boot") and vmid is not None:
+        start_ct(client, plan.node, vmid, progress=print)
+    return status
+
+
+def apply_rounds(
+    plan: Plan, client: Any, shell: NodeShell | None, args: argparse.Namespace
+) -> tuple[int, int | None]:
+    """Apply the plan, then plan again and apply what is left; (exit status, CT ID)."""
     result = apply_plan(
         plan,
         client,
@@ -166,13 +177,13 @@ def apply_and_report(
         color=use_color(),
     )
     if result.executed == 0:
-        return 0
+        return 0, result.vmid
     if result.remaining:
         print(f"\nApplied {result.executed} step(s), but CT {result.vmid} still differs:")
         print("\n".join(f"  {describe_change(change)}" for change in result.remaining))
-        return apply_again(plan, result.vmid, client, shell, args)
+        return apply_again(plan, result.vmid, client, shell, args), result.vmid
     print(f"\nApplied {result.executed} step(s). CT {result.vmid} now matches the configuration.")
-    return 0
+    return 0, result.vmid
 
 
 def apply_again(

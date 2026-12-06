@@ -133,6 +133,38 @@ def apply_plan(
     return ApplyResult(vmid, len(steps), remaining, replanned)
 
 
+def start_ct(
+    api: Any,
+    node: str | None,
+    vmid: int,
+    *,
+    progress: Progress,
+    task_timeout: float = DEFAULT_TASK_TIMEOUT,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Boot the CT unless it already runs (``boot = true``); True if it was started.
+
+    Nothing else is touched: a CT that runs is left running, and ``boot = false`` never stops one.
+    """
+    guest = next((g for g in PveReader(api).guests() if g.vmid == vmid), None)
+    if guest is None or guest.kind != "lxc":
+        raise ApplyError(f"cannot boot CT {vmid}: it does not exist")
+    if guest.status == "running":
+        progress(f"CT {vmid} - {guest.name} is already running.")
+        return False
+    progress(f"Booting CT {vmid} - {guest.name} ...")
+    try:
+        result = api(f"nodes/{guest.node}/lxc/{vmid}/status/start").post()
+    except (ResourceException, requests.RequestException) as exc:
+        raise ApplyError(f"booting CT {vmid} failed: {exc}") from exc
+    if isinstance(result, str) and result.startswith("UPID:"):
+        wait_for_task(api, result, task_timeout, poll_interval, sleep, monotonic)
+    progress(f"CT {vmid} - {guest.name} is running.")
+    return True
+
+
 # --- is the node still as planned? -----------------------------------------------------
 
 

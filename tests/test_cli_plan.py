@@ -855,3 +855,109 @@ def test_destroy_removed_disks_belongs_to_planning(pve, tmp_path, capsys):
 
     assert cli.main(["ct", CONFIG, "--json", "--destroy-removed-disks"]) == 1
     assert "no meaning with --json" in capsys.readouterr().err
+
+
+# --- boot = true -----------------------------------------------------------------------
+
+BOOT_PATH = "nodes/pve/lxc/100/status/start"
+BOOT_UPID = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzstart:100:root@pam:"
+
+
+def stopped(responses):
+    responses["cluster/resources"][0]["status"] = "stopped"
+    responses[f"POST {BOOT_PATH}"] = BOOT_UPID
+    responses[f"nodes/pve/tasks/{BOOT_UPID}/status"] = {"status": "stopped", "exitstatus": "OK"}
+    return responses
+
+
+def boot_writes(api):
+    return [path for _, path, _ in api.writes if path == BOOT_PATH]
+
+
+def config_with(tmp_path, boot_line):
+    text = Path(CONFIG).read_text(encoding="utf-8")
+    text = text.replace("boot          = true\n", boot_line)
+    path = tmp_path / "boot.hcl"
+    path.write_text(text, encoding="utf-8")
+    return str(path)
+
+
+def test_the_ct_is_booted_after_a_successful_apply(pve, tmp_path, capsys):
+    responses = stopped(drifted_responses())
+    api = pve(responses, **converging(responses, lambda: stopped(alma_responses())))
+    capsys.readouterr()
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+
+    out = capsys.readouterr().out
+    assert out.index("now matches the configuration") < out.index("Booting CT 100 - alma ...")
+    assert out.rstrip().endswith("CT 100 - alma is running.")
+    assert boot_writes(api) == [BOOT_PATH]
+
+
+def test_boot_also_happens_when_there_is_nothing_to_apply(pve, capsys):
+    api = pve(stopped(alma_responses()))
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+
+    assert "Nothing to apply" in capsys.readouterr().out
+    assert boot_writes(api) == [BOOT_PATH]
+
+
+@pytest.mark.parametrize("line", ["boot          = false\n", ""])
+def test_a_ct_is_not_booted_unless_boot_is_true(pve, tmp_path, capsys, line):
+    api = pve(stopped(alma_responses()))
+
+    assert cli.main(["ct", config_with(tmp_path, line), "--yes", "--apply"]) == 0
+
+    assert boot_writes(api) == []
+    assert "Booting" not in capsys.readouterr().out
+
+
+def test_a_ct_that_runs_stays_running(pve, capsys):
+    api = pve(alma_responses())
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+
+    assert "CT 100 - alma is already running." in capsys.readouterr().out
+    assert boot_writes(api) == []
+
+
+def test_nothing_is_booted_if_the_apply_leaves_differences(pve, tmp_path, capsys):
+    api = pve(stopped(drifted_responses()))  # the node never changes: both rounds leave a difference
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 1
+
+    assert boot_writes(api) == []
+
+
+def test_nothing_is_booted_if_the_apply_fails(pve, capsys):
+    responses = stopped(drifted_responses())
+    responses["PUT nodes/pve/lxc/100/config"] = ResourceException(500, "Internal Server Error", "boom")
+    api = pve(responses)
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 1
+
+    assert boot_writes(api) == []
+
+
+def test_boot_is_part_of_a_stored_plan(pve, tmp_path, capsys):
+    responses = stopped(drifted_responses())
+    pve(responses)
+    plan_path = tmp_path / "plan.bin"
+    cli.main(["ct", CONFIG, "--yes", "--store", str(plan_path)])
+    assert read_plan(plan_path).desired["boot"] is True
+    api = pve(responses, **converging(responses, lambda: stopped(alma_responses())))
+
+    assert cli.main(["ct", "--apply", str(plan_path)]) == 0
+
+    assert boot_writes(api) == [BOOT_PATH]
+
+
+def test_boot_is_not_a_difference(pve, capsys):
+    pve(stopped(alma_responses()))
+
+    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Plan: no changes needed." in out and "boot" not in out

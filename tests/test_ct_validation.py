@@ -2332,3 +2332,13 @@ def test_lxc_and_cgroup2_must_be_blocks(value):
 @pytest.mark.parametrize("path", ["/dev/a;b", "/dev/a=b", "/dev/a$b", "/dev/a'b", "/dev/ä"])
 def test_device_paths_must_be_ones_that_can_be_written_into_the_config_file(path):
     assert_invalid(lambda c: c.update(devices=[path]), "devices: expected a path like /dev/net/tun")
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_boot_valid(value):
+    assert_valid(lambda c: c.update(boot=value))
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_boot_invalid(value):
+    assert_invalid(lambda c: c.update(boot=value), "boot must be true or false")

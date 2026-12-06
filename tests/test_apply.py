@@ -928,3 +928,82 @@ def test_the_destroy_call_works_without_a_config_digest():
     run(plan, api)
 
     assert api.writes[-1][2] == {"delete": "unused0"}
+
+
+# --- boot ------------------------------------------------------------------------------
+
+
+from proxmox.apply import start_ct  # noqa: E402
+
+START = "nodes/pve/lxc/100/status/start"
+START_UPID = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzstart:100:root@pam:"
+
+
+def stopped_ct_node():
+    responses = alma_responses()
+    responses["cluster/resources"][0]["status"] = "stopped"
+    responses[f"POST {START}"] = START_UPID
+    responses[f"nodes/pve/tasks/{START_UPID}/status"] = {"status": "stopped", "exitstatus": "OK"}
+    return responses, FakeApi(responses)
+
+
+def boot(api, vmid=100):
+    messages: list[str] = []
+    return start_ct(api, "pve", vmid, progress=messages.append, sleep=lambda s: None), messages
+
+
+def test_a_stopped_ct_is_booted_and_the_task_awaited():
+    responses, api = stopped_ct_node()
+    states = iter([{"status": "running"}, {"status": "stopped", "exitstatus": "OK"}])
+    responses[f"nodes/pve/tasks/{START_UPID}/status"] = lambda **_: next(states)
+
+    started, messages = boot(api)
+
+    assert started is True
+    assert api.writes == [("POST", START, {})]
+    assert messages == ["Booting CT 100 - alma ...", "CT 100 - alma is running."]
+
+
+def test_a_ct_that_runs_is_left_alone():
+    api = FakeApi(alma_responses())
+
+    started, messages = boot(api)
+
+    assert started is False and api.writes == []
+    assert messages == ["CT 100 - alma is already running."]
+
+
+def test_booting_without_a_task_is_fine():
+    responses, api = stopped_ct_node()
+    responses[f"POST {START}"] = None
+
+    assert boot(api)[0] is True
+
+
+@pytest.mark.parametrize("vmid", [999, 100])
+def test_a_ct_that_does_not_exist_cannot_be_booted(vmid):
+    responses, api = stopped_ct_node()
+    if vmid == 100:
+        responses["cluster/resources"][0]["type"] = "qemu"
+
+    with pytest.raises(ApplyError, match=f"cannot boot CT {vmid}: it does not exist"):
+        boot(api, vmid)
+
+    assert api.writes == []
+
+
+def test_a_refused_boot_is_an_error():
+    responses, api = stopped_ct_node()
+    responses[f"POST {START}"] = ResourceException(500, "Internal Server Error", "startup for container '100' failed")
+
+    with pytest.raises(ApplyError, match="booting CT 100 failed: 500 Internal Server Error"):
+        boot(api)
+
+
+def test_a_failed_boot_task_is_an_error():
+    responses, api = stopped_ct_node()
+    responses[f"nodes/pve/tasks/{START_UPID}/status"] = {"status": "stopped", "exitstatus": "command 'lxc-start' failed"}
+    responses[f"nodes/pve/tasks/{START_UPID}/log"] = []
+
+    with pytest.raises(ApplyError, match="task failed"):
+        boot(api)

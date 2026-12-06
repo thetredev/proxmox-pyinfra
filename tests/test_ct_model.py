@@ -1202,3 +1202,11 @@ def test_an_empty_lxc_controller_block_removes_its_rules():
 
 def test_a_raw_controller_the_ct_has_no_rules_for_has_nothing_to_reset():
     assert "lxc" not in complete("", {"lxc": {"cgroup2": {}}})
+
+
+def test_boot_is_kept_in_the_configuration_but_never_compared():
+    desired = canon("boot = true\n")
+
+    assert desired["boot"] is True
+    assert all(change.path != "boot" for change in diff_config(desired, alma_current(), existing=True))
+    assert all(change.path != "boot" for change in diff_config(desired, {}, existing=False))

@@ -34,6 +34,8 @@ CREATE_ONLY_KEYS = (
     "start",
     "ha_managed",
 )
+# Options of this tool, not of the CT: what to do once an apply has succeeded. Never compared.
+APPLY_ONLY_KEYS = ("boot",)
 SCALAR_KEYS = (
     "hostname",
     "description",
@@ -257,7 +259,7 @@ def gib(size: str) -> str:
 def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
     """Convert a validated, parsed HCL config (see ``load_ct_config``) to canonical form."""
     out: dict[str, Any] = {}
-    for key in (*CREATE_ONLY_KEYS, *SCALAR_KEYS):
+    for key in (*CREATE_ONLY_KEYS, *SCALAR_KEYS, *APPLY_ONLY_KEYS):
         if key in config:
             out[key] = copy.deepcopy(config[key])
     if "description" in out:
