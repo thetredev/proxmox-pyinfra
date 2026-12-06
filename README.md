@@ -39,6 +39,7 @@ change only take effect after a reboot of a running CT; the plan says so.
 ... assuming the following prerequisites are met:
 - An API token for a non-root user is created
 - A `.env` file is setup for the `proxmox` CLI to use
+- The CT template to use is present on the storage, we will use `local:vztmpl/almalinux-10-default_20250930_amd64.tar.xz` as example
 
 Prepare the Proxmox host:
 ```
