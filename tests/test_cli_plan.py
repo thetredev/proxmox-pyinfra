@@ -1028,7 +1028,7 @@ def test_configure_boots_the_ct_and_then_configures_it(pve, infra_dir, tmp_path,
     out = capsys.readouterr().out
     assert boot_writes(api) == [BOOT_PATH]
     assert out.index("CT 100 - alma is running.") < out.index(f"Configuring CT 100 with {infra_dir.resolve()}")
-    assert configured == [{"infra": infra_dir.resolve(), "vmid": 100}]
+    assert configured == [{"infra": infra_dir.resolve(), "vmid": 100, "just_booted": True}]
 
 
 def test_configure_uses_the_id_of_a_ct_that_was_just_created(pve, tmp_path, infra_dir, configured, capsys):
@@ -1126,3 +1126,19 @@ def test_configure_ct_runs_the_configure_routine(monkeypatch, pve_env, infra_dir
     assert (calls[0]["vmid"], calls[0]["via"], calls[0]["wait_timeout"]) == (105, "auto", 300)
     assert calls[0]["node_login"] == cli.NodeLogin("pve.example.invalid", "root", 22)
     calls[0]["progress"]("hello")
+
+
+def test_a_ct_that_was_just_booted_is_not_offered_to_be_started(pve, infra_dir, tmp_path, monkeypatch, capsys):
+    """The cluster resources can still say "stopped" right after the boot task: do not ask again."""
+    responses = stopped(alma_responses())
+    api = pve(responses)  # the status never changes: the cluster lags behind the boot
+    calls = []
+    monkeypatch.setattr(cli, "configure", lambda **kwargs: calls.append(kwargs) or 0)
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail(f"asked: {prompt}"))
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir)]) == 0
+
+    assert boot_writes(api) == [BOOT_PATH]
+    assert calls[0]["start"] is None
+    assert "is stopped. Start it?" not in capsys.readouterr().out

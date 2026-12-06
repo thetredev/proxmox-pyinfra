@@ -19,12 +19,16 @@ from proxmox.configure import (
     INVENTORY_PROBE,
     STRIPPED_ENV,
     VIA_PCT,
+    INTERNET_HOST,
+    PING_TIMEOUT,
     WAIT_INTERVAL,
     NodeLogin,
     Online,
     Target,
     build_argv,
     check_infra_dir,
+    candidate_addresses,
+    check_internet,
     choose_connection,
     clean_env,
     configure,
@@ -35,6 +39,7 @@ from proxmox.configure import (
     inventory_has_hosts,
     inventory_name,
     pct_inventory_name,
+    ping_command,
     pick_address,
     run_pyinfra,
     ssh_responds,
@@ -43,6 +48,7 @@ from proxmox.configure import (
 )
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import PlanError
+from proxmox.ssh import ShellError
 
 CT = "nodes/pve/lxc/100"
 CONFIG = f"{CT}/config"
@@ -94,7 +100,7 @@ def scripted(*values):
     return answer
 
 
-def wait(api, *, timeout: float = 10, guest: Guest = ALMA, clock: Clock | None = None):
+def wait(api, *, timeout: float = 10, guest: Guest = ALMA, clock: Clock | None = None, internet=None):
     clock = clock or Clock()
     messages: list[str] = []
     online = wait_until_online(
@@ -104,6 +110,7 @@ def wait(api, *, timeout: float = 10, guest: Guest = ALMA, clock: Clock | None =
         progress=messages.append,
         sleep=clock.sleep,
         monotonic=clock.monotonic,
+        internet=internet,
     )
     return online, messages, clock
 
@@ -1004,8 +1011,8 @@ def choose(via, address="192.0.2.10", *, probe=ssh_answers, login=LOGIN, port=22
         return probe(address, port)
 
     target = choose_connection(
-        ALMA, via=via, address=address, ssh_port=port, node_login=login,
-        progress=messages.append, ssh_probe=ssh_probe,
+        ALMA, via=via, addresses=[address] if isinstance(address, str) else (address or []),
+        ssh_port=port, node_login=login, progress=messages.append, ssh_probe=ssh_probe,
     )
     return target, messages, probed
 
@@ -1061,7 +1068,7 @@ def test_an_unknown_connection_is_a_programming_error():
 def test_choose_connection_probes_with_ssh_responds_by_default():
     with pytest.raises(AssertionError, match="network connection"):  # the guard of conftest
         choose_connection(
-            ALMA, via="auto", address="192.0.2.10", ssh_port=22, node_login=LOGIN,
+            ALMA, via="auto", addresses=["192.0.2.10"], ssh_port=22, node_login=LOGIN,
             progress=print,
         )
 
@@ -1112,7 +1119,8 @@ def test_configure_falls_back_to_pct_exec(infra):
     assert "ssh_hostname=pve.example.invalid" in argv
     assert "pve_address=" in argv
     assert messages[1:] == [
-        "No SSH server answers on 192.0.2.10:22; falling back to pct exec",
+        "No SSH server answers on 192.0.2.10:22; trying the next address",
+        "No SSH server answers on [2001:db8::10]:22; falling back to pct exec",
         "Configuring CT 100 - alma on node pve via pct exec through root@pve.example.invalid:22",
     ]
 
@@ -1153,3 +1161,200 @@ def test_the_cli_process_never_imports_pyinfra():
         capture_output=True, text=True, check=True,
     )
     assert result.stdout.strip() == "[]"
+
+
+# --- a stopped CT: start it (if the caller says so) instead of waiting ---------------------
+
+
+def test_a_stopped_ct_is_handed_to_start_before_the_wait(infra):
+    responses = online_responses()
+    responses["cluster/resources"] = resources("stopped")
+    started = []
+
+    def start(guest):
+        started.append(guest)
+        responses["cluster/resources"] = resources()  # it runs now
+
+    run_configure(infra, FakeApi(responses), start=start)
+
+    assert [(g.vmid, g.status) for g in started] == [(100, "stopped")]
+
+
+def test_start_is_not_called_for_a_running_ct(infra):
+    run_configure(infra, FakeApi(online_responses()), start=lambda guest: pytest.fail("running"))
+
+
+def test_a_declined_start_stops_everything(infra):
+    responses = online_responses()
+    responses["cluster/resources"] = resources("stopped")
+    runner = Runner()
+
+    def start(guest):
+        raise PlanError("nope")
+
+    with pytest.raises(PlanError, match="nope"):
+        run_configure(infra, FakeApi(responses), runner=runner, start=start)
+    assert runner.calls == []
+
+
+# --- internet access (a ping from inside the CT) ---------------------------------------
+
+
+def test_the_ping_command():
+    assert ping_command(ALMA) == [
+        "timeout", str(PING_TIMEOUT), "pct", "exec", "100", "--", "ping", "-c", "3", INTERNET_HOST,
+    ]
+    assert INTERNET_HOST == "google.com"
+
+
+def runs(status=0, stdout="", stderr="", error=None):
+    def run(command):
+        if error:
+            raise error
+        return stdout, stderr, status
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("run", "expected"),
+    [
+        (runs(0), None),
+        (runs(124), "no internet access yet: ping google.com hung for 30 seconds"),
+        (runs(2, stderr="ping: google.com: Temporary failure in name resolution\n"),
+         "no internet access yet: ping google.com failed (ping: google.com: Temporary failure in name resolution)"),
+        (runs(1, stdout="3 packets transmitted, 0 received\n"),
+         "no internet access yet: ping google.com failed (3 packets transmitted, 0 received)"),
+        (runs(255), "no internet access yet: ping google.com failed (exit status 255)"),
+        (runs(error=ShellError("SSH to root@pve failed")),
+         "cannot check the internet access: SSH to root@pve failed"),
+    ],
+)
+def test_check_internet(run, expected):
+    assert check_internet(run, ALMA) == expected
+
+
+def test_the_wait_goes_on_until_the_ping_works():
+    problems = iter(["no internet access yet: ping google.com hung for 30 seconds", None])
+    asked = []
+    api = FakeApi(online_responses())
+
+    online, messages, clock = wait(api, internet=lambda guest: asked.append(guest.vmid) or next(problems))
+
+    assert asked == [100, 100]
+    assert clock.sleeps == [WAIT_INTERVAL]
+    assert messages == [
+        "Waiting for CT 100 - alma: no internet access yet: ping google.com hung for 30 seconds",
+        "CT 100 - alma can reach google.com",
+        "CT 100 - alma is running and online (eth0 192.0.2.10, eth1 2001:db8::10)",
+    ]
+    assert online.waited_for == ["eth0", "eth1"]
+
+
+def test_a_ping_that_never_works_times_out_with_its_reason():
+    with pytest.raises(PlanError, match="after 4 seconds: no internet access yet: ping google.com failed"):
+        wait(
+            FakeApi(online_responses()),
+            timeout=4,
+            internet=lambda guest: "no internet access yet: ping google.com failed (x)",
+        )
+
+
+def test_there_is_no_ping_without_an_address():
+    api = FakeApi({"cluster/resources": resources(), INTERFACES: [LO, {"name": "eth0"}]})
+    with pytest.raises(PlanError, match="no interface has an address yet"):
+        wait(api, timeout=0, internet=lambda guest: pytest.fail("no address, no ping"))
+
+
+def test_there_is_no_ping_for_a_ct_without_a_network():
+    api = FakeApi({"cluster/resources": resources(), INTERFACES: [LO]})
+    online, _, _ = wait(api, internet=lambda guest: pytest.fail("no network, no ping"))
+    assert online.waited_for == []
+
+
+def test_configure_waits_for_the_internet_before_pyinfra(infra):
+    runner = Runner()
+    problems = iter(["no internet access yet: ping google.com hung for 30 seconds", None])
+    messages: list[str] = []
+
+    run_configure(infra, FakeApi(online_responses()), runner=runner, messages=messages,
+                  internet=lambda guest: next(problems))
+
+    assert len(runner.calls) == 1
+    assert messages[0].startswith("Waiting for CT 100 - alma: no internet access yet")
+
+
+def test_configure_does_not_run_pyinfra_without_internet(infra):
+    runner = Runner()
+    with pytest.raises(PlanError, match="no internet access yet"):
+        run_configure(infra, FakeApi(online_responses()), runner=runner, wait_timeout=0,
+                      internet=lambda guest: "no internet access yet: x")
+    assert runner.calls == []
+
+
+# --- SSH on every interface before pct exec ---------------------------------------------
+
+ETH0_BOTH = {"name": "eth0", "inet6": "2001:db8::10/64", "inet": "192.0.2.10/24"}
+ETH1_V6 = {"name": "eth1", "inet6": "2001:db8:1::10/64", "inet": "169.254.1.1/16"}
+
+
+def test_candidate_addresses_cover_all_interfaces_in_order():
+    interfaces = [LO, ETH1_V6, ETH0_BOTH]
+    assert candidate_addresses(interfaces, ["eth0", "eth1"]) == [
+        "192.0.2.10", "2001:db8::10", "2001:db8:1::10"
+    ]
+    assert candidate_addresses(interfaces, ["eth1"]) == ["2001:db8:1::10"]
+    assert candidate_addresses(interfaces, []) == []
+    assert candidate_addresses([ETH0_BOTH, ETH0_BOTH], ["eth0", "eth0"]) == ["192.0.2.10", "2001:db8::10"]
+
+
+def test_the_next_address_is_tried_when_ssh_does_not_answer_on_the_first():
+    answering = {"2001:db8:1::10"}
+    target, messages, probed = choose(
+        "auto", ["2001:db8::10", "2001:db8:1::10", "192.0.2.5"],
+        probe=lambda address, port: address in answering,
+    )
+
+    assert target == Target(ALMA, "2001:db8:1::10")
+    assert probed == [("2001:db8::10", 22), ("2001:db8:1::10", 22)]  # the third is never tried
+    assert messages == ["No SSH server answers on [2001:db8::10]:22; trying the next address"]
+
+
+def test_pct_exec_is_the_last_resort_after_every_address():
+    target, messages, probed = choose("auto", ["192.0.2.10", "2001:db8::10"], probe=ssh_silent)
+
+    assert target == Target(ALMA, None, VIA_PCT, LOGIN)
+    assert [address for address, _ in probed] == ["192.0.2.10", "2001:db8::10"]
+    assert messages == [
+        "No SSH server answers on 192.0.2.10:22; trying the next address",
+        "No SSH server answers on [2001:db8::10]:22; falling back to pct exec",
+    ]
+
+
+def test_forced_ssh_uses_the_first_address_without_probing():
+    target, _, probed = choose("ssh", ["192.0.2.10", "2001:db8::10"], probe=ssh_silent)
+    assert target == Target(ALMA, "192.0.2.10") and probed == []
+
+
+def test_configure_connects_to_the_second_interface_if_the_first_has_no_sshd(infra):
+    runner = Runner()
+    probed = []
+
+    def ssh_probe(address, port):
+        probed.append(address)
+        return address == "2001:db8::10"  # eth1 answers, eth0 does not
+
+    run_configure(infra, FakeApi(online_responses()), runner=runner, ssh_probe=ssh_probe)
+
+    assert probed == ["192.0.2.10", "2001:db8::10"]
+    argv = runner.calls[0][0]
+    assert "ssh_hostname=2001:db8::10" in argv and "pve_address=2001:db8::10" in argv
+
+
+def test_an_explicit_address_is_the_only_one_tried(infra):
+    probed = []
+    run_configure(
+        infra, FakeApi(online_responses()), runner=Runner(), address="ct.example.invalid",
+        ssh_probe=lambda address, port: probed.append(address) or False, node_login=LOGIN,
+    )
+    assert probed == ["ct.example.invalid"]

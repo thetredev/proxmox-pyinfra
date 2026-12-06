@@ -22,6 +22,7 @@ from proxmox.configure import (
     VIA_PCT,
     NodeLogin,
     check_infra_dir,
+    check_internet,
     configure,
 )
 from proxmox.ct import load_ct_config
@@ -192,7 +193,7 @@ def apply_and_report(
     if args.configure is None:
         return status
     print(f"\nConfiguring CT {vmid} with {args.configure} ...", flush=True)
-    return configure_ct(pve_config, client, infra=args.configure, vmid=vmid)
+    return configure_ct(pve_config, client, infra=args.configure, vmid=vmid, just_booted=True)
 
 
 def apply_rounds(
@@ -397,6 +398,7 @@ def run_configure(args: argparse.Namespace) -> int:
         extra=args.pyinfra_args,
         wait_timeout=args.wait_timeout,
         via=args.via,
+        assume_yes=args.yes,
     )
 
 
@@ -413,9 +415,22 @@ def configure_ct(
     extra: Sequence[str] = (),
     wait_timeout: float = DEFAULT_WAIT_TIMEOUT,
     via: str = VIA_AUTO,
+    assume_yes: bool = False,
+    just_booted: bool = False,
 ) -> int:
-    """Run the configure routine (``proxmox ct configure``) with the given settings."""
+    """Run the configure routine (``proxmox ct configure``) with the given settings.
+
+    A stopped CT is not waited for: the user is asked whether to start it (``assume_yes``: it is).
+    ``just_booted``: the CT was started a moment ago, so the cluster may still list it as stopped;
+    it is not asked about and the wait finds out when it runs.
+    """
     ssh = SshConfig.from_env(pve_config.host)
+    shell = create_shell(pve_config)  # connects only when a command runs
+    if shell is None:
+        print(
+            "Not checking internet access from the CT: no SSH login to the node is configured "
+            "(PROXMOX_SSH_PUBKEY)."
+        )
     return configure(
         infra=infra,
         reader=PveReader(client),
@@ -429,7 +444,21 @@ def configure_ct(
         progress=lambda message: print(message, flush=True),  # before pyinfra's own output
         via=via,
         node_login=NodeLogin(ssh.host, ssh.user, ssh.port) if ssh else None,
+        start=None if just_booted else lambda guest: start_stopped_ct(client, guest, assume_yes),
+        internet=(lambda guest: check_internet(shell.run, guest)) if shell else None,
     )
+
+
+def start_stopped_ct(client: Any, guest: Guest, assume_yes: bool) -> None:
+    """Ask whether to start a stopped CT (default: yes) and start it; PlanError if declined."""
+    label = f"CT {guest.vmid} - {guest.name}"
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            raise PlanError(f"{label} is stopped; start it first, or pass --yes to start it")
+        answer = input(f"{label} is stopped. Start it? [Y/n] ").strip().lower()
+        if answer not in ("", "y", "yes"):
+            raise PlanError(f"{label} is stopped; configure needs a running CT")
+    start_ct(client, guest.node, guest.vmid, progress=print)
 
 
 def build_configure_parser() -> argparse.ArgumentParser:
@@ -438,7 +467,7 @@ def build_configure_parser() -> argparse.ArgumentParser:
         usage="%(prog)s [-h] [--id ID | --hostname NAME] [options] INFRA_DIR [-- PYINFRA_ARGS ...]",
         description=(
             "Configure the inside of a CT with pyinfra: wait until the CT is running and online "
-            "(it is never started), then run pyinfra on INFRA_DIR/deploy.py with "
+            "(a stopped CT is started only if you say so), then run pyinfra on INFRA_DIR/deploy.py with "
             "INFRA_DIR/inventories/host.py, or a generated inventory that connects over SSH to the "
             "CT's address (or, if no SSH server answers there, runs pyinfra's commands with pct exec "
             "through SSH to the PVE node). The CT is --id, else --hostname, else vmid/hostname of "
@@ -474,6 +503,9 @@ def build_configure_parser() -> argparse.ArgumentParser:
         default=DEFAULT_WAIT_TIMEOUT,
         metavar="SECONDS",
         help=f"how long to wait for the CT to be running and online (default: {DEFAULT_WAIT_TIMEOUT}; 0: look once)",
+    )
+    parser.add_argument(
+        "-y", "--yes", action="store_true", help="start the CT without asking if it is stopped"
     )
     parser.add_argument("infra_dir", type=Path, metavar="INFRA_DIR", help="the infra directory (contains deploy.py)")
     parser.set_defaults(handler=run_configure)

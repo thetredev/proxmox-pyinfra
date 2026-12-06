@@ -25,6 +25,7 @@ from proxmox.ct import load_ct_config
 from proxmox.ct_model import canonicalize
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import PlanError
+from proxmox.ssh import ShellError
 
 DEPLOY_FILE = "deploy.py"
 INVENTORY_FILE = Path("inventories") / "host.py"
@@ -73,6 +74,11 @@ for name, value in names.items():
     count += sum(1 for item in value if is_host(item))
 print(count)
 """
+
+INTERNET_HOST = "google.com"
+PING_COUNT = 3
+PING_TIMEOUT = 30  # seconds before a hanging ping (a DNS lookup that never answers) is killed
+EXIT_TIMED_OUT = 124  # the exit status of `timeout` when it had to kill the command
 
 Runner = Callable[[list[str], Path, Mapping[str, str]], int]  # argv, cwd, env -> exit status
 Progress = Callable[[str], None]
@@ -244,6 +250,16 @@ def network_interfaces(interfaces: list[Mapping[str, Any]]) -> list[str]:
     return sorted(names, key=_natural_key)
 
 
+def candidate_addresses(interfaces: list[Mapping[str, Any]], order: Sequence[str]) -> list[str]:
+    """Every usable address of the interfaces named in ``order``: that order, IPv4 first, no repeats."""
+    found: list[str] = []
+    for name in order:
+        for entry in interfaces:
+            if entry.get("name") == name:
+                found += [address for address in _addresses(entry) if address not in found]
+    return found
+
+
 def pick_address(interfaces: list[Mapping[str, Any]], order: Sequence[str]) -> str | None:
     """The first usable address of the interfaces named in ``order``, in that order."""
     for name in order:
@@ -307,6 +323,35 @@ def _poll(reader: PveReader, guest: Guest) -> Online | str:
     return Online(current, entries, with_address)
 
 
+def ping_command(guest: Guest) -> list[str]:
+    """``ping`` inside the CT (through ``pct exec`` on the node), killed if it hangs."""
+    return [
+        "timeout", str(PING_TIMEOUT),
+        "pct", "exec", str(guest.vmid), "--",
+        "ping", "-c", str(PING_COUNT), INTERNET_HOST,
+    ]
+
+
+def check_internet(run: Callable[[list[str]], tuple[str, str, int]], guest: Guest) -> str | None:
+    """None if the CT can reach the internet, else why not.
+
+    An address says nothing about that (no route, no DNS, a firewall, ...), so the CT pings
+    ``INTERNET_HOST`` three times. ``run`` runs a command on the node and returns
+    ``(stdout, stderr, exit status)``; it raises ShellError if the node cannot be reached.
+    """
+    try:
+        stdout, stderr, status = run(ping_command(guest))
+    except ShellError as exc:
+        return f"cannot check the internet access: {exc}"
+    if status == 0:
+        return None
+    if status == EXIT_TIMED_OUT:
+        return f"no internet access yet: ping {INTERNET_HOST} hung for {PING_TIMEOUT} seconds"
+    lines = (stderr.strip() or stdout.strip()).splitlines()
+    detail = lines[-1] if lines else f"exit status {status}"
+    return f"no internet access yet: ping {INTERNET_HOST} failed ({detail})"
+
+
 def _online_message(online: Online) -> str:
     parts = [f"{name} {pick_address(online.interfaces, [name])}" for name in online.waited_for]
     details = ", ".join(parts) if parts else "no network interfaces"
@@ -321,6 +366,7 @@ def wait_until_online(
     progress: Progress,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
+    internet: Callable[[Guest], str | None] | None = None,
 ) -> Online:
     """Wait until the CT runs and has a usable address (or no network interface at all).
 
@@ -329,11 +375,20 @@ def wait_until_online(
     Polls every ``WAIT_INTERVAL`` seconds for at most ``timeout`` seconds (``0``: look once).
     Never starts the CT. Raises PlanError on timeout, if the CT disappears, or if the API
     refuses to show its network.
+
+    ``internet`` (if given) runs once an address is there, for a CT with a network: it returns
+    None if the CT has internet access, else the reason, and the wait goes on until it does.
     """
     deadline = monotonic() + timeout if timeout > 0 else None  # 0: the clock is not needed
     last_reason: str | None = None
     while True:
         result = _poll(reader, guest)
+        if isinstance(result, Online) and internet is not None and result.waited_for:
+            problem = internet(result.guest)
+            if problem is None:
+                progress(f"{_label(result.guest)} can reach {INTERNET_HOST}")
+            else:
+                result = problem
         if isinstance(result, Online):
             progress(_online_message(result))
             return result
@@ -470,7 +525,7 @@ def choose_connection(
     guest: Guest,
     *,
     via: str,
-    address: str | None,
+    addresses: Sequence[str],
     ssh_port: int,
     node_login: NodeLogin | None,
     progress: Progress,
@@ -478,30 +533,35 @@ def choose_connection(
 ) -> Target:
     """How the generated inventory reaches the CT.
 
-    ``ssh``: SSH to ``address``. ``pct``: ``pct exec`` through SSH to the node. ``auto``: SSH if
-    an SSH server answers on ``address:ssh_port``, else (also without an address) ``pct exec``.
+    ``addresses`` are the candidates, best first (see ``candidate_addresses``). ``ssh``: SSH to
+    the first one. ``pct``: ``pct exec`` through SSH to the node. ``auto``: SSH to the first
+    address on which an SSH server answers on ``ssh_port``; if none does (or there is none),
+    ``pct exec`` as the last resort.
     """
     if via not in VIA_CHOICES:
         raise ValueError(f"unknown connection {via!r}")
     if via == VIA_AUTO:
-        if address is None:
+        if not addresses:
             progress(f"{_label(guest)} has no address to connect to; falling back to pct exec")
             via = VIA_PCT
-        elif (ssh_probe or ssh_responds)(address, ssh_port):
-            via = VIA_SSH
         else:
-            progress(
-                f"No SSH server answers on {_host_port(address, ssh_port)}; falling back to pct exec"
-            )
+            for index, candidate in enumerate(addresses):
+                if (ssh_probe or ssh_responds)(candidate, ssh_port):
+                    return Target(guest, candidate)
+                where = _host_port(candidate, ssh_port)
+                if index < len(addresses) - 1:
+                    progress(f"No SSH server answers on {where}; trying the next address")
+                else:
+                    progress(f"No SSH server answers on {where}; falling back to pct exec")
             via = VIA_PCT
 
     if via == VIA_SSH:
-        if address is None:
+        if not addresses:
             raise PlanError(
                 f"CT {guest.vmid} has no network interface, so there is no address to connect to "
                 "(use --address or an inventory file)"
             )
-        return Target(guest, address)
+        return Target(guest, addresses[0])
     if node_login is None:
         raise ConfigError(
             "pct exec needs an SSH login (as root) to the PVE node: set PROXMOX_SSH_PUBKEY (and "
@@ -541,8 +601,14 @@ def configure(
     via: str = VIA_AUTO,
     node_login: NodeLogin | None = None,
     ssh_probe: Callable[[str, int], bool] | None = None,
+    start: Callable[[Guest], None] | None = None,
+    internet: Callable[[Guest], str | None] | None = None,
 ) -> int:
-    """Find the CT, wait until it is online, then run pyinfra on ``infra``; pyinfra's exit status."""
+    """Find the CT, wait until it is online, then run pyinfra on ``infra``; pyinfra's exit status.
+
+    ``start`` is called with a CT that is stopped (it asks the user and starts it, or raises);
+    without it a stopped CT is just waited for. This module never starts a CT itself.
+    """
     infra = check_infra_dir(infra)
     hcl = _load_hcl(infra)
     if vmid is None and hostname is None:
@@ -558,8 +624,17 @@ def configure(
         reader, vmid=vmid, hostname=hostname, node=hcl.get("node"), hcl_path=infra / CT_FILE
     )
 
+    if start is not None and guest.status == "stopped":
+        start(guest)
+
     online = wait_until_online(
-        reader, guest, timeout=wait_timeout, progress=progress, sleep=sleep, monotonic=monotonic
+        reader,
+        guest,
+        timeout=wait_timeout,
+        progress=progress,
+        sleep=sleep,
+        monotonic=monotonic,
+        internet=internet,
     )
     guest = online.guest
 
@@ -570,7 +645,7 @@ def configure(
         target = choose_connection(
             guest,
             via=via,
-            address=address or pick_address(online.interfaces, online.waited_for),
+            addresses=[address] if address else candidate_addresses(online.interfaces, online.waited_for),
             ssh_port=ssh_port,
             node_login=node_login,
             progress=progress,

@@ -30,7 +30,7 @@ def test_defaults():
     assert (args.ssh_user, args.ssh_port, args.wait_timeout) == ("root", 22, DEFAULT_WAIT_TIMEOUT)
     assert args.wait_timeout == 300
     assert args.pyinfra_args == []
-    assert args.via == "auto"
+    assert args.via == "auto" and args.yes is False
     assert args.handler is cli.run_configure
 
 
@@ -173,12 +173,47 @@ def test_plan_errors_are_printed(pve, runner, infra, capsys):
     assert "  at " in err
 
 
-def test_run_configure_never_opens_an_ssh_session(pve, runner, infra, monkeypatch):
-    def refuse(*args, **kwargs):
-        raise AssertionError("configure must not use SSH to the node")
+class PingShell:
+    """Stands in for the SSH login to the node: records the commands, answers like ``pct exec``."""
 
-    monkeypatch.setattr(cli, "create_shell", refuse)
+    def __init__(self, status: int = 0) -> None:
+        self.status = status
+        self.commands: list[list[str]] = []
+
+    def run(self, command):
+        self.commands.append(command)
+        return "", "", self.status
+
+
+def test_the_ct_pings_the_internet_from_inside_through_the_node(pve, runner, infra, monkeypatch, capsys):
+    shell = PingShell()
+    monkeypatch.setattr(cli, "create_shell", lambda config: shell)
+
     assert cli.main(["ct", "configure", "--hostname", "alma", str(infra)]) == 0
+
+    assert shell.commands == [
+        ["timeout", "30", "pct", "exec", "100", "--", "ping", "-c", "3", "google.com"]
+    ]
+    out = capsys.readouterr().out
+    assert "CT 100 - alma can reach google.com" in out
+    assert "Not checking internet access" not in out
+
+
+def test_a_failing_ping_keeps_configure_waiting(pve, runner, infra, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "create_shell", lambda config: PingShell(status=1))
+
+    assert cli.main(["ct", "configure", "--hostname", "alma", "--wait-timeout", "0", str(infra)]) == 1
+
+    assert "no internet access yet: ping google.com failed" in capsys.readouterr().err
+    assert runner.calls == []
+
+
+def test_without_an_ssh_login_the_internet_is_not_checked(pve, runner, infra, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "create_shell", lambda config: None)
+
+    assert cli.main(["ct", "configure", "--hostname", "alma", str(infra)]) == 0
+
+    assert "Not checking internet access from the CT: no SSH login to the node" in capsys.readouterr().out
 
 
 def test_run_configure_uses_the_real_configure_function(pve, infra, monkeypatch):
@@ -264,3 +299,83 @@ def test_pct_fallback_without_ssh_settings_is_an_error(pve, infra, monkeypatch, 
     assert cli.main(["ct", "configure", "--id", "100", str(infra)]) == 1
     err = capsys.readouterr().err
     assert "error: pct exec needs an SSH login (as root) to the PVE node" in err
+
+
+# --- a stopped CT ----------------------------------------------------------------------
+
+
+def stopped_ct(responses_extra=None):
+    responses = {**RUNNING, "cluster/resources": [
+        {"type": "lxc", "vmid": 100, "name": "alma", "node": "pve", "status": "stopped"}
+    ]}
+    responses["POST nodes/pve/lxc/100/status/start"] = None
+
+    def started(method, path, params):
+        responses["cluster/resources"][0]["status"] = "running"
+
+    return responses, FakeApi(responses, on_write=started)
+
+
+def use_api(monkeypatch, api, runner_calls):
+    monkeypatch.setattr(cli, "create_client", lambda config: api)
+    original = configure.configure
+    monkeypatch.setattr(
+        cli, "configure",
+        lambda **kwargs: original(
+            **kwargs, runner=lambda argv, cwd, env: runner_calls.append(argv) or 0,
+            probe=no_inventory, ssh_probe=lambda address, port: True,
+        ),
+    )
+
+
+@pytest.mark.parametrize("answer", ["", "y", "YES"])
+def test_a_stopped_ct_is_started_when_the_user_agrees(pve_env, infra, monkeypatch, capsys, answer):
+    _, api = stopped_ct()
+    runs = []
+    use_api(monkeypatch, api, runs)
+    monkeypatch.setattr(cli.sys, "stdin", type("T", (), {"isatty": lambda self: True})())
+    prompts = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or answer)
+
+    assert cli.main(["ct", "configure", "--id", "100", str(infra)]) == 0
+
+    assert prompts == ["CT 100 - alma is stopped. Start it? [Y/n] "]
+    assert [path for _, path, _ in api.writes] == ["nodes/pve/lxc/100/status/start"]
+    assert len(runs) == 1
+
+
+def test_a_stopped_ct_is_started_with_yes(pve_env, infra, monkeypatch, capsys):
+    _, api = stopped_ct()
+    runs = []
+    use_api(monkeypatch, api, runs)
+
+    assert cli.main(["ct", "configure", "--id", "100", "--yes", str(infra)]) == 0
+
+    assert len(api.writes) == 1 and len(runs) == 1
+    assert "Booting CT 100 - alma ..." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("answer", ["n", "no", "later"])
+def test_a_declined_start_is_an_error(pve_env, infra, monkeypatch, capsys, answer):
+    _, api = stopped_ct()
+    runs = []
+    use_api(monkeypatch, api, runs)
+    monkeypatch.setattr(cli.sys, "stdin", type("T", (), {"isatty": lambda self: True})())
+    monkeypatch.setattr("builtins.input", lambda prompt="": answer)
+
+    assert cli.main(["ct", "configure", "--id", "100", str(infra)]) == 1
+
+    assert "CT 100 - alma is stopped; configure needs a running CT" in capsys.readouterr().err
+    assert api.writes == [] and runs == []
+
+
+def test_a_stopped_ct_without_a_terminal_needs_yes(pve_env, infra, monkeypatch, capsys):
+    _, api = stopped_ct()
+    runs = []
+    use_api(monkeypatch, api, runs)
+    monkeypatch.setattr(cli.sys, "stdin", type("T", (), {"isatty": lambda self: False})())
+
+    assert cli.main(["ct", "configure", "--id", "100", str(infra)]) == 1
+
+    assert "start it first, or pass --yes to start it" in capsys.readouterr().err
+    assert api.writes == [] and runs == []

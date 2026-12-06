@@ -264,7 +264,7 @@ proxmox ct <config file> --apply --boot
 proxmox ct <config file> --apply --configure <infra dir>
 
 # Configure the inside of a CT with pyinfra (see "Configuring the inside of a CT with pyinfra"
-# below). Waits until the CT is running and online (never starts it), then runs pyinfra on
+# below). Waits until the CT is running and online (a stopped CT is started only if you agree, or with `--yes`), then runs pyinfra on
 # `<infra dir>/deploy.py`, over SSH to the CT, or with `pct exec` on its node if no SSH server
 # answers in the CT (`--via auto`, the default). Everything after `--` goes to pyinfra unchanged.
 # Exit status is pyinfra's.
@@ -276,7 +276,8 @@ proxmox ct configure [--id <id> | --hostname <name>] [--via auto|ssh|pct] [--add
 `proxmox ct <file>` manages the CT itself through the PVE API. `proxmox ct configure` manages what
 runs *inside* it (packages, files, services, users, ...) with [pyinfra](https://pyinfra.com). It
 only works out which CT is meant and how to reach it, then runs the pyinfra CLI on your infra
-directory. It never writes to the PVE API and never starts a CT.
+directory. It only reads the PVE API, except that it can start a stopped CT: it asks first
+(`--yes` answers yes; without a terminal and without `--yes` it stops with an error instead of waiting).
 
 ```
 proxmox ct configure --id 100 ~/myinfras/infra
@@ -307,7 +308,15 @@ Before anything else, `configure` waits until the CT is `running` and at least o
 interfaces has a usable address (IPv4 or IPv6; not link-local, not loopback). Only the CT's live
 addresses count, as PVE reports them (`GET nodes/<node>/lxc/<vmid>/interfaces`, in any of the
 formats PVE versions use); the CT's configuration is not read. A CT without any network interface
-(besides `lo`) is ready as soon as it runs. It polls every 2 seconds for up to `--wait-timeout`
+(besides `lo`) is ready as soon as it runs.
+
+An address does not mean internet access. Once an address is there, the CT has to pass
+`ping -c 3 google.com`, run inside the CT with `pct exec` on the node (so the CT needs `ping`, and
+the SSH login to the node of `PROXMOX_SSH_PUBKEY` must be configured, as for raw LXC options). A
+ping that fails or hangs (killed after 30 seconds) is not an error by itself: `configure` goes on
+waiting, within `--wait-timeout`, and the last reason is part of the timeout error. Without that
+SSH login the check is skipped, with a message. This applies to `proxmox ct <config> --apply
+--configure <infra dir>` as well. It polls every 2 seconds for up to `--wait-timeout`
 seconds (default 300; `0` looks once). Reading the CT's interfaces needs the `VM.Audit` privilege.
 
 ### Inventory and SSH
@@ -323,9 +332,11 @@ seconds (default 300; `0` looks once). Reading the CT's interfaces needs the `VM
   - `pct`: the host `@pve_lxc/<node>/<vmid>`. pyinfra logs in to the **PVE node** over SSH and
     runs every command with `pct exec <vmid> -- sh -c '...'`; files go through a temporary file on
     the node and `pct push` / `pct pull`. No SSH server and no network are needed in the CT.
-  - `auto` (default): `ssh` if an SSH server answers on the CT's address and SSH port (it must send
-    its `SSH-` banner within 5 seconds; nothing is sent and no login is tried), otherwise `pct`. A
-    CT without an address uses `pct` as well. The fallback is printed.
+  - `auto` (default): `ssh` to the first address of the CT on which an SSH server answers the SSH
+    port (it must send its `SSH-` banner within 5 seconds; nothing is sent and no login is tried).
+    Every address of every interface with one is tried in turn (`eth0` first, IPv4 before IPv6),
+    and only if none answers, `pct` is the last resort. A CT without an address uses `pct` as well.
+    What is tried is printed.
 
 `pct` needs an SSH login to the node as root, the same one `proxmox ct` uses for raw LXC options:
 `PROXMOX_SSH_PUBKEY` must be set (it says the login is configured; pyinfra itself authenticates with
