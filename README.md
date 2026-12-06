@@ -293,9 +293,7 @@ proxmox ct configure --id 100 ~/myinfras/infra -- --dry   # a pyinfra flag, pass
   group_data/ files/ templates/ config.py ...   # optional: whatever pyinfra uses
 ```
 
-**Security:** `deploy.py` and `inventories/host.py` are arbitrary Python that runs on your machine
-(that is what pyinfra does; the inventory is also read once by an isolated `python -I` process to
-count its hosts). Only point `configure` at directories you trust. The PVE API credentials
+**Security:** `deploy.py` and `inventories/host.py` are arbitrary Python scripts that run on your machine (that is what pyinfra does; the inventory is also read once by an isolated `python -I` process to count its hosts). Only point `configure` at directories you trust. The PVE API credentials
 (`PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`) are removed from pyinfra's environment.
 
 ### Which CT, and waiting for it
