@@ -21,6 +21,7 @@ from proxmox.configure import (
     VIA_CHOICES,
     VIA_PCT,
     NodeLogin,
+    check_infra_dir,
     configure,
 )
 from proxmox.ct import load_ct_config
@@ -85,6 +86,7 @@ def run_ct(args: argparse.Namespace) -> int:
     ``--apply`` without a value plans and applies in one go, with nothing written to disk, like
     ``--store -`` piped into ``--apply -``. ``--apply <plan file>`` applies a stored plan.
     """
+    check_apply_extras(args)
     if args.apply is not None and args.apply is not True:
         return run_apply_stored(args)
     if args.config_file is None:
@@ -142,6 +144,18 @@ def run_ct(args: argparse.Namespace) -> int:
     return 0
 
 
+def check_apply_extras(args: argparse.Namespace) -> None:
+    """``--boot`` and ``--configure`` belong to ``--apply``; the infra dir is checked up front.
+
+    Checking the directory now means a typo does not surface after the CT was already changed.
+    """
+    if args.boot or args.configure is not None:
+        if args.apply is None or args.json:
+            raise ConfigError("--boot and --configure only work together with --apply")
+        if args.configure is not None:
+            args.configure = check_infra_dir(args.configure)
+
+
 def run_apply_stored(args: argparse.Namespace) -> int:
     """Apply a stored plan (``-``: from standard input), unless the node changed since."""
     if args.config_file is not None:
@@ -163,12 +177,22 @@ def loads_plan_from_stdin() -> Plan:
 def apply_and_report(
     plan: Plan, pve_config: PveConfig, shell: NodeShell | None, args: argparse.Namespace
 ) -> int:
-    """Apply (and apply again if something is left), then boot the CT if ``boot = true``."""
+    """Apply (and apply again if something is left), then boot the CT if ``boot = true``.
+
+    ``--boot`` boots it whatever ``boot`` says, and ``--configure INFRA_DIR`` (which needs a
+    running CT) boots it and then configures it, with the CT ID that the apply returned (it is
+    known for a CT that was just created, too). Nothing follows an apply that did not succeed.
+    """
     client = create_client(pve_config)
     status, vmid = apply_rounds(plan, client, shell, args)
-    if status == 0 and plan.desired.get("boot") and vmid is not None:
+    if status != 0 or vmid is None:
+        return status
+    if plan.desired.get("boot") or args.boot or args.configure is not None:
         start_ct(client, plan.node, vmid, progress=print)
-    return status
+    if args.configure is None:
+        return status
+    print(f"\nConfiguring CT {vmid} with {args.configure} ...", flush=True)
+    return configure_ct(pve_config, client, infra=args.configure, vmid=vmid)
 
 
 def apply_rounds(
@@ -361,11 +385,10 @@ def run_configure(args: argparse.Namespace) -> int:
     if args.via == VIA_PCT and args.address is not None:
         raise ConfigError("--address has no meaning with --via pct")
     pve_config = PveConfig.from_env()
-    ssh = SshConfig.from_env(pve_config.host)
-    reader = PveReader(create_client(pve_config))
-    return configure(
+    return configure_ct(
+        pve_config,
+        create_client(pve_config),
         infra=args.infra_dir,
-        reader=reader,
         vmid=args.id,
         hostname=args.hostname,
         address=args.address,
@@ -373,8 +396,38 @@ def run_configure(args: argparse.Namespace) -> int:
         ssh_port=args.ssh_port,
         extra=args.pyinfra_args,
         wait_timeout=args.wait_timeout,
-        progress=lambda message: print(message, flush=True),  # before pyinfra's own output
         via=args.via,
+    )
+
+
+def configure_ct(
+    pve_config: PveConfig,
+    client: Any,
+    *,
+    infra: Path,
+    vmid: int | None = None,
+    hostname: str | None = None,
+    address: str | None = None,
+    ssh_user: str = "root",
+    ssh_port: int = 22,
+    extra: Sequence[str] = (),
+    wait_timeout: float = DEFAULT_WAIT_TIMEOUT,
+    via: str = VIA_AUTO,
+) -> int:
+    """Run the configure routine (``proxmox ct configure``) with the given settings."""
+    ssh = SshConfig.from_env(pve_config.host)
+    return configure(
+        infra=infra,
+        reader=PveReader(client),
+        vmid=vmid,
+        hostname=hostname,
+        address=address,
+        ssh_user=ssh_user,
+        ssh_port=ssh_port,
+        extra=extra,
+        wait_timeout=wait_timeout,
+        progress=lambda message: print(message, flush=True),  # before pyinfra's own output
+        via=via,
         node_login=NodeLogin(ssh.host, ssh.user, ssh.port) if ssh else None,
     )
 
@@ -477,6 +530,21 @@ def build_parser() -> argparse.ArgumentParser:
             "with CONFIG_FILE: plan and apply right away, without writing a plan file (like "
             "--store - piped into --apply -). With PLAN_FILE ('-': standard input): apply a "
             "stored plan, unless the node changed since the plan was made"
+        ),
+    )
+    ct_parser.add_argument(
+        "--boot",
+        action="store_true",
+        help="with --apply: boot the CT afterwards, whatever `boot` in the configuration says",
+    )
+    ct_parser.add_argument(
+        "--configure",
+        type=Path,
+        metavar="INFRA_DIR",
+        help=(
+            "with --apply: boot the CT afterwards (like --boot), then configure its inside with "
+            "pyinfra, as `proxmox ct configure --id <ID> INFRA_DIR` does with its defaults "
+            "(the ID is the one of the CT that was applied, also for a new CT)"
         ),
     )
     ct_parser.add_argument(

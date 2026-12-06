@@ -961,3 +961,168 @@ def test_boot_is_not_a_difference(pve, capsys):
 
     out = capsys.readouterr().out
     assert "Plan: no changes needed." in out and "boot" not in out
+
+
+# --- --boot and --configure --------------------------------------------------------------
+
+
+@pytest.fixture
+def infra_dir(tmp_path):
+    directory = tmp_path / "infra"
+    directory.mkdir()
+    (directory / "deploy.py").write_text("", encoding="utf-8")
+    return directory
+
+
+@pytest.fixture
+def configured(monkeypatch):
+    """Record what ``configure_ct`` is asked to do, instead of running pyinfra."""
+    calls = []
+
+    def configure_ct(pve_config, client, **kwargs):
+        calls.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli, "configure_ct", configure_ct)
+    return calls
+
+
+def config_with_boot(tmp_path, boot_line="boot          = false\n"):
+    return config_with(tmp_path, boot_line)
+
+
+def test_boot_boots_the_ct_whatever_the_configuration_says(pve, tmp_path, capsys):
+    api = pve(stopped(alma_responses()))
+
+    assert cli.main(["ct", config_with_boot(tmp_path), "--yes", "--apply", "--boot"]) == 0
+
+    assert boot_writes(api) == [BOOT_PATH]
+    assert "CT 100 - alma is running." in capsys.readouterr().out
+
+
+def test_boot_is_not_needed_when_the_configuration_boots(pve, capsys):
+    api = pve(stopped(alma_responses()))
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--boot"]) == 0
+
+    assert boot_writes(api) == [BOOT_PATH]  # once, not twice
+
+
+def test_boot_applies_to_a_stored_plan_too(pve, tmp_path, capsys):
+    responses = stopped(drifted_responses())
+    pve(responses)
+    plan_path = tmp_path / "plan.bin"
+    cli.main(["ct", config_with_boot(tmp_path), "--yes", "--store", str(plan_path)])
+    api = pve(responses, **converging(responses, lambda: stopped(alma_responses())))
+
+    assert cli.main(["ct", "--apply", str(plan_path), "--boot"]) == 0
+
+    assert boot_writes(api) == [BOOT_PATH]
+
+
+def test_configure_boots_the_ct_and_then_configures_it(pve, infra_dir, tmp_path, configured, capsys):
+    api = pve(stopped(alma_responses()))
+
+    assert cli.main(["ct", config_with_boot(tmp_path), "--yes", "--apply", "--configure", str(infra_dir)]) == 0
+
+    out = capsys.readouterr().out
+    assert boot_writes(api) == [BOOT_PATH]
+    assert out.index("CT 100 - alma is running.") < out.index(f"Configuring CT 100 with {infra_dir.resolve()}")
+    assert configured == [{"infra": infra_dir.resolve(), "vmid": 100}]
+
+
+def test_configure_uses_the_id_of_a_ct_that_was_just_created(pve, tmp_path, infra_dir, configured, capsys):
+    upid = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzcreate:101:root@pam:"
+    responses = new_ct_responses()
+    responses |= {
+        "cluster/nextid": "101",
+        "POST nodes/pve/lxc": upid,
+        f"nodes/pve/tasks/{upid}/status": {"status": "stopped", "exitstatus": "OK"},
+    }
+
+    def written(method, path, params):
+        if method == "POST" and path == "nodes/pve/lxc":
+            responses.update(alma_responses(vmid=101))
+            responses["cluster/resources"][0]["status"] = "stopped"
+        responses["POST nodes/pve/lxc/101/status/start"] = None
+
+    api = pve(responses, on_write=written)
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir)]) == 0
+
+    assert [path for _, path, _ in api.writes if path.endswith("/status/start")] == [
+        "nodes/pve/lxc/101/status/start"
+    ]
+    assert configured[0]["vmid"] == 101
+
+
+def test_configure_runs_after_a_stored_plan_is_applied(pve, tmp_path, infra_dir, configured, capsys):
+    path = stored_plan(pve, tmp_path)
+    responses = stopped(drifted_responses())
+    pve(responses, **converging(responses, lambda: stopped(alma_responses())))
+
+    assert cli.main(["ct", "--apply", str(path), "--configure", str(infra_dir)]) == 0
+
+    assert configured[0]["vmid"] == 100
+
+
+def test_the_exit_status_of_the_configuration_is_the_commands(pve, infra_dir, monkeypatch, capsys):
+    pve(alma_responses())
+    monkeypatch.setattr(cli, "configure_ct", lambda *args, **kwargs: 7)
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir)]) == 7
+
+
+def test_nothing_is_configured_if_the_apply_fails(pve, infra_dir, configured, capsys):
+    pve(stopped(drifted_responses()))  # the node never changes: the apply leaves a difference
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir)]) == 1
+
+    assert configured == []
+
+
+def test_a_bad_infra_dir_is_found_before_anything_is_applied(pve, tmp_path, capsys):
+    api = pve(drifted_responses())
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(tmp_path / "missing")]) == 1
+
+    assert "is not a directory" in capsys.readouterr().err
+    assert api.writes == []
+
+
+def test_a_stored_plan_checks_the_infra_dir_first_too(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    api = pve(drifted_responses())
+
+    assert cli.main(["ct", "--apply", str(path), "--configure", str(tmp_path)]) == 1
+
+    assert "no deploy.py in" in capsys.readouterr().err
+    assert api.writes == []
+
+
+@pytest.mark.parametrize("option", [["--boot"], ["--configure", "."]])
+def test_boot_and_configure_need_apply(capsys, option):
+    assert cli.main(["ct", CONFIG, *option]) == 1
+
+    assert "--boot and --configure only work together with --apply" in capsys.readouterr().err
+
+
+def test_boot_and_configure_do_not_go_with_json(capsys):
+    assert cli.main(["ct", CONFIG, "--json", "--apply", "--boot"]) == 1
+
+    assert "only work together with --apply" in capsys.readouterr().err
+
+
+def test_configure_ct_runs_the_configure_routine(monkeypatch, pve_env, infra_dir, tmp_path):
+    calls = []
+    monkeypatch.setattr(cli, "configure", lambda **kwargs: calls.append(kwargs) or 3)
+    key = tmp_path / "id.pub"
+    key.write_text("ssh-ed25519 AAAA test\n", encoding="utf-8")
+    monkeypatch.setenv("PROXMOX_SSH_PUBKEY", str(key))
+
+    status = cli.configure_ct(cli.PveConfig.from_env(), FakeApi({}), infra=infra_dir, vmid=105)
+
+    assert status == 3
+    assert (calls[0]["vmid"], calls[0]["via"], calls[0]["wait_timeout"]) == (105, "auto", 300)
+    assert calls[0]["node_login"] == cli.NodeLogin("pve.example.invalid", "root", 22)
+    calls[0]["progress"]("hello")

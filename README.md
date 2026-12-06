@@ -250,6 +250,15 @@ proxmox ct <config file> --store - \| proxmox ct --apply -
 # Same as the `--store - \| --apply -` combo above.
 proxmox ct <config file> --apply
 
+# After the apply, boot the CT whatever `boot` in the config file says. Works with a stored plan too.
+proxmox ct <config file> --apply --boot
+
+# After the apply, boot the CT (like `--boot`) and configure its inside with pyinfra, like
+# `proxmox ct configure --id <ID> <infra dir>` with its default options. The ID is the one of the CT
+# that was just applied, also if it was created by the apply. The infra dir is checked before anything
+# is applied; nothing is configured if the apply did not succeed. The exit status is pyinfra's.
+proxmox ct <config file> --apply --configure <infra dir>
+
 # Configure the inside of a CT with pyinfra (see "Configuring the inside of a CT with pyinfra"
 # below). Waits until the CT is running and online (never starts it), then runs pyinfra on
 # `<infra dir>/deploy.py`, over SSH to the CT, or with `pct exec` on its node if no SSH server
