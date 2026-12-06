@@ -25,6 +25,7 @@ from proxmox.configure import (
     NodeLogin,
     check_infra_dir,
     check_internet,
+    find_ct,
     configure,
 )
 from proxmox.ct import load_ct_config
@@ -34,6 +35,7 @@ from proxmox.plan import Confirm, PlanError, build_plan, find_target, plan_desir
 from proxmox.plan_model import Plan
 from proxmox.plan_render import describe_change, headline, render_plan, summary
 from proxmox.planfile import PlanFileError, dumps, loads, read_plan, write_plan
+from proxmox.power import ACTIONS as POWER_ACTIONS, power_ct
 from proxmox.pve import create_client, get_version
 from proxmox.ssh import NodeShell, ShellError, create_shell
 
@@ -344,6 +346,31 @@ def run_destroy(args: argparse.Namespace) -> int:
     return 0
 
 
+POWER_HELP = {
+    "start": "start a stopped CT and wait until it runs",
+    "shutdown": "shut a CT down cleanly and wait until it is stopped",
+    "stop": "stop a CT at once (like pulling the plug) and wait until it is stopped",
+    "restart": "restart (reboot cleanly) a running CT and wait until it runs again",
+}
+
+
+def run_power(args: argparse.Namespace) -> int:
+    """``proxmox ct start|shutdown|stop|restart <id>``."""
+    client = create_client(PveConfig.from_env())
+    guest = find_ct(PveReader(client), vmid=args.id, hostname=None, node=None)
+    power_ct(client, guest, args.action, progress=print)
+    return 0
+
+
+def build_power_parser(action: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"proxmox ct {action}", description=POWER_HELP[action].capitalize() + "."
+    )
+    parser.add_argument("id", type=bounded_int(100, 999999999), metavar="ID", help="the CT's ID")
+    parser.set_defaults(handler=run_power, action=action)
+    return parser
+
+
 def build_destroy_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="proxmox ct destroy",
@@ -567,7 +594,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Compare a container definition with the node and print what would change. This is "
             "always a dry run; it never changes anything on the node. To remove a CT: "
-            "proxmox ct destroy CONFIG_FILE [--prune]. To configure the inside of a running CT "
+            "proxmox ct destroy CONFIG_FILE [--prune]. Power: proxmox ct "
+            "start|shutdown|stop|restart ID. To configure the inside of a running CT "
             "with pyinfra: proxmox ct configure [--id ID | --hostname NAME] INFRA_DIR [-- PYINFRA_ARGS]."
         ),
     )
@@ -666,6 +694,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments[:2] == ["ct", "destroy"]:  # `destroy` is a command of `ct`, not a file name
         args = build_destroy_parser().parse_args(arguments[2:])
+    elif arguments[:1] == ["ct"] and arguments[1:2] and arguments[1] in POWER_ACTIONS:
+        args = build_power_parser(arguments[1]).parse_args(arguments[2:])  # commands, not files
     elif arguments[:2] == ["ct", "configure"]:  # likewise; `./configure` is still a file
         args = parse_configure_arguments(arguments[2:])
     else:

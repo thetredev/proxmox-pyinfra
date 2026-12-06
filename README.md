@@ -248,6 +248,14 @@ proxmox ct --apply <plan file> --force
 # job configurations (backup, replication, HA) and destroys the unreferenced disks it owns.
 $ proxmox ct destroy <config file> [--prune] [--yes]
 
+# Power commands for the CT with the given ID. Each waits until the CT is in the state asked for, and
+# succeeds without doing anything if it already is. `shutdown` is clean (the CT's init shuts down),
+# `stop` is immediate (like pulling the plug), `restart` is a clean reboot of a running CT.
+proxmox ct start <id>
+proxmox ct shutdown <id>
+proxmox ct stop <id>
+proxmox ct restart <id>
+
 # Plan and apply in one go, nothing written to disk (like `--store -` piped into `--apply -`). Shows the plan, then applies it; a plan with a failed check is not applied. `-` is standard output (the binary plan; all messages go to standard error) / standard input. E.g. `proxmox ct app.hcl --store - \| proxmox ct --apply -`.
 proxmox ct <config file> --store - \| proxmox ct --apply -
 
