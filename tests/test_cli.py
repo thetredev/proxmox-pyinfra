@@ -106,6 +106,7 @@ def test_ct_prints_parsed_config_as_json(isolated_cwd, capsys, caplog, pve_env, 
         "cpu": [{
             "cores": 1
         }],
+        "features": [{ "nesting": True }],
         "memory": [{ "dedicated": 512 }],
         "rootfs": [{
             "storage": "local-lvm", "size": "8G"

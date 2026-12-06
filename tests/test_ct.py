@@ -345,6 +345,7 @@ def test_load_ct_config_minimal_config(isolated_cwd):
         "cpu": [{
             "cores": 1
         }],
+        "features": [{ "nesting": True }],
         "memory": [{ "dedicated": 512 }],
         "rootfs": [{
             "storage": "local-lvm", "size": "8G"

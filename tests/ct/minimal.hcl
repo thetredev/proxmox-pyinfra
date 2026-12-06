@@ -6,6 +6,10 @@ cpu {
   cores = 1
 }
 
+features {
+  nesting = true
+}
+
 memory {
   dedicated = 512
 }
