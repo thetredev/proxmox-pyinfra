@@ -1104,7 +1104,7 @@ def test_a_stored_plan_checks_the_infra_dir_first_too(pve, tmp_path, capsys):
 def test_boot_and_configure_need_apply(capsys, option):
     assert cli.main(["ct", CONFIG, *option]) == 1
 
-    assert "--boot and --configure only work together with --apply" in capsys.readouterr().err
+    assert "--boot, --bootstrap and --configure only work together with --apply" in capsys.readouterr().err
 
 
 def test_boot_and_configure_do_not_go_with_json(capsys):
@@ -1158,3 +1158,151 @@ def test_apply_configure_passes_the_ping_host_on(pve, infra_dir, monkeypatch, ca
 def test_ping_needs_configure(capsys):
     assert cli.main(["ct", CONFIG, "--apply", "--ping", "example.org"]) == 1
     assert "--ping only works together with --configure" in capsys.readouterr().err
+
+
+# --- bootstrap ---------------------------------------------------------------------------
+
+BOOTSTRAP_BLOCK = '''
+bootstrap {
+  initial = ["echo initial"]
+  booted  = ["echo booted"]
+}
+'''
+
+
+class BootstrapShell(FakeShell):
+    """The node's shell: records the commands; `pct exec` always gets in."""
+
+    def __init__(self):
+        super().__init__()
+        self.commands = []
+
+    def run(self, command):
+        self.commands.append(command)
+        if command[:2] == ["pct", "mount"]:
+            return "mounted CT 101 in '/var/lib/lxc/101/rootfs'\n", "", 0
+        return "", "", 0
+
+
+def bootstrap_config(tmp_path, block=BOOTSTRAP_BLOCK, *, raw_options=True):
+    text = Path(CONFIG).read_text(encoding="utf-8").replace("boot          = true\n", "boot          = false\n")
+    if not raw_options:  # no devices and no raw lxc rules: nothing that needs root@pam or SSH
+        text = text.replace('devices = ["/dev/net/tun"]\n', "")
+        text = re.sub(r"\nlxc \{.*?\n\}\n", "\n", text, flags=re.S)
+    path = tmp_path / "bootstrap.hcl"
+    path.write_text(text + block, encoding="utf-8")
+    return str(path)
+
+
+def creating_node(pve, shell, *, devices=True):
+    upid = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzcreate:101:root@pam:"
+    responses = new_ct_responses()
+    responses |= {
+        "cluster/nextid": "101",
+        "POST nodes/pve/lxc": upid,
+        f"nodes/pve/tasks/{upid}/status": {"status": "stopped", "exitstatus": "OK"},
+    }
+
+    def written(method, path, params):
+        if method == "POST" and path == "nodes/pve/lxc":
+            responses.update(alma_responses(vmid=101))
+            responses["cluster/resources"][0]["status"] = "stopped"
+            responses["nodes/pve/lxc/101/config"]["unprivileged"] = 1
+            if not devices:
+                responses["nodes/pve/lxc/101/config"].pop("dev0")
+        if path.endswith("/status/start"):
+            responses["cluster/resources"][0]["status"] = "running"
+        responses["POST nodes/pve/lxc/101/status/start"] = None
+
+    return pve(responses, on_write=written, shell=shell)
+
+
+def test_a_new_ct_is_bootstrapped_and_runs_afterwards_whatever_boot_says(pve, tmp_path, capsys):
+    shell = BootstrapShell()
+    api = creating_node(pve, shell)
+
+    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--apply"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Bootstrapping CT 101 - alma ..." in out
+    assert [c[0] if c[0] != "pct" else " ".join(c[:2]) for c in shell.commands] == [
+        "pct mount", "systemd-nspawn", "pct unmount", "pct exec", "pct exec"
+    ]
+    assert shell.commands[-1][-1] == "echo booted"
+    assert [p for _, p, _ in api.writes if p.endswith("/status/start")] == ["nodes/pve/lxc/101/status/start"]
+
+
+def test_the_bootstrap_is_the_last_step_before_configure(pve, tmp_path, infra_dir, configured, capsys):
+    shell = BootstrapShell()
+    api = creating_node(pve, shell)
+
+    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--apply", "--configure", str(infra_dir)]) == 0
+
+    out = capsys.readouterr().out
+    assert out.index("Bootstrapping CT 101") < out.index("Configuring CT 101 with")
+    assert [p for _, p, _ in api.writes if p.endswith("/status/start")] == ["nodes/pve/lxc/101/status/start"]
+    assert configured[0]["vmid"] == 101
+
+
+def test_an_existing_ct_is_not_bootstrapped_by_default(pve, tmp_path, capsys):
+    shell = BootstrapShell()
+    pve(stopped(alma_responses()), shell=shell)
+
+    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--apply"]) == 0
+
+    assert shell.commands == []
+    assert "Not running the bootstrap block: the CT already existed" in capsys.readouterr().out
+
+
+def test_bootstrap_flag_runs_it_for_an_existing_ct(pve, tmp_path, capsys):
+    shell = BootstrapShell()
+    responses = alma_responses()
+    responses["cluster/resources"][0]["status"] = "stopped"
+    responses["POST nodes/pve/lxc/100/status/start"] = None
+    pve(responses, shell=shell, on_write=lambda *_: None)
+
+    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--apply", "--bootstrap"]) == 0
+
+    assert [" ".join(c[:2]) for c in shell.commands][:2] == ["pct mount", "systemd-nspawn --quiet"]
+    assert "Bootstrapping CT 100 - alma ..." in capsys.readouterr().out
+
+
+def test_bootstrap_flag_without_a_block_says_so(pve, capsys):
+    pve(alma_responses())
+    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--bootstrap"]) == 0
+    assert "--bootstrap: the configuration has no bootstrap block." in capsys.readouterr().out
+
+
+def test_a_bootstrap_needs_the_ssh_login(pve, tmp_path, monkeypatch, capsys):
+    creating_node(pve, None, devices=False)
+    monkeypatch.setattr(cli, "create_shell", lambda config: None)
+
+    assert cli.main(["ct", bootstrap_config(tmp_path, raw_options=False), "--yes", "--apply"]) == 1
+
+    assert "bootstrap runs commands on the PVE node: set PROXMOX_SSH_PUBKEY" in capsys.readouterr().err
+
+
+def test_the_bootstrap_block_is_not_a_difference(pve, tmp_path, capsys):
+    pve(alma_responses())
+    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes"]) == 0
+    assert "Bootstrapping" not in capsys.readouterr().out
+
+
+def test_the_bootstrap_block_is_kept_in_a_stored_plan(pve, tmp_path, capsys):
+    pve(new_ct_responses())
+    plan_path = tmp_path / "plan.bin"
+    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--store", str(plan_path)]) == 0
+    assert read_plan(plan_path).desired["bootstrap"] == {"initial": ["echo initial"], "booted": ["echo booted"]}
+
+
+def test_a_bootstrap_block_with_an_empty_script_is_invalid(tmp_path, capsys):
+    config = bootstrap_config(tmp_path, 'bootstrap {\n  booted = ["  "]\n}\n')
+    assert cli.main(["ct", config, "--json"]) == 1
+    assert "bootstrap: booted #1 is empty" in capsys.readouterr().err
+
+
+def test_a_ct_that_vanished_cannot_be_bootstrapped():
+    plan = SimpleNamespace(desired={"bootstrap": {}}, action="update")
+    args = SimpleNamespace(bootstrap=True)
+    with pytest.raises(cli.ApplyError, match="cannot bootstrap CT 100: it does not exist"):
+        cli.run_bootstrap(plan, FakeApi({"cluster/resources": []}), None, 100, args)

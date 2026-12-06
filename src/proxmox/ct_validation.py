@@ -111,6 +111,7 @@ _TOP_LEVEL_KEYS = (
     "network",
     "firewall",
     "lxc",
+    "bootstrap",
 )
 _BOOLEAN_OPTIONS = (
     "unprivileged",
@@ -194,6 +195,7 @@ _RULE_KEYS = (
     "icmp_type",
 )
 _GROUP_RULE_KEYS = ("type", "action", "iface", "enable", "comment")
+_BOOTSTRAP_KEYS = ("initial", "booted")
 _LXC_KEYS = ("cgroup2",)
 _CGROUP2_KEYS = ("devices_allow", "devices_deny")
 
@@ -283,6 +285,7 @@ def validate_ct_config(data: Mapping[str, Any]) -> None:
     networks = _validate_networks(data)
     _validate_firewall(data, networks)
     _validate_lxc(data)
+    _validate_bootstrap(data)
 
 
 # --- generic helpers -------------------------------------------------------------------
@@ -754,6 +757,20 @@ def _validate_lxc(data: Mapping[str, Any]) -> None:
         if key in cgroup2:
             for rule in _check_str_list("lxc.cgroup2", key, cgroup2[key]):
                 _check_cgroup_device_rule(f"lxc.cgroup2: {key}", rule)
+
+
+def _validate_bootstrap(data: Mapping[str, Any]) -> None:
+    """Shell scripts that run once when the CT is created (see ``proxmox.bootstrap``)."""
+    block = _single_block(data, "bootstrap", _BOOTSTRAP_KEYS)
+    if block is None:
+        return
+    for key in _BOOTSTRAP_KEYS:
+        if key in block:
+            for position, script in enumerate(
+                _check_str_list("bootstrap", key, block[key], unique=False), start=1
+            ):
+                if not script.strip():
+                    raise ConfigError(f"bootstrap: {key} #{position} is empty")
 
 
 def is_cgroup_device_rule(rule: Any) -> bool:

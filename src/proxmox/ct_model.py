@@ -296,6 +296,9 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
         out["firewall"] = _canonical_firewall(config["firewall"][0])
     if "lxc" in config:
         out["lxc"] = _canonical_lxc(config["lxc"][0])
+    if "bootstrap" in config:
+        body = config["bootstrap"][0]
+        out["bootstrap"] = {key: list(body.get(key, [])) for key in ("initial", "booted")}
     return out
 
 

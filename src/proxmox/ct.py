@@ -109,6 +109,7 @@ _BLOCKS: dict[str, tuple[str, dict[str, Any]]] = {
     "startup": ("single", {}),
     "rootfs": ("single", {}),
     "dns": ("single", {}),
+    "bootstrap": ("single", {}),
     "lxc": ("single", {"cgroup2": ("single", {})}),
     "mount_point": ("labelled", {}),
     "device": ("labelled", {}),

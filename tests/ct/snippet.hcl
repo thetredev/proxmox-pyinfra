@@ -198,3 +198,18 @@ lxc {
     devices_deny  = ["b *:* m"]
   }
 }
+
+bootstrap {
+  initial = [
+    <<-EOT
+    echo "not booted"
+    dnf -y install epel-release
+    EOT
+  ]
+
+  booted = [
+    <<-EOT
+    systemctl enable --now chronyd
+    EOT
+  ]
+}

@@ -342,3 +342,11 @@ def test_a_label_whose_body_is_not_a_block_is_left_to_validation():
     assert merged == {"network": [{"net0": {"name": "eth0"}}, {"net0": 1}]}  # a duplicate: validation says so
     merged = merge_configs({"network": [{"net0": {}}]}, {"network": [{"a": {}, "b": {}}]})
     assert merged == {"network": [{"net0": {}}, {"a": {}, "b": {}}]}
+
+
+def test_bootstrap_blocks_merge_and_their_lists_are_replaced(write):
+    write("t.hcl", 'bootstrap {\n  initial = ["a"]\n  booted = ["b"]\n}\n')
+    main = write("m.hcl", 'includes = ["t.hcl"]\nhostname = "x"\nbootstrap {\n  booted = ["c"]\n}\n')
+
+    assert load_ct_config(main)["bootstrap"] == [{"initial": ["a"], "booted": ["c"]}]
+    assert canonicalize(load_ct_config(main))["bootstrap"] == {"initial": ["a"], "booted": ["c"]}

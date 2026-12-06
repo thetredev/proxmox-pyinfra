@@ -614,3 +614,33 @@ network "net0" {
 #     devices_deny  = ["b *:* m"]
 #   }
 # }
+
+
+## =============================================================================================
+## bootstrap { }  - shell commands that run once, when the CT is created (single block)
+## =============================================================================================
+## A cloud-init-like first setup that needs no network access to the CT, no SSH server in it and
+## no state. Both lists hold shell scripts (a heredoc is one script); each runs with `sh -e`, so
+## the first failing command ends it and the apply stops with an error.
+##   initial  run on the PVE host in the CT's root file system with `systemd-nspawn` (the CT is
+##            NOT booted; it is stopped, its volumes are mounted with `pct mount`, and it is
+##            started again afterwards). For things that are easiest before the first boot.
+##   booted   run inside the booted, running CT with `pct exec`, as soon as `pct exec` gets in
+##            (it is retried until then; the CT is not checked for an address or for internet).
+## It runs as the last step of `proxmox ct <file> --apply` and only for a CT that this apply
+## created (`--bootstrap` also runs it for an existing CT). If the block exists, the CT is
+## running afterwards, whatever `boot` says. Needs the SSH login to the node (see `lxc` below) as
+## root, and the package `systemd-container` (systemd-nspawn) on the node for `initial`.
+## Not part of the CT's configuration: it is never compared with the node.
+# bootstrap {
+#   initial = [
+#     <<-EOT
+#     dnf -y install epel-release
+#     EOT
+#   ]
+#   booted = [
+#     <<-EOT
+#     systemctl enable --now chronyd
+#     EOT
+#   ]
+# }

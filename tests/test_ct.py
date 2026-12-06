@@ -382,3 +382,25 @@ def test_the_full_config_uses_every_schema_option(isolated_cwd):
     data = load_ct_config(write_file(isolated_cwd, "full.hcl", FULL_CT))
 
     assert_uses_every_schema_option(data)
+
+
+@pytest.mark.parametrize(
+    ("block", "message"),
+    [
+        ("bootstrap {\n  initial = \"echo\"\n}\n", "bootstrap: initial must be a list of strings"),
+        ("bootstrap {\n  booted = [1]\n}\n", "bootstrap: booted must be a list of strings"),
+        ("bootstrap {\n  booted = [\"\"]\n}\n", "bootstrap: booted #1 is empty"),
+        ("bootstrap {\n  initial = [\"a\", \" \\n\"]\n}\n", "bootstrap: initial #2 is empty"),
+        ("bootstrap {\n  later = [\"a\"]\n}\n", "unknown option"),
+        ("bootstrap {\n}\nbootstrap {\n}\n", "only one bootstrap block is allowed"),
+    ],
+)
+def test_bootstrap_block_is_validated(isolated_cwd, block, message):
+    path = write_file(isolated_cwd, "b.hcl", 'hostname = "x"\n' + block)
+    with pytest.raises(ConfigError, match=message):
+        load_ct_config(path)
+
+
+def test_the_same_script_may_appear_twice(isolated_cwd):
+    path = write_file(isolated_cwd, "b.hcl", 'hostname = "x"\nbootstrap {\n  booted = ["true", "true"]\n}\n')
+    assert load_ct_config(path)["bootstrap"] == [{"booted": ["true", "true"]}]

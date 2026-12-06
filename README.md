@@ -21,6 +21,43 @@ See [configs/ct.hcl](configs/ct.hcl) for documentation of all avalable options. 
 
 See https://gitlab.com/thetre.dev/cli/proxmox/examples for more examples.
 
+## Bootstrapping a new CT
+
+A `bootstrap` block holds shell scripts that run once, when `proxmox ct <config> --apply` has
+created a CT (cloud-init-like, without any state):
+
+```hcl
+bootstrap {
+  initial = [<<-EOT
+    dnf -y install epel-release
+    EOT
+  ]
+  booted = [<<-EOT
+    systemctl enable --now chronyd
+    EOT
+  ]
+}
+```
+
+It is the last step of `--apply`, after the CT is applied (and planned and applied again if
+something was left):
+
+1. `initial`: the CT is stopped (shut down first if it runs), its volumes are mounted with
+   `pct mount`, and each script runs on the PVE host in that root file system with
+   `systemd-nspawn` (not booted), as `sh -e`. The volumes are unmounted afterwards.
+2. The CT is started, whatever `boot` says.
+3. `booted`: `pct exec` is tried until it gets in (up to 2 minutes; the CT's address and internet
+   access are not checked), then `Bootstrapping CT ... ` is printed and each script runs inside the
+   CT as `sh -e`.
+
+A failing script stops the apply with an error. The scripts run on the node over the SSH login of
+`PROXMOX_SSH_PUBKEY` (as root), and `systemd-container` has to be installed there. The block runs
+only for a CT that the apply created, never for an existing one, unless you pass `--bootstrap`.
+`--configure` follows after the bootstrap. For an unprivileged CT, `systemd-nspawn` gets the CT's
+ID range (`--private-users=100000:65536`, no ownership change). Script output is shown when a script
+ends, not while it runs. The block is not part of the CT's configuration and is never compared with
+the node.
+
 ## What the configuration removes
 
 For a CT that already exists, the HCL2 file is the whole truth: whatever it does not set is reset to
@@ -271,6 +308,10 @@ proxmox ct <config file> --apply
 
 # After the apply, boot the CT whatever `boot` in the config file says. Works with a stored plan too.
 proxmox ct <config file> --apply --boot
+
+# Run the `bootstrap` block of the config file after the apply even though the CT already exists
+# (by default it only runs for a CT that this apply created). See "Bootstrapping a new CT".
+proxmox ct <config file> --apply --bootstrap
 
 # After the apply, boot the CT (like `--boot`) and configure its inside with pyinfra, like
 # `proxmox ct configure --id <ID> <infra dir>` with its default options. The ID is the one of the CT

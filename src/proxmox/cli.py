@@ -13,6 +13,7 @@ import requests
 from proxmoxer import AuthenticationError, ResourceException
 
 from proxmox.apply import ApplyError, apply_plan, start_ct
+from proxmox.bootstrap import bootstrap_ct
 from proxmox.destroy import destroy_ct, referenced_disks, stop_ct
 from proxmox.config import ConfigError, PveConfig, SshConfig
 from proxmox.configure import (
@@ -31,7 +32,7 @@ from proxmox.ct import config_digest, load_ct_config
 from proxmox.ct_model import canonicalize
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import Confirm, PlanError, build_plan, find_target, plan_desired
-from proxmox.plan_model import Plan
+from proxmox.plan_model import ACTION_CREATE, Plan
 from proxmox.plan_render import describe_change, headline, render_plan, summary
 from proxmox.planfile import PlanFileError, dumps, loads, read_plan, write_plan
 from proxmox.power import ACTIONS as POWER_ACTIONS, power_ct
@@ -155,9 +156,9 @@ def check_apply_extras(args: argparse.Namespace) -> None:
     """
     if args.ping is not None and args.configure is None:
         raise ConfigError("--ping only works together with --configure")
-    if args.boot or args.configure is not None:
+    if args.boot or args.bootstrap or args.configure is not None:
         if args.apply is None or args.json:
-            raise ConfigError("--boot and --configure only work together with --apply")
+            raise ConfigError("--boot, --bootstrap and --configure only work together with --apply")
         if args.configure is not None:
             args.configure = check_infra_dir(args.configure)
 
@@ -193,7 +194,8 @@ def apply_and_report(
     status, vmid = apply_rounds(plan, client, shell, args)
     if status != 0 or vmid is None:
         return status
-    if plan.desired.get("boot") or args.boot or args.configure is not None:
+    bootstrapped = run_bootstrap(plan, client, shell, vmid, args)
+    if not bootstrapped and (plan.desired.get("boot") or args.boot or args.configure is not None):
         start_ct(client, plan.node, vmid, progress=print)
     if args.configure is None:
         return status
@@ -202,6 +204,30 @@ def apply_and_report(
         pve_config, client, infra=args.configure, vmid=vmid, just_booted=True,
         ping=args.ping or INTERNET_HOST,
     )
+
+
+def run_bootstrap(
+    plan: Plan, client: Any, shell: NodeShell | None, vmid: int, args: argparse.Namespace
+) -> bool:
+    """Run the ``bootstrap`` block, if there is one, for a CT that this apply created.
+
+    ``--bootstrap`` runs it for an existing CT as well. The CT runs afterwards (that is the last
+    step of the bootstrap). Returns True if the bootstrap ran.
+    """
+    block = plan.desired.get("bootstrap")
+    if block is None:
+        if args.bootstrap:
+            print("--bootstrap: the configuration has no bootstrap block.")
+        return False
+    if plan.action != ACTION_CREATE and not args.bootstrap:
+        print("Not running the bootstrap block: the CT already existed (--bootstrap runs it anyway).")
+        return False
+    guest = next((g for g in PveReader(client).guests() if g.vmid == vmid), None)
+    if guest is None:
+        raise ApplyError(f"cannot bootstrap CT {vmid}: it does not exist")
+    print(f"\nBootstrapping CT {vmid} - {guest.name} ...", flush=True)
+    bootstrap_ct(client, shell, guest, block, progress=print)
+    return True
 
 
 def apply_rounds(
@@ -630,6 +656,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--boot",
         action="store_true",
         help="with --apply: boot the CT afterwards, whatever `boot` in the configuration says",
+    )
+    ct_parser.add_argument(
+        "--bootstrap",
+        action="store_true",
+        help=(
+            "with --apply: run the `bootstrap` block of the configuration even if the CT already "
+            "exists (it runs by default only for a CT that the apply created)"
+        ),
     )
     ct_parser.add_argument(
         "--configure",
