@@ -1,7 +1,6 @@
 """Command-line entry point for the proxmox tool."""
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -28,7 +27,7 @@ from proxmox.configure import (
     find_ct,
     configure,
 )
-from proxmox.ct import load_ct_config
+from proxmox.ct import config_digest, load_ct_config
 from proxmox.ct_model import canonicalize
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import Confirm, PlanError, build_plan, find_target, plan_desired
@@ -112,7 +111,7 @@ def run_ct(args: argparse.Namespace) -> int:
         print(json.dumps(config, indent=2))
         return 0
 
-    sha256 = hashlib.sha256(args.config_file.read_bytes()).hexdigest()
+    sha256 = config_digest(args.config_file)
     pve_config = PveConfig.from_env()
     reader = PveReader(create_client(pve_config), create_shell(pve_config))
     plan = build_plan(
@@ -228,6 +227,14 @@ def apply_rounds(
     return 0, result.vmid
 
 
+def _digest_or_none(path: Path) -> str | None:
+    """The digest of a config file and its includes, or None if one of them cannot be read."""
+    try:
+        return config_digest(path)
+    except (ConfigError, OSError):
+        return None
+
+
 def apply_again(
     plan: Plan, vmid: int | None, client: Any, shell: NodeShell | None, args: argparse.Namespace
 ) -> int:
@@ -237,7 +244,7 @@ def apply_again(
     so the second plan is made against the node as it is now. This happens once.
     """
     path = Path(plan.config_file)
-    if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != plan.config_sha256:
+    if not path.is_file() or _digest_or_none(path) != plan.config_sha256:
         print(
             f"\nNot planning again: {plan.config_file} is gone or changed since the plan was made.",
             file=sys.stderr,

@@ -10,6 +10,13 @@ This code is *fully* written by Claude (Haiku 5.5, Sonnet 5.5, Opus 5.5). If you
 
 See [tests/ct/minimal.hcl](tests/ct/minimal.hcl) for a minimal example.
 
+A file can start from other files with `includes = ["template.hcl"]` (paths relative to the
+including file), like C's `#include`: the included files are read first and what the including
+file sets wins. Attributes are replaced, blocks such as `cpu`, `memory` or `firewall` are merged
+option by option, `network "net0"` / `mount_point "/srv"` blocks are merged by label, and firewall
+rules are appended. Included files may be partial and may include others. A plan made from files
+with includes also notices when an included file changes. Details in [configs/ct.hcl](configs/ct.hcl).
+
 See [configs/ct.hcl](configs/ct.hcl) for documentation of all avalable options. Read this one carefully.
 
 See https://gitlab.com/thetre.dev/cli/proxmox/examples for more examples.

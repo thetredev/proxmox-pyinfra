@@ -14,6 +14,17 @@
 ## The disabled examples are tested: uncommenting every one of them at once gives a valid
 ## config (tests/test_ct_reference.py), so the values shown here are all accepted.
 ##
+## Sharing a base between files: includes = ["template.hcl", ...]
+##   Like C's #include: the listed files (paths relative to the including file) are read first,
+##   in order, then the file itself, and what comes later wins. Attributes (and lists and maps
+##   like `tags`) are replaced; `features`, `cpu`, `memory`, `startup`, `rootfs`, `dns`, `lxc` and
+##   `firewall` blocks are merged option by option; `network`, `mount_point`, `device`, firewall
+##   `alias` and `ipset` blocks with the same label are merged and the others are added;
+##   firewall `rule`s and ipset `entry`s of the included files come first, the file's own after.
+##   Includes may nest (a loop is an error). An included file may be incomplete: only the merged
+##   result is checked. `includes` is only allowed at the top of a file. (Written as a "##" comment
+##   here because the disabled examples below must stay valid on their own.)
+##
 ## General rules
 ##   * The file is the whole truth about an EXISTING CT: what it does not set is reset to the
 ##     Proxmox default, or removed, when the CT has it set to something else (the plan shows
