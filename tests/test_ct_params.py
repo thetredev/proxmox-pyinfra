@@ -582,3 +582,9 @@ def test_update_a_changed_mount_point_storage_sends_nothing_for_it():
     steps = steps_for('mount_point "/srv" {\n  storage = "vm"\n  size = "1G"\n}\n')
 
     assert steps == []
+
+
+def test_a_single_search_domain_is_sent_as_it_is():
+    steps = steps_for('dns {\n  domain = "a.example"\n}\n')
+
+    assert config_step(steps).params["searchdomain"] == "a.example"

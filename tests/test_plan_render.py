@@ -5,13 +5,15 @@ from plan_samples import build, drifted_responses, new_ct_responses
 
 from proxmox.plan_model import (
     CHECK_FAILED,
+    CHECK_OK,
+    CHECK_UNCHECKED,
     OP_ADD,
     OP_CHANGE,
     OP_REMOVE,
     Change,
     Check,
 )
-from proxmox.plan_render import format_value, headline, render_plan, summary
+from proxmox.plan_render import format_value, headline, render_plan, shown, summary
 
 
 @pytest.mark.parametrize(
@@ -132,3 +134,213 @@ def test_headline_and_summary_for_each_action():
     assert summary(created).startswith("Plan: 1 CT to create")
     assert summary(updated) == "Plan: 11 change(s) to apply."
     assert summary(unchanged) == "Plan: no changes needed."
+
+
+def test_a_change_that_needs_a_reboot_says_so_on_the_line_below_it():
+    plan, _ = build(drifted_responses())
+
+    text = render_plan(plan)
+
+    lines = text.splitlines()
+    domain = next(i for i, line in enumerate(lines) if line.startswith("  ~ dns.domain:"))
+    assert lines[domain + 1] == "    [requires reboot]"
+    removed = next(i for i, line in enumerate(lines) if line.startswith("  - mount_point[/data]"))
+    assert lines[removed + 1] == "    [requires reboot]"
+    assert text.count("requires reboot") == 2
+
+
+def test_a_change_that_applies_live_has_no_note():
+    plan, _ = build(drifted_responses())
+
+    text = render_plan(plan)
+
+    lines = text.splitlines()
+    for prefix in ("  ~ memory.dedicated:", "  ~ mount_point[/srv].size:", "  + network[net1]"):
+        index = next(i for i, line in enumerate(lines) if line.startswith(prefix))
+        assert not lines[index + 1].startswith("    [")
+
+
+def test_an_added_option_is_followed_by_the_note():
+    plan, _ = build(alma_responses())
+    plan.action = "update"
+    plan.changes = [Change("dns.domain", OP_ADD, None, ["infra.thetre.dev"])]
+
+    assert '\n  + dns.domain = ["infra.thetre.dev"]\n    [requires reboot]\n' in render_plan(plan)
+
+
+def test_the_reboot_note_is_orange_only_with_color():
+    plan, _ = build(drifted_responses())
+
+    assert "\033[" not in render_plan(plan)
+    assert "\n    \033[38;5;208m[requires reboot]\033[0m\n" in render_plan(plan, color=True)
+
+
+def test_a_new_ct_needs_no_reboot():
+    plan, _ = build(new_ct_responses())
+
+    assert any(change.path == "hostname" for change in plan.changes)
+    assert "reboot" not in render_plan(plan, color=True)
+
+
+def test_an_unprivileged_change_asks_for_a_restore():
+    plan, _ = build(alma_responses())
+    plan.action = "update"
+    plan.changes = [Change("unprivileged", OP_CHANGE, False, True)]
+
+    assert "\n    [requires backup and restore, not just a reboot]\n" in render_plan(plan)
+
+
+# --- colors ----------------------------------------------------------------------------
+
+
+def test_additions_are_green_changes_yellow_and_removals_red():
+    plan, _ = build(drifted_responses())
+
+    lines = render_plan(plan, color=True).splitlines()
+
+    def line(prefix):
+        return next(text for text in lines if text.startswith(prefix))
+
+    assert line("  \033[32m+ network[net1]").endswith("\033[0m")
+    assert line("  \033[33m~ memory.dedicated: 256 -> 512").endswith("\033[0m")
+    assert line("  \033[31m- network[net2]").endswith("\033[0m")
+
+
+def test_every_change_line_is_colored_by_its_kind():
+    plan, _ = build(drifted_responses())
+
+    lines = [
+        line for line in render_plan(plan, color=True).split("Checks:")[0].splitlines()
+        if line.startswith("  \033[")
+    ]
+
+    assert len(lines) == len(plan.changes)
+    codes = {"+": "\033[32m", "~": "\033[33m", "-": "\033[31m"}
+    assert all(line.startswith(f"  {codes[line[len('  \033[32m')]]}") for line in lines)
+
+
+def test_nothing_is_colored_by_default():
+    plan, _ = build(drifted_responses())
+
+    assert "\033[" not in render_plan(plan)
+
+
+def test_a_new_ct_is_all_green():
+    plan, _ = build(new_ct_responses())
+
+    changes = render_plan(plan, color=True).split("Checks:")[0].split("Changes:\n")[1]
+
+    lines = [line for line in changes.splitlines() if line]
+    assert lines and all(line.startswith("  \033[32m+ ") for line in lines)
+
+
+# --- values the way the configuration writes them --------------------------------------
+
+
+def test_a_single_search_domain_is_shown_as_a_string():
+    plan, _ = build(drifted_responses())
+
+    assert '  ~ dns.domain: "old.example.com" -> "infra.example.com"' in render_plan(plan)
+
+
+def test_several_search_domains_are_shown_as_a_list():
+    plan, _ = build(alma_responses())
+    plan.changes = [Change("dns.domain", OP_ADD, None, ["a.example", "b.example"])]
+
+    assert '  + dns.domain = ["a.example", "b.example"]' in render_plan(plan)
+
+
+def test_rule_ports_and_protocol_numbers_are_shown_as_numbers():
+    plan, _ = build(alma_responses())
+    rule = {"type": "in", "action": "ACCEPT", "proto": "6", "sport": "1024:65535", "dport": "443"}
+    plan.changes = [Change("firewall.rule[0]", OP_ADD, None, rule)]
+
+    assert (
+        '+ firewall.rule[0] = {type = "in", action = "ACCEPT", proto = 6, '
+        'sport = "1024:65535", dport = 443}' in render_plan(plan)
+    )
+
+
+def test_rule_lists_and_names_stay_text():
+    plan, _ = build(alma_responses())
+    rule = {"type": "in", "action": "ACCEPT", "proto": "udp", "dport": "80,443"}
+    plan.changes = [Change("firewall.rule[0]", OP_CHANGE, rule, {**rule, "dport": "8000:8100"})]
+
+    text = render_plan(plan)
+
+    assert 'proto = "udp", dport = "80,443"} -> ' in text
+    assert 'dport = "8000:8100"}' in text
+
+
+def test_an_alias_is_shown_without_its_name():
+    plan, _ = build(alma_responses())
+    alias = {"name": "lan", "cidr": "192.0.2.0/24", "comment": "LAN"}
+    plan.changes = [Change("firewall.alias[lan]", OP_ADD, None, alias)]
+
+    assert '+ firewall.alias[lan] = {cidr = "192.0.2.0/24", comment = "LAN"}' in render_plan(plan)
+
+
+def test_an_ip_set_is_shown_with_entry_and_without_its_name():
+    plan, _ = build(alma_responses())
+    ipset = {
+        "name": "trusted",
+        "comment": "hosts",
+        "entries": [{"cidr": "192.0.2.1/32"}, {"cidr": "lan", "nomatch": True}],
+    }
+    plan.changes = [Change("firewall.ipset[trusted]", OP_REMOVE, ipset, None)]
+
+    assert (
+        '- firewall.ipset[trusted]  (was {comment = "hosts", entry = [{cidr = "192.0.2.1/32"}, '
+        '{cidr = "lan", nomatch = true}]})' in render_plan(plan)
+    )
+
+
+def test_an_ip_set_without_entries_shows_an_empty_entry_list():
+    plan, _ = build(alma_responses())
+    plan.changes = [Change("firewall.ipset[x]", OP_ADD, None, {"name": "x"})]
+
+    assert "+ firewall.ipset[x] = {entry = []}" in render_plan(plan)
+
+
+def test_parts_of_an_alias_or_ip_set_are_shown_as_they_are():
+    plan, _ = build(alma_responses())
+    plan.changes = [
+        Change("firewall.alias[lan].cidr", OP_CHANGE, "192.0.2.0/24", "192.0.3.0/24"),
+        Change("firewall.ipset[x].entry[a]", OP_ADD, None, {"cidr": "a", "name": "kept"}),
+    ]
+
+    text = render_plan(plan)
+
+    assert '~ firewall.alias[lan].cidr: "192.0.2.0/24" -> "192.0.3.0/24"' in text
+    assert '+ firewall.ipset[x].entry[a] = {cidr = "a", name = "kept"}' in text
+
+
+def test_shown_hides_secrets_and_formats_by_path():
+    assert shown("password", "hunter22") == "(sensitive)"
+    assert shown("memory.swap", 128) == "128"
+    assert shown("firewall.rule[1]", {"dport": "53"}) == "{dport = 53}"
+
+
+def test_checks_are_green_when_ok_red_when_failed_and_yellow_when_unchecked():
+    plan, _ = build(alma_responses())
+    plan.checks = [
+        Check("network[net0].bridge", CHECK_OK, "bridge 'vmbr0' exists"),
+        Check("ostemplate", CHECK_FAILED, "not found"),
+        Check("device[/dev/net/tun]", CHECK_UNCHECKED, "cannot be checked on a new CT"),
+    ]
+
+    text = render_plan(plan, color=True)
+
+    assert "\n  \033[32m[ok] network[net0].bridge: bridge 'vmbr0' exists\033[0m\n" in text
+    assert "\n  \033[31m[FAILED] ostemplate: not found\033[0m\n" in text
+    assert "\n  \033[33m[unchecked] device[/dev/net/tun]: cannot be checked on a new CT\033[0m\n" in text
+
+
+def test_checks_have_no_color_by_default():
+    plan, _ = build(alma_responses())
+    plan.checks = [Check("a", CHECK_OK, "fine"), Check("b", CHECK_FAILED, "bad")]
+
+    text = render_plan(plan)
+
+    assert "\033[" not in text
+    assert "  [ok] a: fine\n  [FAILED] b: bad" in text

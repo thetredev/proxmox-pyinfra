@@ -187,7 +187,7 @@ def _config_params(desired: Mapping[str, Any]) -> dict[str, Any]:
         params["startup"] = startup_string(desired["startup"])
     dns = desired.get("dns", {})
     if dns.get("domain"):
-        params["searchdomain"] = " ".join(dns["domain"])
+        params["searchdomain"] = space_separated(dns["domain"])
     if dns.get("servers"):
         params["nameserver"] = " ".join(dns["servers"])
     params["rootfs"] = volume_string(desired["rootfs"])  # required, so always present
@@ -274,12 +274,17 @@ def _update_config(
         if change.path.startswith("dns."):
             key = change.path.split(".")[1]
             api = "searchdomain" if key == "domain" else "nameserver"
-            value = " ".join(change.after) if change.after else None
+            value = space_separated(change.after) if change.after else None
             _set_or_delete(params, delete, api, value, True)
 
     _update_rootfs(params, resizes, desired, current, changes)
     _update_items(params, delete, resizes, desired, current, slots, changes)
     return params, delete, resizes
+
+
+def space_separated(value: str | list[str]) -> str:
+    """A value that is one string or a list of strings, as Proxmox wants it (separated by space)."""
+    return value if isinstance(value, str) else " ".join(value)
 
 
 def _set_or_delete(

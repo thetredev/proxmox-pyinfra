@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -47,6 +48,11 @@ def confirmer(assume_yes: bool) -> Confirm:
     return confirm
 
 
+def use_color() -> bool:
+    """Colour the output on a terminal, unless NO_COLOR is set (https://no-color.org)."""
+    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
 def run_ct(args: argparse.Namespace) -> int:
     """Plan a container (the default), optionally store the plan, or apply a stored plan."""
     if args.apply is not None:
@@ -75,12 +81,12 @@ def run_ct(args: argparse.Namespace) -> int:
         confirm=confirmer(args.yes),
     )
     if args.store is None:
-        print(render_plan(plan))
+        print(render_plan(plan, color=use_color()))
         return 0 if plan.ok else 1
 
     # --store: save the plan instead of printing the diff; show the diff only if it cannot be saved
     if not plan.ok:
-        print(render_plan(plan))
+        print(render_plan(plan, color=use_color()))
         print(f"error: not storing a plan that cannot be applied: {args.store}", file=sys.stderr)
         return 1
     write_plan(plan, args.store)

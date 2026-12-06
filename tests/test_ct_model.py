@@ -7,6 +7,7 @@ from hcl_helpers import FULL_CT, canon, parse
 from proxmox.ct_model import (
     canonical_address_spec,
     canonical_cidr,
+    canonical_domains,
     canonical_rule,
     canonicalize,
     config_from_api,
@@ -16,6 +17,7 @@ from proxmox.ct_model import (
     gib,
     parse_property_string,
     parse_size,
+    reboot_note,
     touched_options,
 )
 from proxmox.plan_model import OP_ADD, OP_CHANGE, OP_REMOVE, Change
@@ -204,7 +206,7 @@ def test_canonicalize_blocks():
     assert out["cpu"] == {"cores": 2, "limit": 1.5}
     assert out["memory"] == {"swap": 64}
     assert out["startup"] == {"order": 1}
-    assert out["dns"] == {"domain": ["example.local"], "servers": ["192.0.2.53"]}
+    assert out["dns"] == {"domain": "example.local", "servers": ["192.0.2.53"]}
 
 
 def test_canonicalize_dns_list_and_null():
@@ -337,7 +339,7 @@ def test_config_from_api_matches_the_canonical_alma_config():
         "mount_options": ["discard", "lazytime", "noatime", "nosuid"],
     }
     assert out["devices"] == {"/dev/net/tun": {}}
-    assert out["dns"] == {"domain": ["infra.example.com"]}
+    assert out["dns"] == {"domain": "infra.example.com"}
     assert out["networks"]["net0"] == {
         "name": "eth0",
         "bridge": "vmbr0",
@@ -592,7 +594,7 @@ def test_diff_block_changes():
 def test_diff_dns_null_removes_the_setting():
     changes = alma_diff("dns {\n  domain = null\n  servers = null\n}\n")
 
-    assert changes == [Change("dns.domain", OP_REMOVE, ["infra.example.com"], None)]
+    assert changes == [Change("dns.domain", OP_REMOVE, "infra.example.com", None)]
 
 
 def test_diff_dns_null_when_nothing_is_set_is_no_change():
@@ -898,3 +900,81 @@ def test_lxc_block_is_not_managed():
 
     assert "lxc" not in desired
     assert all(not change.path.startswith("lxc") for change in diff_config(desired, current, existing=True))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "features.nesting",
+        "features.mount",
+        "mount_point[/srv]",
+        "mount_point[/srv].mount_options",
+        "mount_point[/srv].backup",
+        "rootfs.mount_options",
+        "rootfs.quota",
+        "device[/dev/net/tun]",
+        "architecture",
+        "ostype",
+        "console_mode",
+        "tty",
+        "hostname",
+        "dns.domain",
+        "dns.servers",
+        "timezone",
+        "entrypoint",
+        "environment",
+        "lxc.cgroup2.devices_allow",
+    ],
+)
+def test_reboot_note_for_options_a_running_ct_applies_after_a_reboot(path):
+    assert reboot_note(path) == "requires reboot"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "memory.dedicated",
+        "memory.swap",
+        "cpu.cores",
+        "network[net0]",
+        "network[net1].bridge",
+        "description",
+        "tags",
+        "start_on_boot",
+        "startup.order",
+        "protection",
+        "firewall.rule[0]",
+        "firewall.enable",
+        # growing a volume happens live
+        "rootfs.size",
+        "mount_point[/srv].size",
+    ],
+)
+def test_reboot_note_is_none_for_what_applies_live(path):
+    assert reboot_note(path) is None
+
+
+def test_reboot_note_for_unprivileged_asks_for_a_restore():
+    assert reboot_note("unprivileged") == "requires backup and restore, not just a reboot"
+
+
+def test_a_single_search_domain_is_a_string_and_several_are_a_list():
+    """As the reference (configs/ct.hcl) writes it: `domain` is a name, or a list of names."""
+    assert canonical_domains("a.example") == "a.example"
+    assert canonical_domains(["a.example"]) == "a.example"
+    assert canonical_domains(["a.example", "b.example"]) == ["a.example", "b.example"]
+    assert canonical_domains(None) is None
+    assert canonical_domains([]) == []
+
+
+def test_the_search_domain_of_a_live_ct_has_the_same_shape_as_the_configuration():
+    one = config_from_api({"searchdomain": "a.example"})[0]["dns"]
+    several = config_from_api({"searchdomain": "a.example b.example"})[0]["dns"]
+
+    assert one == canon('dns {\n  domain = ["a.example"]\n}\n')["dns"] == {"domain": "a.example"}
+    assert several == {"domain": ["a.example", "b.example"]}
+    assert diff_config({"dns": {"domain": "a.example"}}, {"dns": one}, existing=True) == []
+
+
+def test_a_single_dns_server_stays_a_list():
+    assert canon('dns {\n  servers = ["192.0.2.53"]\n}\n')["dns"] == {"servers": ["192.0.2.53"]}

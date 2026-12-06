@@ -280,3 +280,33 @@ def test_force_only_makes_sense_with_apply(capsys):
     assert cli.main(["ct", CONFIG, "--force"]) == 1
 
     assert "--force only works together with --apply" in capsys.readouterr().err
+
+
+def test_plan_prints_no_color_into_a_pipe(pve, capsys):
+    pve(drifted_responses())
+
+    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+
+    out = capsys.readouterr().out
+    assert "requires reboot" in out
+    assert "\033[" not in out
+
+
+@pytest.mark.parametrize(("tty", "no_color", "expected"), [(True, None, True), (True, "1", False), (False, None, False)])
+def test_use_color(monkeypatch, tty, no_color, expected):
+    monkeypatch.setattr(cli.sys, "stdout", SimpleNamespace(isatty=lambda: tty))
+    if no_color is None:
+        monkeypatch.delenv("NO_COLOR", raising=False)
+    else:
+        monkeypatch.setenv("NO_COLOR", no_color)
+
+    assert cli.use_color() is expected
+
+
+def test_plan_colors_the_reboot_note_when_color_is_on(pve, monkeypatch, capsys):
+    pve(drifted_responses())
+    monkeypatch.setattr(cli, "use_color", lambda: True)
+
+    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+
+    assert "\033[38;5;208m[requires reboot]\033[0m" in capsys.readouterr().out

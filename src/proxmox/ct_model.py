@@ -129,6 +129,31 @@ _SIZE = re.compile(r"([0-9]+(?:\.[0-9]+)?)([KMGT](?:iB)?)?")
 _UNITS = (("T", 1024**4), ("G", 1024**3), ("M", 1024**2), ("K", 1024))
 MISSING: Any = object()
 
+# Options that Proxmox cannot apply to a running CT: a change takes effect after a reboot. Growing
+# a volume (``size``) is the exception and happens live. Networks, CPU, memory and the like are
+# applied live. ``lxc`` holds the raw lxc.* keys of the config file.
+_REBOOT_OPTIONS = frozenset(
+    {
+        "features",
+        "mount_point",
+        "rootfs",
+        "device",
+        "architecture",
+        "ostype",
+        "console_mode",
+        "tty",
+        "hostname",
+        "dns",
+        "timezone",
+        "entrypoint",
+        "environment",
+        "lxc",
+    }
+)
+_VOLUME_OPTIONS = frozenset({"rootfs", "mount_point"})
+REBOOT_NOTE = "requires reboot"
+RECREATE_NOTE = "requires backup and restore, not just a reboot"
+
 
 # --- sizes -----------------------------------------------------------------------------
 
@@ -177,7 +202,10 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
     if "mount" in out.get("features", {}):
         out["features"]["mount"] = sorted(out["features"]["mount"])
     if "dns" in config:
-        out["dns"] = {key: _dns_value(value) for key, value in config["dns"][0].items()}
+        out["dns"] = {
+            key: canonical_domains(value) if key == "domain" else copy.deepcopy(value)
+            for key, value in config["dns"][0].items()
+        }
     out["rootfs"] = canonical_volume(config["rootfs"][0])  # required, so always present
     if "mount_point" in config:
         out["mount_points"] = {
@@ -197,8 +225,13 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _dns_value(value: Any) -> list[str] | None:
-    return [value] if isinstance(value, str) else copy.deepcopy(value)
+def canonical_domains(domains: list[str] | str | None) -> list[str] | str | None:
+    """Search domains as the configuration writes them: one name is a string, several a list."""
+    if isinstance(domains, list) and len(domains) == 1:
+        return domains[0]
+    return copy.deepcopy(domains)
+
+
 
 
 def canonical_volume(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -487,7 +520,7 @@ def config_from_api(api: Mapping[str, Any]) -> tuple[dict[str, Any], Slots]:
 
     dns: dict[str, Any] = {}
     if "searchdomain" in api:
-        dns["domain"] = _split_list(api["searchdomain"])
+        dns["domain"] = canonical_domains(_split_list(api["searchdomain"]))
     if "nameserver" in api:
         dns["servers"] = _split_list(api["nameserver"])
     if dns:
@@ -691,3 +724,13 @@ def _diff_ipsets(
 def touched_options(changes: list[Change]) -> set[str]:
     """The top-level options (``rootfs``, ``network``, ...) that the changes touch."""
     return {re.split(r"[.\[]", change.path, maxsplit=1)[0] for change in changes}
+
+
+def reboot_note(path: str) -> str | None:
+    """What applying a change to ``path`` needs of a running CT, or None if it applies live."""
+    option = re.split(r"[.\[]", path, maxsplit=1)[0]
+    if option == "unprivileged":
+        return RECREATE_NOTE
+    if option in _VOLUME_OPTIONS and path.endswith(".size"):
+        return None
+    return REBOOT_NOTE if option in _REBOOT_OPTIONS else None
