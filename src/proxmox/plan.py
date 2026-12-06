@@ -90,7 +90,7 @@ def plan_desired(
     configuration, so it can be planned again against the node as it is now.
     """
     guests = reader.guests()
-    target = _find_target(desired, guests, confirm)
+    target = find_target(desired, guests, confirm)
     created = (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
     common: dict[str, Any] = {
         "hostname": desired.get("hostname") or (target.name if target else None) or "",
@@ -105,7 +105,7 @@ def plan_desired(
     return _plan_update(desired, reader, target, common, destroy_volumes)
 
 
-def _find_target(desired: Mapping[str, Any], guests: list[Guest], confirm: Confirm) -> Guest | None:
+def find_target(desired: Mapping[str, Any], guests: list[Guest], confirm: Confirm) -> Guest | None:
     """The existing CT the configuration is about, or None if a new one has to be created."""
     vmid = desired.get("vmid")
     if vmid is not None:

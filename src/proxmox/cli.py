@@ -13,11 +13,12 @@ import requests
 from proxmoxer import AuthenticationError, ResourceException
 
 from proxmox.apply import ApplyError, apply_plan
+from proxmox.destroy import destroy_ct, referenced_disks
 from proxmox.config import ConfigError, PveConfig
 from proxmox.ct import load_ct_config
 from proxmox.ct_model import canonicalize
 from proxmox.ct_state import Guest, PveReader
-from proxmox.plan import Confirm, PlanError, build_plan, plan_desired
+from proxmox.plan import Confirm, PlanError, build_plan, find_target, plan_desired
 from proxmox.plan_model import Plan
 from proxmox.plan_render import describe_change, headline, render_plan, summary
 from proxmox.planfile import PlanFileError, dumps, loads, read_plan, write_plan
@@ -221,6 +222,74 @@ def apply_again(
     return 0
 
 
+def confirm_destroy(guest: Guest, assume_yes: bool) -> bool:
+    """Like the web UI: the ID of the CT has to be typed (``--yes`` skips that)."""
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        raise PlanError("cannot ask for the ID here; pass --yes to destroy without asking")
+    answer = input(f"Type the ID of the CT to confirm ({guest.vmid}): ").strip()
+    return answer == str(guest.vmid)
+
+
+def run_destroy(args: argparse.Namespace) -> int:
+    """Destroy the CT that a configuration file describes (it only needs ``vmid`` or ``hostname``)."""
+    if not args.config_file.exists():
+        raise ConfigError(f"cannot read config file {args.config_file.as_posix()}: not found")
+    desired = canonicalize(load_ct_config(args.config_file))
+    pve_config = PveConfig.from_env()
+    client = create_client(pve_config)
+    reader = PveReader(client)
+
+    guest = find_target(desired, reader.guests(), confirmer(args.yes))
+    if guest is None:
+        print(f"No CT matches {args.config_file}; nothing to destroy.")
+        return 0
+    if desired.get("node") not in (None, guest.node):
+        raise PlanError(
+            f"CT {guest.vmid} is on node {guest.node!r}, but the configuration says {desired['node']!r}"
+        )
+
+    disks = referenced_disks(reader.get(f"nodes/{guest.node}/lxc/{guest.vmid}/config"))
+    print(f"CT {guest.vmid} - {guest.name} on node {guest.node} ({guest.status}) will be DESTROYED.")
+    print("Its disks are destroyed with it:")
+    print("\n".join(f"  {key}: {volume}" for key, volume in disks) or "  (none)")
+    print(
+        "Also purged from job configurations, with its unreferenced disks (--prune)."
+        if args.prune
+        else "Job configurations and unreferenced disks are left alone (--prune includes them)."
+    )
+    if not confirm_destroy(guest, args.yes):
+        print("Not confirmed; nothing was destroyed.", file=sys.stderr)
+        return 1
+    destroy_ct(client, guest, prune=args.prune, progress=print)
+    return 0
+
+
+def build_destroy_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="proxmox ct destroy",
+        description=(
+            "Destroy the CT that a configuration file describes (found by its vmid, else its "
+            "hostname) with the disks its config references. The data is gone for good."
+        ),
+    )
+    parser.add_argument("config_file", type=Path, metavar="CONFIG_FILE")
+    parser.add_argument(
+        "--prune",
+        action="store_true",
+        help="also purge the CT from job configurations (backup, replication, HA) and destroy the unreferenced disks it owns",
+    )
+    parser.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="do not ask: neither which CT is meant (hostname match) nor for its ID to confirm",
+    )
+    parser.set_defaults(handler=run_destroy)
+    return parser
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="proxmox",
@@ -236,7 +305,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="plan a container: compare an HCL2 definition with the node (nothing is changed)",
         description=(
             "Compare a container definition with the node and print what would change. This is "
-            "always a dry run; it never changes anything on the node."
+            "always a dry run; it never changes anything on the node. To remove a CT: "
+            "proxmox ct destroy CONFIG_FILE [--prune]."
         ),
     )
     ct_parser.add_argument("config_file", nargs="?", type=Path, metavar="CONFIG_FILE")
@@ -309,7 +379,11 @@ def error_locations(error: BaseException) -> list[str]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return the process exit code."""
-    args = build_parser().parse_args(argv)
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:2] == ["ct", "destroy"]:  # `destroy` is a command of `ct`, not a file name
+        args = build_destroy_parser().parse_args(arguments[2:])
+    else:
+        args = build_parser().parse_args(arguments)
     handler: Callable[[argparse.Namespace], int] = args.handler
 
     try:

@@ -122,7 +122,7 @@ def apply_plan(
         try:
             result = _run(api, step, shell, final.node, vmid)
             if isinstance(result, str) and result.startswith("UPID:"):
-                _wait_for_task(api, result, task_timeout, poll_interval, sleep, monotonic)
+                wait_for_task(api, result, task_timeout, poll_interval, sleep, monotonic)
         except ApplyError as exc:
             raise ApplyError(
                 f"step {index}/{len(steps)} ({step.description}) failed: {exc}; "
@@ -363,7 +363,7 @@ def _run(api: Any, step: Step, shell: NodeShell | None, node: str | None, vmid: 
         raise ApplyError(str(exc)) from exc
 
 
-def _wait_for_task(
+def wait_for_task(
     api: Any,
     upid: str,
     timeout: float,

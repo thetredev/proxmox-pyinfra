@@ -235,6 +235,13 @@ proxmox ct --apply <plan file>
 # Apply even though the node changed: the stored configuration is planned again against the node as it is now and that plan is applied (like `git push -f`). Never creates a CT over an ID that is already in use.
 proxmox ct --apply <plan file> --force
 
+# Destroy the CT that `<config file>` describes (found by `vmid`, else `hostname`; only those are
+# read). Needs no plan file. The CT must be stopped. Its disks that its config references are always
+# destroyed, so the data is gone. Like the web UI's dialog you must type the CT's ID to confirm
+# (`--yes` skips that and the "is this the CT you mean?" question). `--prune` also purges the CT from
+# job configurations (backup, replication, HA) and destroys the unreferenced disks it owns.
+$ proxmox ct destroy <config file> [--prune] [--yes]
+
 # Plan and apply in one go, nothing written to disk (like `--store -` piped into `--apply -`). Shows the plan, then applies it; a plan with a failed check is not applied. `-` is standard output (the binary plan; all messages go to standard error) / standard input. E.g. `proxmox ct app.hcl --store - \| proxmox ct --apply -`.
 proxmox ct <config file> --store - \| proxmox ct --apply -
 
