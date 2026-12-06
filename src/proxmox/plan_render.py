@@ -74,7 +74,7 @@ def shown(path: str, value: Any) -> str:
     return format_value(_display_form(path, value))
 
 
-def _describe(change: Change) -> str:
+def describe_change(change: Change) -> str:
     marker = _MARKERS[change.op]
     if change.op == OP_ADD:
         return f"{marker} {change.path} = {shown(change.path, change.after)}"
@@ -111,7 +111,7 @@ def _change_lines(plan: Plan, change: Change, color: bool) -> list[str]:
 
     A CT that is created has nothing running, so it never needs a reboot.
     """
-    text = _describe(change)
+    text = describe_change(change)
     lines = [f"  {_COLORS[change.op]}{text}{_RESET}" if color else f"  {text}"]
     note = None if plan.action == ACTION_CREATE else reboot_note(change.path)
     if note:

@@ -40,13 +40,35 @@ def build_plan(
     ``config`` is a validated config (see ``load_ct_config``). ``confirm`` is asked whether an
     existing CT with the same hostname is the one meant.
     """
-    desired = canonicalize(config)
-    hostname = desired["hostname"]
+    return plan_desired(
+        canonicalize(config),
+        reader,
+        config_path=config_path,
+        config_sha256=config_sha256,
+        confirm=confirm,
+        now=now,
+    )
+
+
+def plan_desired(
+    desired: dict[str, Any],
+    reader: PveReader,
+    *,
+    config_path: str,
+    config_sha256: str,
+    confirm: Confirm,
+    now: datetime | None = None,
+) -> Plan:
+    """Like ``build_plan`` for a configuration that is already in canonical form.
+
+    This is what applying a stored plan with ``--force`` uses: the plan stores the canonical
+    configuration, so it can be planned again against the node as it is now.
+    """
     guests = reader.guests()
     target = _find_target(desired, guests, confirm)
     created = (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
     common: dict[str, Any] = {
-        "hostname": hostname,
+        "hostname": desired["hostname"],
         "config_file": config_path,
         "config_sha256": config_sha256,
         "created": created,

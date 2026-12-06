@@ -11,11 +11,12 @@ from pathlib import Path
 import requests
 from proxmoxer import AuthenticationError, ResourceException
 
+from proxmox.apply import ApplyError, apply_plan
 from proxmox.config import ConfigError, PveConfig
 from proxmox.ct import load_ct_config
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import Confirm, PlanError, build_plan
-from proxmox.plan_render import headline, render_plan, summary
+from proxmox.plan_render import describe_change, headline, render_plan, summary
 from proxmox.planfile import PlanFileError, read_plan, write_plan
 from proxmox.pve import create_client, get_version
 
@@ -56,7 +57,7 @@ def use_color() -> bool:
 def run_ct(args: argparse.Namespace) -> int:
     """Plan a container (the default), optionally store the plan, or apply a stored plan."""
     if args.apply is not None:
-        return apply_plan(args)
+        return run_apply(args)
     if args.config_file is None:
         raise ConfigError("give a configuration file to plan, or --apply <plan file>")
     if args.force:
@@ -94,17 +95,30 @@ def run_ct(args: argparse.Namespace) -> int:
     return 0
 
 
-def apply_plan(args: argparse.Namespace) -> int:
-    """Apply a stored plan (not implemented yet)."""
+def run_apply(args: argparse.Namespace) -> int:
+    """Apply a stored plan, unless the node changed since it was made (or with --force)."""
     if args.config_file is not None:
         raise ConfigError("--apply takes a plan file, not a configuration file")
     if args.store is not None:
         raise ConfigError("--store cannot be combined with --apply")
+
     plan = read_plan(args.apply)
-    raise ConfigError(
-        f"{args.apply} is a valid plan for CT {plan.hostname!r} ({len(plan.steps)} step(s)), but "
-        f"applying plans is not implemented yet"
+    result = apply_plan(
+        plan,
+        create_client(PveConfig.from_env()),
+        force=args.force,
+        confirm=confirmer(args.yes),
+        progress=print,
+        color=use_color(),
     )
+    if result.executed == 0:
+        return 0
+    if result.remaining:
+        print(f"\nApplied {result.executed} step(s), but CT {result.vmid} still differs:")
+        print("\n".join(f"  {describe_change(change)}" for change in result.remaining))
+    else:
+        print(f"\nApplied {result.executed} step(s). CT {result.vmid} now matches the configuration.")
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -162,6 +176,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return handler(args)
     except (
         ConfigError,
+        ApplyError,
         PlanError,
         PlanFileError,
         AuthenticationError,

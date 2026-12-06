@@ -13,6 +13,20 @@ def isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+@pytest.fixture(autouse=True)
+def forbid_real_pve(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make it impossible for a test to talk to a real Proxmox API.
+
+    Tests that need a client use ``fake_proxmox_api`` (which replaces this guard) or patch
+    ``proxmox.cli.create_client`` with a fake.
+    """
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a test tried to create a real Proxmox API client")
+
+    monkeypatch.setattr(pve, "ProxmoxAPI", refuse)
+
+
 class FakeVersionEndpoint:
     def __init__(self, response: Any, error: Exception | None) -> None:
         self._response = response

@@ -41,3 +41,12 @@ def test_get_version_propagates_api_errors(fake_proxmox_api):
 
     with pytest.raises(ResourceException, match="Forbidden"):
         get_version(client)
+
+
+def test_tests_cannot_create_a_real_api_client():
+    from proxmox.config import PveConfig
+
+    config = PveConfig(host="h", user="u", token_name="t", token_value="v")
+
+    with pytest.raises(AssertionError, match="real Proxmox API client"):
+        create_client(config)

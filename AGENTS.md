@@ -66,6 +66,7 @@ These are recommended defaults; follow the existing code when it differs.
 - Prefer pyinfra's built-in operations over raw shell commands. When a shell command is unavoidable, make it idempotent (guards, `creates=`, or equivalent).
 - Changes to a real PVE node are side effects. Do not run deploys or operations against a live host unless the user asks for it.
 - Never commit credentials, API tokens, host secrets, or real IP/hostnames for private infrastructure. Read them from environment variables or local, git-ignored config.
+- Never run anything against a real PVE API yourself. Never even ask the user to do so. Only suggest when printing prompt result summaries if appropriate.
 
 ## Repository hygiene
 

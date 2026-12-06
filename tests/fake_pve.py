@@ -60,26 +60,48 @@ class FakeResource:
     def get(self, **params: Any) -> Any:
         return self._api.request("GET", self._path, params)
 
+    def post(self, **params: Any) -> Any:
+        return self._api.request("POST", self._path, params)
+
+    def put(self, **params: Any) -> Any:
+        return self._api.request("PUT", self._path, params)
+
+    def delete(self, **params: Any) -> Any:
+        return self._api.request("DELETE", self._path, params)
+
 
 class FakeApi:
-    """Answers GET requests from ``responses`` (path -> value, exception or callable(**params))."""
+    """Answers requests from ``responses`` (value, exception or callable(**params)).
 
-    def __init__(self, responses: dict[str, Any]) -> None:
+    GET responses are keyed by path; writes by ``"<METHOD> <path>"`` and succeed with ``None``
+    unless a response is given. ``on_write(method, path, params)`` runs after every write, so a
+    test can change what later reads return.
+    """
+
+    def __init__(self, responses: dict[str, Any], *, on_write: Any = None) -> None:
         self.responses = responses
+        self.on_write = on_write
         self.requests: list[tuple[str, str, dict[str, Any]]] = []
 
     def __call__(self, path: str) -> FakeResource:
         return FakeResource(self, path)
 
+    @property
+    def writes(self) -> list[tuple[str, str, dict[str, Any]]]:
+        return [request for request in self.requests if request[0] != "GET"]
+
     def request(self, method: str, path: str, params: dict[str, Any]) -> Any:
         self.requests.append((method, path, params))
-        if path not in self.responses:
+        key = path if method == "GET" else f"{method} {path}"
+        if method == "GET" and key not in self.responses:
             raise ResourceException(404, "Not Found", f"no such path: {path}")
-        value = self.responses[path]
+        value = self.responses.get(key)
         if callable(value):
             value = value(**params)
         if isinstance(value, Exception):
             raise value
+        if method != "GET" and self.on_write is not None:
+            self.on_write(method, path, params)
         return copy.deepcopy(value)
 
 

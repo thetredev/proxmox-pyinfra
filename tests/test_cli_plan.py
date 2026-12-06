@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 from fake_pve import FakeApi, alma_responses, forbidden
+from proxmoxer import ResourceException
 from plan_samples import drifted_responses, new_ct_responses
 from samples import ALMALINUX_SAMPLE
 
@@ -17,8 +18,8 @@ CONFIG = str(ALMALINUX_SAMPLE)
 def pve(monkeypatch, pve_env):
     """Make the CLI talk to a fake node; returns a function that sets what the node looks like."""
 
-    def use(responses) -> FakeApi:
-        api = FakeApi(dict(responses))
+    def use(responses, **options) -> FakeApi:
+        api = FakeApi(responses, **options)  # not a copy: hooks may change the node
         monkeypatch.setattr(cli, "create_client", lambda config: api)
         return api
 
@@ -242,15 +243,144 @@ def stored_plan(pve, tmp_path):
     return path
 
 
-def test_apply_reads_the_plan_but_is_not_implemented_yet(pve, tmp_path, capsys):
+def converging(responses, final):
+    """A node that looks like ``final()`` once something was written to it."""
+    return {"on_write": lambda *_: responses.update(final())}
+
+
+def test_apply_runs_the_stored_plan(pve, tmp_path, capsys):
     path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, alma_responses))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "Applying 6 step(s) to CT 100 on node pve:" in out
+    assert "[1/6] update the configuration" in out
+    assert "[6/6] add rule #5" in out
+    assert "Applied 6 step(s). CT 100 now matches the configuration." in out
+    assert [method for method, _, _ in api.writes] == ["PUT"] * 4 + ["POST"] * 2
+
+
+def test_apply_shows_the_plan_in_color_on_a_terminal(pve, tmp_path, monkeypatch, capsys):
+    path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+    pve(responses, **converging(responses, alma_responses))
+    monkeypatch.setattr(cli, "use_color", lambda: True)
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "\033[33m~ memory.dedicated: 256 -> 512\033[0m" in out
+    assert "\033[38;5;208m[requires reboot]\033[0m" in out
+
+
+def test_apply_reports_what_still_differs(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    pve(drifted_responses())  # the node does not change when written to
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "Applied 6 step(s), but CT 100 still differs:" in out
+    assert "~ memory.dedicated: 256 -> 512" in out
+
+
+def test_apply_refuses_when_the_node_changed(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+    responses["nodes/pve/lxc/100/config"]["memory"] = 1024
+    api = pve(responses)
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "the node changed since the plan was made; nothing was applied" in captured.err
+    assert "memory.dedicated: was 256 when planned, now 1024" in captured.err
+    assert api.writes == []
+
+
+def test_apply_force_overwrites(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+    responses["nodes/pve/lxc/100/config"]["memory"] = 1024
+    api = pve(responses, **converging(responses, alma_responses))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path), "--force", "--yes"]) == 0
+
+    out = capsys.readouterr().out
+    assert "The node changed since the plan was made (--force):" in out
+    assert "Applied" in out and "now matches the configuration" in out
+    assert api.writes[0][2]["memory"] == 512
+
+
+def test_apply_of_a_plan_without_changes(pve, tmp_path, capsys):
+    pve(alma_responses())
+    path = tmp_path / "plan.bin"
+    cli.main(["ct", CONFIG, "--yes", "--store", str(path)])
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 0
+
+    assert capsys.readouterr().out == "Nothing to apply: the plan has no steps.\n"
+
+
+def test_apply_reports_a_failing_step(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+    responses["PUT nodes/pve/lxc/100/config"] = ResourceException(500, "Internal Server Error", "boom")
+    pve(responses)
     capsys.readouterr()
 
     assert cli.main(["ct", "--apply", str(path)]) == 1
 
     err = capsys.readouterr().err
-    assert "is a valid plan for CT 'alma' (6 step(s))" in err
-    assert "not implemented yet" in err
+    assert "step 1/6 (update the configuration) failed" in err
+    assert "boom" in err
+
+
+def test_apply_needs_the_pve_credentials(pve, tmp_path, monkeypatch, capsys):
+    path = stored_plan(pve, tmp_path)
+    for name in ("PROXMOX_HOST", "PROXMOX_USER", "PROXMOX_TOKEN_NAME", "PROXMOX_TOKEN_VALUE"):
+        monkeypatch.delenv(name, raising=False)
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 1
+
+    assert "missing required environment variables" in capsys.readouterr().err
+
+
+def test_the_root_password_never_reaches_the_output(pve, tmp_path, capsys):
+    config = tmp_path / "new.hcl"
+    config.write_text(
+        'hostname = "alma"\npassword = "hunter22"\n'
+        'ostemplate = "local:vztmpl/almalinux-10-default_20250930_amd64.tar.xz"\n'
+        'rootfs {\n  storage = "ct"\n  size = "8G"\n}\n'
+    )
+    upid = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzcreate:101:root@pam:"
+    responses = new_ct_responses()
+    responses |= {
+        "cluster/nextid": "101",
+        "POST nodes/pve/lxc": upid,
+        f"nodes/pve/tasks/{upid}/status": {"status": "stopped", "exitstatus": "OK"},
+    }
+    api = pve(responses, on_write=lambda *_: responses.update(alma_responses(vmid=101)))
+    plan_path = tmp_path / "plan.bin"
+
+    assert cli.main(["ct", str(config), "--store", str(plan_path)]) == 0
+    assert cli.main(["ct", "--apply", str(plan_path)]) == 0
+
+    captured = capsys.readouterr()
+    assert "hunter22" not in captured.out + captured.err
+    assert "+ password = (sensitive)" in captured.out
+    assert api.writes[0][2]["password"] == "hunter22"  # it is sent to Proxmox, just not printed
 
 
 def test_apply_rejects_a_missing_or_foreign_plan_file(tmp_path, capsys):
