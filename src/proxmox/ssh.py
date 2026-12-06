@@ -30,7 +30,7 @@ WRITE_SCRIPT = """\
 set -eu
 mkdir -p "$(dirname "$2")"
 exec 9>"$2"
-flock -w {timeout} 9 || {{ echo "cannot lock the CT config" >&2; exit 4; }}
+timeout {timeout} flock 9 || {{ echo "cannot lock the CT config" >&2; exit 4; }}
 [ "$(sha256sum "$1" | cut -d' ' -f1)" = "$3" ] || {{ echo "the CT config changed" >&2; exit 3; }}
 printf '%s' "$4" > "$1"
 """
