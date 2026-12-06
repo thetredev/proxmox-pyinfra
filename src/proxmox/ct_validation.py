@@ -109,7 +109,6 @@ _TOP_LEVEL_KEYS = (
     "firewall",
     "lxc",
 )
-_REQUIRED_TOP_LEVEL_KEYS = ("hostname", "rootfs")
 _BOOLEAN_OPTIONS = (
     "unprivileged",
     "start_on_boot",
@@ -267,10 +266,6 @@ def validate_ct_config(data: Mapping[str, Any]) -> None:
         ConfigError: describing the first problem found.
     """
     _check_keys("config", data, _TOP_LEVEL_KEYS)
-    missing = [key for key in _REQUIRED_TOP_LEVEL_KEYS if key not in data]
-    if missing:
-        raise ConfigError(f"config: missing required option(s): {', '.join(missing)}")
-
     _validate_scalars(data)
     _validate_creation_options(data)
     _validate_features(data)
@@ -425,7 +420,8 @@ def _is_clean_absolute_path(path: str) -> bool:
 
 
 def _validate_scalars(data: Mapping[str, Any]) -> None:
-    _validate_hostname(data["hostname"])  # required, so always present
+    if "hostname" in data:
+        _validate_hostname(data["hostname"])
     if "ostype" in data:
         _check_choice("config", "ostype", data["ostype"], OSTYPES)
     if "architecture" in data:
@@ -615,8 +611,9 @@ def _validate_startup(data: Mapping[str, Any]) -> None:
 
 
 def _validate_rootfs(data: Mapping[str, Any]) -> None:
-    block = _single_block(data, "rootfs", _ROOTFS_KEYS)  # required, so always present
-    _validate_volume("rootfs", block or {})
+    block = _single_block(data, "rootfs", _ROOTFS_KEYS)
+    if block is not None:
+        _validate_volume("rootfs", block)
 
 
 def _validate_mount_points(data: Mapping[str, Any]) -> None:
@@ -635,8 +632,9 @@ def _validate_mount_points(data: Mapping[str, Any]) -> None:
 def _validate_volume(where: str, volume: Mapping[str, Any]) -> None:
     """Check a rootfs or mount point.
 
-    Either ``storage`` and ``size`` (allocate a new volume) or ``volume`` (use an existing volume
-    or bind-mount a host directory) must be given.
+    ``storage`` and ``size`` (allocate a new volume) or ``volume`` (use an existing volume or
+    bind-mount a host directory). That one of them is given is only needed when a volume is
+    created, so it is checked when planning, not here.
     """
     if "volume" in volume:
         if "storage" in volume:
@@ -645,8 +643,7 @@ def _validate_volume(where: str, volume: Mapping[str, Any]) -> None:
                 f"create a new volume, or volume to use an existing one"
             )
         _validate_volume_reference(where, volume["volume"])
-    else:
-        _require(where, volume, "storage", "size")
+    elif "storage" in volume:
         storage = _check_str(where, "storage", volume["storage"])
         if not _STORAGE_ID.fullmatch(storage):
             raise ConfigError(

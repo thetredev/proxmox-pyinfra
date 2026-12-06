@@ -427,3 +427,74 @@ def test_a_node_that_cannot_be_reached_over_ssh_fails_the_plan():
     plan, _ = build(new_ct_responses(), shell=shell)  # a new CT is not read, only checked
     assert not plan.ok
     assert any(c.subject == "lxc" and c.status == CHECK_FAILED for c in plan.checks)
+
+
+# --- what is required depends on whether the CT exists ----------------------------------
+
+
+def test_an_existing_ct_is_found_by_its_id_alone_and_needs_nothing_else():
+    plan, _ = build(alma_responses(), parse("vmid = 100\n"))
+
+    assert plan.action == ACTION_NONE and plan.changes == [] and plan.steps == []
+    assert (plan.hostname, plan.vmid, plan.node) == ("alma", 100, "pve")
+
+
+def test_an_existing_ct_is_found_by_its_hostname_alone():
+    plan, _ = build(alma_responses(), parse('hostname = "alma"\n'))
+
+    assert plan.action == ACTION_NONE and plan.vmid == 100
+
+
+def test_an_existing_ct_does_not_need_a_complete_rootfs():
+    plan, _ = build(alma_responses(), parse("vmid = 100\nrootfs {\n  quota = true\n}\n"))
+
+    assert [(c.path, c.op) for c in plan.changes] == [("rootfs.quota", OP_CHANGE)]
+    assert plan.ok and plan.steps[0].params["rootfs"].startswith("ct:subvol-100-disk-0")
+
+
+def test_a_configuration_that_names_no_ct_is_an_error():
+    with pytest.raises(PlanError, match="nothing says which CT is meant: set vmid or hostname"):
+        build(alma_responses(), parse(""))
+
+
+@pytest.mark.parametrize(
+    ("hcl", "missing"),
+    [
+        ('rootfs {\n  storage = "ct"\n  size = "8G"\n}\n', "hostname"),
+        ('hostname = "new"\n', "rootfs"),
+        ('hostname = "new"\nrootfs {\n  size = "8G"\n}\n', "rootfs.storage and rootfs.size (or rootfs.volume)"),
+        ('hostname = "new"\nrootfs {\n  storage = "ct"\n}\n', "rootfs.storage and rootfs.size"),
+        (
+            'hostname = "new"\nrootfs {\n  storage = "ct"\n  size = "8G"\n}\nmount_point "/srv" {\n  size = "1G"\n}\n',
+            'mount_point[/srv].storage and size (or volume)',
+        ),
+    ],
+)
+def test_a_new_ct_needs_hostname_and_a_complete_rootfs(hcl, missing):
+    config = parse('vmid = 300\n' + hcl)
+
+    with pytest.raises(PlanError, match="does not exist yet, so the configuration must set: .*" + missing.replace("[", r"\[").replace("(", r"\(").replace(")", r"\)")):
+        build(new_ct_responses(), config)
+
+
+def test_a_new_ct_may_use_an_existing_volume_for_its_rootfs():
+    config = parse('hostname = "new"\nrootfs {\n  volume = "ct:subvol-300-disk-0"\n}\nostemplate = "local:vztmpl/almalinux-10-default_20250930_amd64.tar.xz"\n')
+
+    plan, _ = build(new_ct_responses(), config)
+
+    assert plan.action == ACTION_CREATE
+
+
+def test_a_mount_point_added_to_an_existing_ct_needs_a_volume():
+    config = parse('vmid = 100\nmount_point "/data" {\n  read_only = true\n}\n')
+
+    with pytest.raises(PlanError, match=r"a new mount point needs a volume.*mount_point\[/data\]"):
+        build(alma_responses(), config)
+
+
+def test_a_mount_point_added_with_a_volume_is_fine_and_an_existing_one_needs_nothing_more():
+    added = parse('vmid = 100\nmount_point "/data" {\n  volume = "/srv/data"\n}\n')
+    existing = parse('vmid = 100\nmount_point "/srv" {\n  quota = true\n}\n')
+
+    assert any(c.path == "mount_point[/data]" for c in build(alma_responses(), added)[0].changes)
+    assert [c.path for c in build(alma_responses(), existing)[0].changes] == ["mount_point[/srv].quota"]

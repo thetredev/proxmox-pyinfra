@@ -15,6 +15,8 @@ from proxmox.plan_model import (
     ACTION_CREATE,
     ACTION_NONE,
     ACTION_UPDATE,
+    OP_ADD,
+    Change,
     Check,
     Plan,
     state_digest,
@@ -74,7 +76,7 @@ def plan_desired(
     target = _find_target(desired, guests, confirm)
     created = (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
     common: dict[str, Any] = {
-        "hostname": desired["hostname"],
+        "hostname": desired.get("hostname") or (target.name if target else None) or "",
         "config_file": config_path,
         "config_sha256": config_sha256,
         "created": created,
@@ -95,7 +97,9 @@ def _find_target(desired: Mapping[str, Any], guests: list[Guest], confirm: Confi
             raise PlanError(f"ID {vmid} belongs to a virtual machine ({match.name}), not a CT")
         return match
 
-    hostname = desired["hostname"]
+    hostname = desired.get("hostname")
+    if hostname is None:
+        raise PlanError("nothing says which CT is meant: set vmid or hostname in the configuration")
     named = [guest for guest in guests if guest.kind == "lxc" and guest.name == hostname]
     if len(named) > 1:
         ids = ", ".join(str(guest.vmid) for guest in named)
@@ -122,6 +126,7 @@ def _choose_node(desired: Mapping[str, Any], nodes: list[str]) -> str:
 def _plan_create(
     desired: dict[str, Any], reader: PveReader, guests: list[Guest], common: dict[str, Any]
 ) -> Plan:
+    _require_creatable(desired)
     node = _choose_node(desired, reader.nodes())
     warnings = [
         f"a CT named {desired['hostname']!r} already exists (ID {guest.vmid}); the new one has "
@@ -159,6 +164,7 @@ def _plan_update(
         target, with_firewall="firewall" in desired, with_lxc=manages_lxc(desired)
     )
     changes = diff_config(desired, current.canonical, existing=True)
+    _require_new_volumes(desired, changes)
     checks = run_checks(desired, current.canonical, changes, Probe(reader, target.node), create=False)
     checks += _ssh_checks(desired, reader)
 
@@ -184,6 +190,38 @@ def _plan_update(
         warnings=_ignored_warnings(desired),
         **common,
     )
+
+
+def _has_volume(body: Mapping[str, Any]) -> bool:
+    """A rootfs or mount point that says where its volume comes from (new or existing)."""
+    return "volume" in body or ("storage" in body and "size" in body)
+
+
+def _require_creatable(desired: Mapping[str, Any]) -> None:
+    """What a new CT needs; a CT that exists needs none of it (it is already there)."""
+    missing = [key for key in ("hostname", "rootfs") if key not in desired]
+    if "rootfs" in desired and not _has_volume(desired["rootfs"]):
+        missing.append("rootfs.storage and rootfs.size (or rootfs.volume)")
+    missing += [
+        f"mount_point[{path}].storage and size (or volume)"
+        for path, body in desired.get("mount_points", {}).items()
+        if not _has_volume(body)
+    ]
+    if missing:
+        raise PlanError(f"the CT does not exist yet, so the configuration must set: {', '.join(missing)}")
+
+
+def _require_new_volumes(desired: Mapping[str, Any], changes: list[Change]) -> None:
+    """A mount point that is added to an existing CT needs a volume."""
+    missing = [
+        f"mount_point[{path}].storage and size (or volume)"
+        for change in changes
+        if change.op == OP_ADD and change.path.startswith("mount_point[") and change.path.endswith("]")
+        for path in [change.path[len("mount_point[") : -1]]
+        if not _has_volume(desired["mount_points"][path])
+    ]
+    if missing:
+        raise PlanError(f"a new mount point needs a volume; the configuration must set: {', '.join(missing)}")
 
 
 def _ssh_checks(desired: Mapping[str, Any], reader: PveReader) -> list[Check]:

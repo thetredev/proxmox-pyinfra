@@ -66,39 +66,20 @@ def test_minimal_config_is_valid():
     validate_ct_config(MINIMAL)
 
 
-@pytest.mark.parametrize(
-    ("missing", "message"),
-    [
-        (["hostname"], "missing required option(s): hostname"),
-        (["rootfs"], "missing required option(s): rootfs"),
-        (["hostname", "rootfs"], "missing required option(s): hostname, rootfs"),
-    ],
-)
-def test_hostname_and_rootfs_are_required(missing, message):
-    config = {key: value for key, value in MINIMAL.items() if key not in missing}
-
-    with pytest.raises(ConfigError, match=re.escape(message)):
-        validate_ct_config(config)
+def test_nothing_is_required_to_parse():
+    """What a new CT needs (hostname, rootfs, ...) is checked when planning, see test_plan.py."""
+    validate_ct_config({})
+    validate_ct_config({"hostname": "app"})
+    validate_ct_config({"rootfs": [{"quota": True}]})
 
 
-def test_empty_config_is_rejected():
-    with pytest.raises(ConfigError, match=re.escape("missing required option(s): hostname, rootfs")):
-        validate_ct_config({})
+def test_sample_without_hostname_or_rootfs_is_valid():
+    assert_valid(lambda c: c.pop("hostname"))
+    assert_valid(lambda c: c.pop("rootfs"))
 
 
-def test_sample_without_required_option_is_rejected():
-    assert_invalid(lambda c: c.pop("hostname"), "missing required option(s): hostname")
-    assert_invalid(lambda c: c.pop("rootfs"), "missing required option(s): rootfs")
-
-
-def test_everything_except_hostname_and_rootfs_is_optional():
-    optional = {"hostname", "rootfs"}
-
-    def mutate(c):
-        for key in set(c) - optional:
-            del c[key]
-
-    assert_valid(mutate)
+def test_everything_is_optional():
+    assert_valid(lambda c: c.clear())
 
 
 # --- top-level options -----------------------------------------------------------------
@@ -295,8 +276,8 @@ def test_size_must_be_a_string(value):
 
 
 @pytest.mark.parametrize("key", ["storage", "size"])
-def test_rootfs_requires_storage_and_size(key):
-    assert_invalid(lambda c: c["rootfs"][0].pop(key), f"rootfs: {key} is required")
+def test_rootfs_needs_neither_storage_nor_size_to_parse(key):
+    assert_valid(lambda c: c["rootfs"][0].pop(key))
 
 
 def test_rootfs_rejects_backup_option():
@@ -384,8 +365,8 @@ def test_mount_point_must_be_a_labelled_block(value):
 
 
 @pytest.mark.parametrize("key", ["storage", "size"])
-def test_mount_point_requires_storage_and_size(key):
-    assert_invalid(lambda c: c["mount_point"][0]["/srv"].pop(key), f"{key} is required")
+def test_mount_point_needs_neither_storage_nor_size_to_parse(key):
+    assert_valid(lambda c: c["mount_point"][0]["/srv"].pop(key))
 
 
 @pytest.mark.parametrize("value", [True, False])

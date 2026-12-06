@@ -206,7 +206,8 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
             key: canonical_domains(value) if key == "domain" else copy.deepcopy(value)
             for key, value in config["dns"][0].items()
         }
-    out["rootfs"] = canonical_volume(config["rootfs"][0])  # required, so always present
+    if "rootfs" in config:
+        out["rootfs"] = canonical_volume(config["rootfs"][0])
     if "mount_point" in config:
         out["mount_points"] = {
             path: canonical_volume(body) for item in config["mount_point"] for path, body in item.items()

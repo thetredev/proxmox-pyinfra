@@ -15,7 +15,10 @@
 ## config (tests/test_ct_reference.py), so the values shown here are all accepted.
 ##
 ## General rules
-##   * Required: `hostname` and a `rootfs` block. Everything else is optional.
+##   * Nothing is required to parse a file. What is needed depends on the CT, and is checked when
+##     planning: to find an existing CT, `vmid` or `hostname`; to CREATE one, `hostname` and a
+##     `rootfs` with `storage` + `size` (or `volume`), likewise for every `mount_point` that is
+##     added. An existing CT needs nothing more: set only what you want managed.
 ##   * Unknown options are an error, at every level (a typo never passes silently).
 ##   * Types are strict: booleans are true/false (not 1/0, "yes", "true"), numbers are numbers
 ##     (not strings), lists are [..]. Strings are always quoted.
@@ -34,7 +37,7 @@
 ## Identity
 ## =============================================================================================
 
-## hostname (REQUIRED, string)
+## hostname (string; needed to create a CT, or to find one if there is no vmid)
 ##   Host name of the container. Dot-separated labels of 1-63 letters, digits and hyphens; a label
 ##   may not start or end with a hyphen. At most 253 characters in total. Examples: "app",
 ##   "web-01", "web-01.example.com".
@@ -241,7 +244,7 @@ memory {
 
 
 ## =============================================================================================
-## rootfs { }  - the root disk (REQUIRED, single block)
+## rootfs { }  - the root disk (single block; needed to create a CT)
 ## =============================================================================================
 ## Either allocate a new volume with `storage` + `size`, or use an existing volume with `volume`
 ## (never both `storage` and `volume`). The same options exist for mount points, see below.

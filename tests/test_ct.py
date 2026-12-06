@@ -329,11 +329,10 @@ def test_load_ct_config_reports_invalid_syntax(isolated_cwd):
         load_ct_config(path)
 
 
-def test_load_ct_config_empty_file_is_missing_required_options(isolated_cwd):
+def test_load_ct_config_empty_file_is_valid(isolated_cwd):
     path = write_file(isolated_cwd, "empty.hcl", "")
 
-    with pytest.raises(ConfigError, match=r"missing required option\(s\): hostname, rootfs"):
-        load_ct_config(path)
+    assert load_ct_config(path) == {}
 
 
 def test_load_ct_config_minimal_config(isolated_cwd):

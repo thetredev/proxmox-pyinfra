@@ -135,14 +135,14 @@ def test_ct_reports_invalid_dns_block(isolated_cwd, capsys):
     assert "dns: invalid IPv4 or IPv6 address 'not-an-ip'" in captured.err
 
 
-def test_ct_reports_missing_required_options(isolated_cwd, capsys):
-    (isolated_cwd / "app.hcl").write_text('hostname = "app"\n')
+def test_ct_reports_invalid_options(isolated_cwd, capsys):
+    (isolated_cwd / "app.hcl").write_text('hostname = "-app"\n')
 
     assert cli.main(["ct", "app.hcl"]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "missing required option(s): rootfs" in captured.err
+    assert "hostname" in captured.err
 
 
 def test_ct_requires_config_file(capsys):
