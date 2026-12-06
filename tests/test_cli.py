@@ -1,8 +1,13 @@
+import json
+
 import pytest
 import requests
 from proxmoxer import ResourceException
 
 from proxmox import cli
+
+# The smallest valid CT config: hostname and rootfs are required.
+MINIMAL_CT = 'hostname = "app"\n\nrootfs {\n  storage = "ct"\n  size    = "8G"\n}\n\n'
 
 
 def test_version_prints_pve_version(pve_env, fake_proxmox_api, capsys):
@@ -71,6 +76,58 @@ def test_version_reports_connection_error(pve_env, fake_proxmox_api, capsys):
     assert cli.main(["version"]) == 1
 
     assert "host unreachable" in capsys.readouterr().err
+
+
+def test_ct_prints_parsed_config_as_json(isolated_cwd, capsys):
+    (isolated_cwd / "app.hcl").write_text(
+        f'{MINIMAL_CT}cpu {{\n  cores = 2\n}}\n\nnetwork "net0" {{\n'
+        f'  name   = "eth0"\n  bridge = "vmbr0"\n}}\n'
+    )
+
+    assert cli.main(["ct", "app.hcl"]) == 0
+
+    out = capsys.readouterr().out
+    assert json.loads(out) == {
+        "hostname": "app",
+        "rootfs": [{"storage": "ct", "size": "8G"}],
+        "cpu": [{"cores": 2}],
+        "network": [{"net0": {"name": "eth0", "bridge": "vmbr0"}}],
+    }
+
+
+def test_ct_reports_missing_file(isolated_cwd, capsys):
+    assert cli.main(["ct", "missing.hcl"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "cannot read config file" in captured.err
+
+
+def test_ct_reports_invalid_dns_block(isolated_cwd, capsys):
+    (isolated_cwd / "app.hcl").write_text(MINIMAL_CT + 'dns {\n  servers = ["not-an-ip"]\n}\n')
+
+    assert cli.main(["ct", "app.hcl"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "dns: invalid IPv4 or IPv6 address 'not-an-ip'" in captured.err
+
+
+def test_ct_reports_missing_required_options(isolated_cwd, capsys):
+    (isolated_cwd / "app.hcl").write_text('hostname = "app"\n')
+
+    assert cli.main(["ct", "app.hcl"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "missing required option(s): rootfs" in captured.err
+
+
+def test_ct_requires_config_file(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["ct"])
+
+    assert exc_info.value.code == 2
 
 
 def test_main_requires_a_command():

@@ -1,0 +1,51 @@
+"""Helpers for tests that check a parsed config against the whole CT option schema."""
+
+from typing import Any
+
+from proxmox import ct_validation as validation
+
+
+def _union(bodies: Any) -> set[str]:
+    return set().union(*(set(body) for body in bodies))
+
+
+def assert_uses_every_schema_option(data: dict[str, Any]) -> None:
+    """Assert that ``data`` (a parsed CT config) uses every option the schema knows.
+
+    Fails when an option is added to ``ct_validation`` but a config that is meant to be
+    exhaustive does not use it yet.
+    """
+    assert set(data) == set(validation._TOP_LEVEL_KEYS)
+
+    single_blocks = {
+        "features": validation._FEATURES_KEYS,
+        "cpu": validation._CPU_KEYS,
+        "memory": validation._MEMORY_KEYS,
+        "startup": validation._STARTUP_KEYS,
+        "dns": validation._DNS_KEYS,
+        "firewall": validation._FIREWALL_KEYS,
+    }
+    for name, keys in single_blocks.items():
+        assert set(data[name][0]) == set(keys), name
+
+    # volume replaces storage, so the two never appear together; volume is used by a mount point
+    assert set(data["rootfs"][0]) | {"volume"} == set(validation._ROOTFS_KEYS)
+    mount_points = _union(body for item in data["mount_point"] for body in item.values())
+    assert mount_points == set(validation._MOUNT_POINT_KEYS)
+    assert _union(body for item in data["device"] for body in item.values()) == set(
+        validation._DEVICE_KEYS
+    )
+    assert _union(body for item in data["network"] for body in item.values()) == set(
+        validation._NETWORK_KEYS
+    )
+
+    firewall = data["firewall"][0]
+    assert _union(firewall["rule"]) == set(validation._RULE_KEYS)
+    assert _union(body for item in firewall["alias"] for body in item.values()) == set(
+        validation._ALIAS_KEYS
+    )
+    ipsets = [body for item in firewall["ipset"] for body in item.values()]
+    assert _union(ipsets) == set(validation._IPSET_KEYS)
+    assert _union(entry for ipset in ipsets for entry in ipset["entry"]) == set(
+        validation._IPSET_ENTRY_KEYS
+    )
