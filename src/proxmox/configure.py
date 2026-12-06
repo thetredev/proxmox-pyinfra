@@ -1,0 +1,592 @@
+"""Configuring the inside of a CT with pyinfra (``proxmox ct configure``).
+
+This module only works out *which* CT is meant and *how* to reach it, waits until the CT is
+running and online, and then runs the pyinfra CLI on the user's infra directory. pyinfra runs as
+a subprocess and is never imported here: ``pyinfra_cli`` monkey-patches sockets and threads with
+gevent on import, which would affect proxmoxer, requests and paramiko in this process.
+"""
+
+import ipaddress
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from proxmoxer import ResourceException
+
+from proxmox.config import ConfigError
+from proxmox.ct import load_ct_config
+from proxmox.ct_model import canonicalize
+from proxmox.ct_state import Guest, PveReader
+from proxmox.plan import PlanError
+
+DEPLOY_FILE = "deploy.py"
+INVENTORY_FILE = Path("inventories") / "host.py"
+CT_FILE = "ct.hcl"
+DATA_FLAG = "--data"  # pyinfra 3.11.3: `--data KEY=VALUE`, may be repeated
+STRIPPED_ENV = ("PROXMOX_TOKEN_VALUE", "PROXMOX_TOKEN_NAME", "PROXMOX_USER")
+
+WAIT_INTERVAL = 2.0
+DEFAULT_WAIT_TIMEOUT = 300
+
+# How pyinfra reaches the CT with the generated inventory: over SSH to the CT, with `pct exec`
+# through SSH to its node (the `@pve_lxc` connector, see `proxmox.pyinfra_connector`), or SSH
+# if an SSH server answers in the CT and `pct exec` if not.
+VIA_AUTO = "auto"
+VIA_SSH = "ssh"
+VIA_PCT = "pct"
+VIA_CHOICES = (VIA_AUTO, VIA_SSH, VIA_PCT)
+SSH_PROBE_TIMEOUT = 5.0  # seconds to connect to the CT's SSH port and to read its banner
+
+# API status codes that mean "you may not read this" (or "not implemented"): waiting cannot help.
+_FATAL_STATUS = (401, 403, 501)
+
+# Run as `python -I -c INVENTORY_PROBE <path>` with the infra dir as cwd. Prints how many hosts
+# the inventory file defines, counted like pyinfra does: a module-level list/tuple is a group of
+# hosts, `(hosts, data)` is a group with data, a host is a `str` or `(str, dict)`; names starting
+# with `_` and anything else are ignored. `-I` drops the cwd from sys.path, so it is added back
+# (pyinfra does the same) to keep imports relative to the infra dir working.
+INVENTORY_PROBE = """\
+import os, runpy, sys
+sys.path.insert(0, os.getcwd())
+names = runpy.run_path(sys.argv[1], run_name="pyinfra_inventory")
+
+def is_host(value):
+    return isinstance(value, str) or (
+        isinstance(value, tuple) and len(value) == 2
+        and isinstance(value[0], str) and isinstance(value[1], dict)
+    )
+
+count = 0
+for name, value in names.items():
+    if name.startswith("_") or not isinstance(value, (list, tuple)):
+        continue
+    if (isinstance(value, tuple) and len(value) == 2
+            and isinstance(value[0], (list, tuple)) and isinstance(value[1], dict)):
+        value = value[0]
+    count += sum(1 for item in value if is_host(item))
+print(count)
+"""
+
+Runner = Callable[[list[str], Path, Mapping[str, str]], int]  # argv, cwd, env -> exit status
+Progress = Callable[[str], None]
+
+
+def run_pyinfra(argv: list[str], cwd: Path, env: Mapping[str, str]) -> int:
+    """Run pyinfra with inherited stdin/stdout/stderr and return its exit status."""
+    return subprocess.run(argv, cwd=cwd, env=dict(env), check=False).returncode
+
+
+@dataclass(frozen=True, slots=True)
+class NodeLogin:
+    """How pyinfra logs in to the PVE node over SSH for ``pct exec`` (must be root)."""
+
+    host: str
+    user: str = "root"
+    port: int = 22
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    """The CT that is meant and how to reach it.
+
+    ``address`` is None when the user's inventory is used or with ``pct exec``; ``node_login`` is
+    set only with ``via == "pct"``.
+    """
+
+    guest: Guest
+    address: str | None
+    via: str = VIA_SSH
+    node_login: NodeLogin | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Online:
+    """The result of waiting until a CT is running and online."""
+
+    guest: Guest
+    interfaces: list[Mapping[str, Any]]  # the CT's interfaces as the API returned them
+    waited_for: list[str]  # live interfaces (inside the CT) with a usable address, natural order
+
+
+# --- the infra directory ----------------------------------------------------------------
+
+
+def check_infra_dir(path: Path) -> Path:
+    """The infra directory as an absolute path; it must exist and contain ``deploy.py``."""
+    resolved = path.expanduser().resolve()
+    if not resolved.is_dir():
+        raise ConfigError(f"{path} is not a directory")
+    if not (resolved / DEPLOY_FILE).is_file():
+        raise ConfigError(f"no {DEPLOY_FILE} in {resolved}")
+    return resolved
+
+
+def _load_hcl(infra: Path) -> dict[str, Any]:
+    """The canonical form of ``<infra>/ct.hcl``, or ``{}`` if there is none."""
+    path = infra / CT_FILE
+    if not path.is_file():
+        return {}
+    return canonicalize(load_ct_config(path))
+
+
+def _identity(hcl: Mapping[str, Any]) -> tuple[int | None, str | None]:
+    return hcl.get("vmid"), hcl.get("hostname")
+
+
+def identity_from_hcl(infra: Path) -> tuple[int | None, str | None]:
+    """``(vmid, hostname)`` from ``<infra>/ct.hcl``, or ``(None, None)`` if there is no such file."""
+    return _identity(_load_hcl(infra))
+
+
+# --- which CT is meant ------------------------------------------------------------------
+
+
+def find_ct(
+    reader: PveReader,
+    *,
+    vmid: int | None,
+    hostname: str | None,
+    node: str | None,
+    hcl_path: Path | None = None,
+) -> Guest:
+    """The CT with ID ``vmid`` (else the one named ``hostname``); its state is not checked.
+
+    ``node`` (from ``hcl_path``) must match the CT's node if it is given.
+    """
+    guests = reader.guests()
+    if vmid is not None:
+        match = next((guest for guest in guests if guest.vmid == vmid), None)
+        if match is None:
+            raise PlanError(f"CT {vmid} does not exist")
+        if match.kind != "lxc":
+            raise PlanError(f"ID {vmid} belongs to a virtual machine ({match.name}), not a CT")
+    elif hostname is not None:
+        named = [guest for guest in guests if guest.kind == "lxc" and guest.name == hostname]
+        if not named:
+            raise PlanError(f"no CT is named {hostname!r}")
+        if len(named) > 1:
+            ids = ", ".join(str(guest.vmid) for guest in named)
+            raise PlanError(f"several CTs are named {hostname!r} (IDs {ids}); use --id")
+        match = named[0]
+    else:
+        raise ValueError("find_ct needs vmid or hostname")
+
+    if node is not None and match.node != node:
+        source = hcl_path if hcl_path is not None else CT_FILE
+        raise PlanError(f"CT {match.vmid} is on node {match.node!r}, but {source} says {node!r}")
+    return match
+
+
+# --- addresses --------------------------------------------------------------------------
+
+
+_LOOPBACK_NAMES = ("lo",)
+
+
+def _raw_addresses(entry: Mapping[str, Any]) -> Iterator[str]:
+    """Every address text of an interface entry, in any format PVE has used.
+
+    - ``inet`` / ``inet6``: ``"192.0.2.10/24"``, a list of those, or several in one string;
+    - ``ip-addresses`` (the QEMU guest agent's format): ``[{"ip-address": ..., "prefix": ...}]``.
+    """
+    for key in ("inet", "inet6"):
+        values = entry.get(key)
+        if isinstance(values, str):
+            yield from values.replace(",", " ").split()
+        elif isinstance(values, list):
+            yield from (str(value) for value in values)
+    for key in ("ip-addresses", "ip_addresses"):
+        for item in entry.get(key) or []:
+            if isinstance(item, Mapping) and item.get("ip-address"):
+                yield str(item["ip-address"])
+
+
+def _addresses(entry: Mapping[str, Any]) -> Iterator[str]:
+    """The usable addresses of an interface entry: IPv4 first, then IPv6, without prefix.
+
+    Link-local, loopback and unspecified addresses, and malformed ones, are skipped.
+    """
+    usable = []
+    for text in _raw_addresses(entry):
+        try:
+            address = ipaddress.ip_interface(text.strip()).ip
+        except ValueError:
+            continue
+        if not (address.is_link_local or address.is_loopback or address.is_unspecified):
+            usable.append(address)
+    for address in sorted(usable, key=lambda item: item.version):  # stable: keeps the order
+        yield str(address)
+
+
+def has_global_address(entry: Mapping[str, Any]) -> bool:
+    """Whether an interface entry has a usable (not link-local, not loopback) address."""
+    return next(_addresses(entry), None) is not None
+
+
+def _natural_key(name: str) -> list[Any]:
+    return [int(part) if part.isdecimal() else part for part in re.split(r"([0-9]+)", name)]
+
+
+def network_interfaces(interfaces: list[Mapping[str, Any]]) -> list[str]:
+    """Names of the CT's live network interfaces (not loopback), in natural order (eth2 < eth10)."""
+    names = {
+        str(entry["name"])
+        for entry in interfaces
+        if entry.get("name") and entry["name"] not in _LOOPBACK_NAMES
+    }
+    return sorted(names, key=_natural_key)
+
+
+def pick_address(interfaces: list[Mapping[str, Any]], order: Sequence[str]) -> str | None:
+    """The first usable address of the interfaces named in ``order``, in that order."""
+    for name in order:
+        for entry in interfaces:
+            if entry.get("name") == name:
+                address = next(_addresses(entry), None)
+                if address is not None:
+                    return address
+    return None
+
+
+# --- waiting until the CT is running and online -----------------------------------------
+
+
+def _label(guest: Guest) -> str:
+    return f"CT {guest.vmid} - {guest.name}"
+
+
+def _read_network(reader: PveReader, guest: Guest, path: str) -> Any:
+    """``GET`` a network-related path; refusals are fatal, other API errors are returned."""
+    try:
+        return reader.get(path)
+    except ResourceException as exc:
+        if exc.status_code in _FATAL_STATUS:
+            raise PlanError(
+                f"cannot read the network of CT {guest.vmid}: {exc} (needs VM.Audit)"
+            ) from exc
+        return exc
+
+
+def _poll(reader: PveReader, guest: Guest) -> Online | str:
+    """One look at the CT: ``Online`` or the reason why it is not online yet.
+
+    Only live data counts: the addresses the CT has right now, as PVE reports them. The CT's
+    configuration is not read (a static or DHCP address in it says nothing about the CT's state).
+    """
+    current = next((item for item in reader.guests() if item.vmid == guest.vmid), None)
+    if current is None:
+        raise PlanError(f"CT {guest.vmid} no longer exists")
+    if current.status != "running":
+        return f"CT is {current.status}"
+
+    interfaces = _read_network(reader, current, f"nodes/{current.node}/lxc/{current.vmid}/interfaces")
+    if isinstance(interfaces, ResourceException):
+        return str(interfaces)
+    if interfaces is None:
+        interfaces = []
+    if not isinstance(interfaces, list):
+        return f"unexpected answer for the CT's interfaces: {interfaces!r}"
+    entries = [entry for entry in interfaces if isinstance(entry, Mapping)]
+    names = network_interfaces(entries)
+    if not names:
+        return Online(current, entries, [])  # nothing to wait for (pct exec needs no network)
+    with_address = [
+        name
+        for name in names
+        if any(entry.get("name") == name and has_global_address(entry) for entry in entries)
+    ]
+    if not with_address:
+        return f"no interface has an address yet ({', '.join(names)})"
+    return Online(current, entries, with_address)
+
+
+def _online_message(online: Online) -> str:
+    parts = [f"{name} {pick_address(online.interfaces, [name])}" for name in online.waited_for]
+    details = ", ".join(parts) if parts else "no network interfaces"
+    return f"{_label(online.guest)} is running and online ({details})"
+
+
+def wait_until_online(
+    reader: PveReader,
+    guest: Guest,
+    *,
+    timeout: float,
+    progress: Progress,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> Online:
+    """Wait until the CT runs and has a usable address (or no network interface at all).
+
+    The addresses are the live ones PVE reports for the CT (``GET .../interfaces``, any format).
+
+    Polls every ``WAIT_INTERVAL`` seconds for at most ``timeout`` seconds (``0``: look once).
+    Never starts the CT. Raises PlanError on timeout, if the CT disappears, or if the API
+    refuses to show its network.
+    """
+    deadline = monotonic() + timeout if timeout > 0 else None  # 0: the clock is not needed
+    last_reason: str | None = None
+    while True:
+        result = _poll(reader, guest)
+        if isinstance(result, Online):
+            progress(_online_message(result))
+            return result
+        if result != last_reason:
+            progress(f"Waiting for {_label(guest)}: {result}")
+            last_reason = result
+        remaining = deadline - monotonic() if deadline is not None else 0
+        if remaining <= 0:
+            raise PlanError(
+                f"{_label(guest)} is not running and online after {timeout:g} seconds: "
+                f"{last_reason} (configure waits for a CT but never starts it)"
+            )
+        sleep(min(WAIT_INTERVAL, remaining))
+
+
+# --- inventory ---------------------------------------------------------------------------
+
+
+def inventory_has_hosts(infra: Path, *, run: Callable[..., Any] = subprocess.run) -> bool:
+    """Whether ``<infra>/inventories/host.py`` exists and defines at least one host.
+
+    The file is read by a separate, isolated Python process (it is arbitrary code, and pyinfra
+    must not be imported here). A broken file is an error, not a reason to fall back.
+    """
+    path = infra / INVENTORY_FILE
+    if not path.is_file():
+        return False
+    result = run(
+        [sys.executable, "-I", "-c", INVENTORY_PROBE, str(path.resolve())],
+        cwd=infra,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        lines = (result.stderr or "").strip().splitlines()
+        reason = lines[-1] if lines else f"exit status {result.returncode}"
+        raise ConfigError(f"cannot read the inventory {path}: {reason}")
+    try:
+        return int(result.stdout.strip()) > 0
+    except ValueError as exc:
+        raise ConfigError(
+            f"cannot read the inventory {path}: unexpected probe output {result.stdout!r}"
+        ) from exc
+
+
+def ssh_responds(
+    address: str,
+    port: int,
+    *,
+    timeout: float = SSH_PROBE_TIMEOUT,
+    connect: Callable[..., Any] | None = None,
+) -> bool:
+    """Whether an SSH server answers on ``address:port`` (it sends a ``SSH-`` banner first).
+
+    Refused, unreachable, silent (timeout) or not SSH: False. Nothing is sent, no login is tried.
+    """
+    connect = connect or socket.create_connection  # looked up per call (tests replace it)
+    try:
+        with connect((address, port), timeout=timeout) as connection:
+            connection.settimeout(timeout)
+            return connection.recv(4).startswith(b"SSH-")
+    except OSError:  # includes refused, unreachable and timeouts
+        return False
+
+
+def pct_inventory_name(guest: Guest) -> str:
+    """The ``@pve_lxc`` host name of a CT: pyinfra runs commands with ``pct exec`` on its node."""
+    return f"@pve_lxc/{guest.node}/{guest.vmid}"
+
+
+def inventory_name(guest: Guest) -> str:
+    """The host name of the generated inventory: the CT's hostname, else ``ct-<id>``."""
+    name = guest.name or ""
+    if not name or "@" in name or "," in name:
+        return f"ct-{guest.vmid}"
+    return name
+
+
+# --- the pyinfra command ----------------------------------------------------------------
+
+
+def build_argv(
+    *,
+    infra: Path,
+    target: Target,
+    user_inventory: bool,
+    ssh_user: str,
+    ssh_port: int,
+    extra: Sequence[str],
+) -> list[str]:
+    """The pyinfra command line (run with cwd = ``infra``); ``extra`` is appended verbatim."""
+    guest = target.guest
+    data = [
+        ("pve_vmid", str(guest.vmid)),
+        ("pve_node", guest.node),
+        ("pve_hostname", guest.name or ""),
+        ("pve_address", target.address or ""),
+    ]
+    if user_inventory:
+        inventory = INVENTORY_FILE.as_posix()
+    elif target.via == VIA_PCT:
+        if target.node_login is None:
+            raise ValueError(f"pct exec for {infra} needs a login to the node")
+        inventory = pct_inventory_name(guest)
+        data += [
+            ("ssh_hostname", target.node_login.host),
+            ("ssh_user", target.node_login.user),
+            ("ssh_port", str(target.node_login.port)),
+            # like `proxmox ct`: the node's host key must be known already
+            ("ssh_strict_host_key_checking", "yes"),
+        ]
+    else:
+        if target.address is None:
+            raise ValueError(f"the generated inventory for {infra} needs an address")
+        inventory = inventory_name(guest)
+        data += [
+            ("ssh_hostname", target.address),
+            ("ssh_user", ssh_user),
+            ("ssh_port", str(ssh_port)),
+        ]
+    argv = [sys.executable, "-m", "pyinfra", inventory, DEPLOY_FILE]
+    for key, value in data:
+        argv += [DATA_FLAG, f"{key}={value}"]
+    return [*argv, *extra]
+
+
+def clean_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """A copy of ``environ`` without the PVE API credentials."""
+    return {key: value for key, value in environ.items() if key not in STRIPPED_ENV}
+
+
+def choose_connection(
+    guest: Guest,
+    *,
+    via: str,
+    address: str | None,
+    ssh_port: int,
+    node_login: NodeLogin | None,
+    progress: Progress,
+    ssh_probe: Callable[[str, int], bool] | None = None,
+) -> Target:
+    """How the generated inventory reaches the CT.
+
+    ``ssh``: SSH to ``address``. ``pct``: ``pct exec`` through SSH to the node. ``auto``: SSH if
+    an SSH server answers on ``address:ssh_port``, else (also without an address) ``pct exec``.
+    """
+    if via not in VIA_CHOICES:
+        raise ValueError(f"unknown connection {via!r}")
+    if via == VIA_AUTO:
+        if address is None:
+            progress(f"{_label(guest)} has no address to connect to; falling back to pct exec")
+            via = VIA_PCT
+        elif (ssh_probe or ssh_responds)(address, ssh_port):
+            via = VIA_SSH
+        else:
+            progress(
+                f"No SSH server answers on {_host_port(address, ssh_port)}; falling back to pct exec"
+            )
+            via = VIA_PCT
+
+    if via == VIA_SSH:
+        if address is None:
+            raise PlanError(
+                f"CT {guest.vmid} has no network interface, so there is no address to connect to "
+                "(use --address or an inventory file)"
+            )
+        return Target(guest, address)
+    if node_login is None:
+        raise ConfigError(
+            "pct exec needs an SSH login (as root) to the PVE node: set PROXMOX_SSH_PUBKEY (and "
+            "PROXMOX_SSH_USER / PROXMOX_SSH_PORT if they are not root / 22)"
+        )
+    return Target(guest, None, VIA_PCT, node_login)
+
+
+def describe_connection(target: Target) -> str:
+    """How pyinfra reaches the CT, for the progress output (never a secret)."""
+    login = target.node_login
+    if login is not None:
+        return f"pct exec through {login.user}@{_host_port(login.host, login.port)}"
+    return target.address or INVENTORY_FILE.as_posix()
+
+
+def _host_port(address: str, port: int) -> str:
+    return f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
+
+
+def configure(
+    *,
+    infra: Path,
+    reader: PveReader,
+    vmid: int | None,
+    hostname: str | None,
+    address: str | None,
+    ssh_user: str,
+    ssh_port: int,
+    extra: Sequence[str],
+    wait_timeout: float,
+    progress: Progress,
+    runner: Runner = run_pyinfra,
+    probe: Callable[..., Any] = subprocess.run,
+    sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
+    via: str = VIA_AUTO,
+    node_login: NodeLogin | None = None,
+    ssh_probe: Callable[[str, int], bool] | None = None,
+) -> int:
+    """Find the CT, wait until it is online, then run pyinfra on ``infra``; pyinfra's exit status."""
+    infra = check_infra_dir(infra)
+    hcl = _load_hcl(infra)
+    if vmid is None and hostname is None:
+        vmid, hostname = _identity(hcl)
+        if vmid is not None:
+            hostname = None
+    if vmid is None and hostname is None:
+        raise PlanError(
+            "nothing says which CT is meant: give --id or --hostname, or put vmid or hostname in "
+            f"{infra / CT_FILE}"
+        )
+    guest = find_ct(
+        reader, vmid=vmid, hostname=hostname, node=hcl.get("node"), hcl_path=infra / CT_FILE
+    )
+
+    online = wait_until_online(
+        reader, guest, timeout=wait_timeout, progress=progress, sleep=sleep, monotonic=monotonic
+    )
+    guest = online.guest
+
+    user_inventory = inventory_has_hosts(infra, run=probe)
+    if user_inventory:
+        target = Target(guest, None)
+    else:
+        target = choose_connection(
+            guest,
+            via=via,
+            address=address or pick_address(online.interfaces, online.waited_for),
+            ssh_port=ssh_port,
+            node_login=node_login,
+            progress=progress,
+            ssh_probe=ssh_probe,
+        )
+
+    progress(f"Configuring {_label(guest)} on node {guest.node} via {describe_connection(target)}")
+    argv = build_argv(
+        infra=infra,
+        target=target,
+        user_inventory=user_inventory,
+        ssh_user=ssh_user,
+        ssh_port=ssh_port,
+        extra=extra,
+    )
+    try:
+        return runner(argv, infra, clean_env(os.environ))
+    except OSError as exc:
+        raise ConfigError(f"cannot run pyinfra: {exc}") from exc

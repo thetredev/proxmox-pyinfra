@@ -9,6 +9,7 @@ dependencies = [
     "msgpack>=1.2.4",
     "paramiko>=5.1.0",
     "proxmoxer>=2.3.0",
+    "pyinfra>=3.11.3",
     "python-dotenv>=1.2.4",
     "python-hcl2>=8.2.0",
     "requests>=2.34.2",
@@ -16,6 +17,10 @@ dependencies = [
 
 [project.scripts]
 proxmox = "proxmox.cli:main"
+
+# Loaded by pyinfra only (never by the proxmox CLI): `@pve_lxc/<node>/<vmid>` hosts run via `pct exec`.
+[project.entry-points."pyinfra.connectors"]
+pve_lxc = "proxmox.pyinfra_connector:PveLxcConnector"
 
 [build-system]
 requires = ["hatchling"]

@@ -247,4 +247,103 @@ proxmox ct <config file> --store - \| proxmox ct --apply -
 
 # Same as the `--store - \| --apply -` combo above.
 proxmox ct <config file> --apply
+
+# Configure the inside of a CT with pyinfra (see "Configuring the inside of a CT with pyinfra"
+# below). Waits until the CT is running and online (never starts it), then runs pyinfra on
+# `<infra dir>/deploy.py`, over SSH to the CT, or with `pct exec` on its node if no SSH server
+# answers in the CT (`--via auto`, the default). Everything after `--` goes to pyinfra unchanged.
+# Exit status is pyinfra's.
+proxmox ct configure [--id <id> | --hostname <name>] [--via auto|ssh|pct] [--address <host>] [--ssh-user <user>] [--ssh-port <port>] [--wait-timeout <seconds>] <infra dir> [-- <pyinfra args>]
 ```
+
+## Configuring the inside of a CT with pyinfra
+
+`proxmox ct <file>` manages the CT itself through the PVE API. `proxmox ct configure` manages what
+runs *inside* it (packages, files, services, users, ...) with [pyinfra](https://pyinfra.com). It
+only works out which CT is meant and how to reach it, then runs the pyinfra CLI on your infra
+directory. It never writes to the PVE API and never starts a CT.
+
+```
+proxmox ct configure --id 100 ~/myinfras/infra
+proxmox ct configure --hostname testing ~/myinfras/infra
+proxmox ct configure ~/myinfras/infra                     # identity from <infra>/ct.hcl
+proxmox ct configure --id 100 ~/myinfras/infra -- --dry   # a pyinfra flag, passed through
+```
+
+### The infra directory
+
+```
+<infra dir>/            # pyinfra runs with this as its working directory
+  deploy.py             # REQUIRED: the pyinfra deploy file
+  ct.hcl                # optional: only its vmid (else hostname) and node are read
+  inventories/host.py   # optional: a normal pyinfra inventory file
+  group_data/ files/ templates/ config.py ...   # optional: whatever pyinfra uses
+```
+
+**Security:** `deploy.py` and `inventories/host.py` are arbitrary Python that runs on your machine
+(that is what pyinfra does; the inventory is also read once by an isolated `python -I` process to
+count its hosts). Only point `configure` at directories you trust. The PVE API credentials
+(`PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`) are removed from pyinfra's environment.
+
+### Which CT, and waiting for it
+
+The CT is `--id`, else `--hostname` (exact match among CTs; several matches are an error), else
+`vmid`, else `hostname` of `<infra dir>/ct.hcl`. If `ct.hcl` sets `node`, the CT must be on it.
+
+Before anything else, `configure` waits until the CT is `running` and at least one of its network
+interfaces has a usable address (IPv4 or IPv6; not link-local, not loopback). Only the CT's live
+addresses count, as PVE reports them (`GET nodes/<node>/lxc/<vmid>/interfaces`, in any of the
+formats PVE versions use); the CT's configuration is not read. A CT without any network interface
+(besides `lo`) is ready as soon as it runs. It polls every 2 seconds for up to `--wait-timeout`
+seconds (default 300; `0` looks once). Reading the CT's interfaces needs the `VM.Audit` privilege.
+
+### Inventory and SSH
+
+- If `inventories/host.py` defines at least one host, it is used as is (`--via`, `--address`,
+  `--ssh-user` and `--ssh-port` are ignored). It may itself use `@pve_lxc/<node>/<vmid>` hosts (below).
+- Otherwise an inventory with a single host is generated. How it reaches the CT depends on `--via`:
+  - `ssh`: the host `<CT hostname>` (`ct-<id>` if the hostname contains `@` or `,`), connecting with
+    pyinfra's SSH connector to `--address`, else the first usable live address (interfaces in
+    natural order, `eth0` first; IPv4 before IPv6), as `--ssh-user` (default `root`) on `--ssh-port`
+    (default `22`). Authentication is pyinfra's default SSH behaviour (SSH agent, default keys,
+    `~/.ssh/config`); the CT must run an SSH server that accepts your key.
+  - `pct`: the host `@pve_lxc/<node>/<vmid>`. pyinfra logs in to the **PVE node** over SSH and
+    runs every command with `pct exec <vmid> -- sh -c '...'`; files go through a temporary file on
+    the node and `pct push` / `pct pull`. No SSH server and no network are needed in the CT.
+  - `auto` (default): `ssh` if an SSH server answers on the CT's address and SSH port (it must send
+    its `SSH-` banner within 5 seconds; nothing is sent and no login is tried), otherwise `pct`. A
+    CT without an address uses `pct` as well. The fallback is printed.
+
+`pct` needs an SSH login to the node as root, the same one `proxmox ct` uses for raw LXC options:
+`PROXMOX_SSH_PUBKEY` must be set (it says the login is configured; pyinfra itself authenticates with
+the SSH agent / default keys), plus `PROXMOX_SSH_USER` (default `root`) and `PROXMOX_SSH_PORT`
+(default `22`). The host is `PROXMOX_HOST`. Like `proxmox ct`, the node's host key must already be
+in `~/.ssh/known_hosts` (`ssh_strict_host_key_checking=yes`). In a cluster the CT must be on the
+node that `PROXMOX_HOST` points to; otherwise the connection fails with an error from `pct status`.
+
+### Data passed to the deploy
+
+The command is `python -m pyinfra <inventory> deploy.py --data pve_vmid=<id> --data pve_node=<node>
+--data pve_hostname=<name> --data pve_address=<address> [--data ssh_*=...] <pyinfra args>`, so a
+deploy can use:
+
+| Key | Value |
+| --- | --- |
+| `host.data.pve_vmid` | the CT's ID |
+| `host.data.pve_node` | the PVE node it runs on |
+| `host.data.pve_hostname` | the CT's hostname on the cluster |
+| `host.data.pve_address` | the address connected to; empty with your own inventory or `pct exec` |
+
+pyinfra parses `--data` values itself: numbers become `int` (so `pve_vmid` is an `int`), `true` /
+`false` become `bool`, valid JSON becomes its value, and everything else stays a string. Use
+`str(...)` if you need a string.
+
+### Passing flags to pyinfra
+
+`configure` has no pyinfra flags of its own. Everything after the first `--` is appended unchanged
+to the pyinfra command line, e.g. `-- --dry`, `-- -vv --limit web`, `-- --yes`.
+
+pyinfra runs as a subprocess (from the same virtualenv) and is never imported into `proxmox`:
+`pyinfra_cli` monkey-patches sockets and threads with gevent on import, which would affect the PVE
+API and SSH clients. The `@pve_lxc` connector (`proxmox.pyinfra_connector`, registered as a
+`pyinfra.connectors` entry point) is loaded by pyinfra only.

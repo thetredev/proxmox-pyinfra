@@ -14,7 +14,15 @@ from proxmoxer import AuthenticationError, ResourceException
 
 from proxmox.apply import ApplyError, apply_plan, start_ct
 from proxmox.destroy import destroy_ct, referenced_disks
-from proxmox.config import ConfigError, PveConfig
+from proxmox.config import ConfigError, PveConfig, SshConfig
+from proxmox.configure import (
+    DEFAULT_WAIT_TIMEOUT,
+    VIA_AUTO,
+    VIA_CHOICES,
+    VIA_PCT,
+    NodeLogin,
+    configure,
+)
 from proxmox.ct import load_ct_config
 from proxmox.ct_model import canonicalize
 from proxmox.ct_state import Guest, PveReader
@@ -301,6 +309,109 @@ def build_destroy_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def bounded_int(minimum: int, maximum: int | None = None) -> Callable[[str], int]:
+    """An argparse ``type`` for an integer in ``minimum`` .. ``maximum`` (no upper bound: None)."""
+
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"not an integer: {text!r}") from None
+        if value < minimum or (maximum is not None and value > maximum):
+            bounds = f"{minimum} - {maximum}" if maximum is not None else f">= {minimum}"
+            raise argparse.ArgumentTypeError(f"{value} is out of range ({bounds})")
+        return value
+
+    return parse
+
+
+def run_configure(args: argparse.Namespace) -> int:
+    """Configure the inside of a CT with pyinfra; pyinfra's exit status.
+
+    This process never opens SSH to the node; with ``pct exec`` pyinfra does, with the login of
+    ``PROXMOX_SSH_*``.
+    """
+    if args.via == VIA_PCT and args.address is not None:
+        raise ConfigError("--address has no meaning with --via pct")
+    pve_config = PveConfig.from_env()
+    ssh = SshConfig.from_env(pve_config.host)
+    reader = PveReader(create_client(pve_config))
+    return configure(
+        infra=args.infra_dir,
+        reader=reader,
+        vmid=args.id,
+        hostname=args.hostname,
+        address=args.address,
+        ssh_user=args.ssh_user,
+        ssh_port=args.ssh_port,
+        extra=args.pyinfra_args,
+        wait_timeout=args.wait_timeout,
+        progress=lambda message: print(message, flush=True),  # before pyinfra's own output
+        via=args.via,
+        node_login=NodeLogin(ssh.host, ssh.user, ssh.port) if ssh else None,
+    )
+
+
+def build_configure_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="proxmox ct configure",
+        usage="%(prog)s [-h] [--id ID | --hostname NAME] [options] INFRA_DIR [-- PYINFRA_ARGS ...]",
+        description=(
+            "Configure the inside of a CT with pyinfra: wait until the CT is running and online "
+            "(it is never started), then run pyinfra on INFRA_DIR/deploy.py with "
+            "INFRA_DIR/inventories/host.py, or a generated inventory that connects over SSH to the "
+            "CT's address (or, if no SSH server answers there, runs pyinfra's commands with pct exec "
+            "through SSH to the PVE node). The CT is --id, else --hostname, else vmid/hostname of "
+            "INFRA_DIR/ct.hcl. "
+            "Everything after -- is passed to pyinfra unchanged (e.g. -- --dry -vv)."
+        ),
+    )
+    identity = parser.add_mutually_exclusive_group()
+    identity.add_argument("--id", type=bounded_int(100, 999999999), metavar="ID", help="the CT's ID")
+    identity.add_argument("--hostname", metavar="NAME", help="the CT's name on the cluster (exact match)")
+    parser.add_argument(
+        "--address",
+        metavar="HOST",
+        help="connect to this host/IP instead of the CT's discovered address (generated inventory only)",
+    )
+    parser.add_argument(
+        "--via",
+        choices=VIA_CHOICES,
+        default=VIA_AUTO,
+        help=(
+            "how the generated inventory reaches the CT: ssh (to the CT), pct (pct exec through "
+            "SSH to the node as PROXMOX_SSH_USER, root), or auto: ssh if an SSH server answers in "
+            "the CT, else pct (default: auto). Ignored with INFRA_DIR/inventories/host.py"
+        ),
+    )
+    parser.add_argument("--ssh-user", default="root", metavar="USER", help="SSH user (generated inventory; default: root)")
+    parser.add_argument(
+        "--ssh-port", type=bounded_int(1, 65535), default=22, metavar="PORT", help="SSH port (generated inventory; default: 22)"
+    )
+    parser.add_argument(
+        "--wait-timeout",
+        type=bounded_int(0),
+        default=DEFAULT_WAIT_TIMEOUT,
+        metavar="SECONDS",
+        help=f"how long to wait for the CT to be running and online (default: {DEFAULT_WAIT_TIMEOUT}; 0: look once)",
+    )
+    parser.add_argument("infra_dir", type=Path, metavar="INFRA_DIR", help="the infra directory (contains deploy.py)")
+    parser.set_defaults(handler=run_configure)
+    return parser
+
+
+def parse_configure_arguments(arguments: list[str]) -> argparse.Namespace:
+    """Parse ``ct configure`` arguments; everything after the first ``--`` goes to pyinfra."""
+    if "--" in arguments:
+        cut = arguments.index("--")
+        own, extra = arguments[:cut], arguments[cut + 1 :]
+    else:
+        own, extra = arguments, []
+    args = build_configure_parser().parse_args(own)
+    args.pyinfra_args = extra
+    return args
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="proxmox",
@@ -317,7 +428,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Compare a container definition with the node and print what would change. This is "
             "always a dry run; it never changes anything on the node. To remove a CT: "
-            "proxmox ct destroy CONFIG_FILE [--prune]."
+            "proxmox ct destroy CONFIG_FILE [--prune]. To configure the inside of a running CT "
+            "with pyinfra: proxmox ct configure [--id ID | --hostname NAME] INFRA_DIR [-- PYINFRA_ARGS]."
         ),
     )
     ct_parser.add_argument("config_file", nargs="?", type=Path, metavar="CONFIG_FILE")
@@ -393,6 +505,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments[:2] == ["ct", "destroy"]:  # `destroy` is a command of `ct`, not a file name
         args = build_destroy_parser().parse_args(arguments[2:])
+    elif arguments[:2] == ["ct", "configure"]:  # likewise; `./configure` is still a file
+        args = parse_configure_arguments(arguments[2:])
     else:
         args = build_parser().parse_args(arguments)
     handler: Callable[[argparse.Namespace], int] = args.handler

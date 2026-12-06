@@ -1,3 +1,4 @@
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,19 @@ def forbid_real_pve(monkeypatch: pytest.MonkeyPatch) -> None:
         raise AssertionError("a test tried to create a real Proxmox API client")
 
     monkeypatch.setattr(pve, "ProxmoxAPI", refuse)
+
+
+@pytest.fixture(autouse=True)
+def forbid_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make it impossible for a test to open a network connection by accident (SSH probes).
+
+    A test that needs a real connection to a local socket passes its own ``connect``.
+    """
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError(f"a test tried to open a network connection: {args}")
+
+    monkeypatch.setattr(socket, "create_connection", refuse)
 
 
 class FakeVersionEndpoint:
