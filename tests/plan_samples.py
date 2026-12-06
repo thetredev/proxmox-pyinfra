@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from fake_pve import ALMA_RULES, FakeApi, alma_responses, node_responses
+from fake_pve import ALMA_RULES, FakeApi, FakeShell, alma_responses, alma_shell, node_responses
 from samples import ALMALINUX_SAMPLE
 
 from proxmox.ct import load_ct_config
@@ -26,12 +26,13 @@ def build(
     config: Mapping[str, Any] | None = None,
     *,
     confirm: Callable[[Guest], bool] | None = None,
+    shell: FakeShell | None = None,
 ) -> tuple[Plan, FakeApi]:
-    """Plan ``config`` (default: the almalinux sample) against a fake node."""
+    """Plan ``config`` (default: the almalinux sample) against a fake node (and its SSH shell)."""
     api = FakeApi(dict(responses))
     plan = build_plan(
         alma_config() if config is None else config,
-        PveReader(api),
+        PveReader(api, alma_shell() if shell is None else shell),
         config_path="tests/ct/almalinux.hcl",
         config_sha256="sha256-of-the-file",
         confirm=confirm or (lambda guest: True),

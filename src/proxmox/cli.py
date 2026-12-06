@@ -19,6 +19,7 @@ from proxmox.plan import Confirm, PlanError, build_plan
 from proxmox.plan_render import describe_change, headline, render_plan, summary
 from proxmox.planfile import PlanFileError, read_plan, write_plan
 from proxmox.pve import create_client, get_version
+from proxmox.ssh import ShellError, create_shell
 
 
 def print_version(_args: argparse.Namespace) -> int:
@@ -73,7 +74,8 @@ def run_ct(args: argparse.Namespace) -> int:
         return 0
 
     sha256 = hashlib.sha256(args.config_file.read_bytes()).hexdigest()
-    reader = PveReader(create_client(PveConfig.from_env()))
+    pve_config = PveConfig.from_env()
+    reader = PveReader(create_client(pve_config), create_shell(pve_config))
     plan = build_plan(
         config,
         reader,
@@ -103,9 +105,11 @@ def run_apply(args: argparse.Namespace) -> int:
         raise ConfigError("--store cannot be combined with --apply")
 
     plan = read_plan(args.apply)
+    pve_config = PveConfig.from_env()
     result = apply_plan(
         plan,
-        create_client(PveConfig.from_env()),
+        create_client(pve_config),
+        shell=create_shell(pve_config),
         force=args.force,
         confirm=confirmer(args.yes),
         progress=print,
@@ -179,6 +183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ApplyError,
         PlanError,
         PlanFileError,
+        ShellError,
         AuthenticationError,
         ResourceException,
         requests.RequestException,

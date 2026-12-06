@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from proxmox.config import ConfigError, PveConfig
+from proxmox.config import ConfigError, PveConfig, SshConfig
 
 VALID_ENV = {
     "PROXMOX_HOST": "pve.example.invalid",
@@ -194,3 +194,83 @@ def test_verify_ssl_can_be_set_in_dotenv(isolated_cwd):
     config = PveConfig.from_env(VALID_ENV)
 
     assert config.verify_ssl is False
+
+
+# --- SSH login ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def pubkey(tmp_path: Path) -> Path:
+    path = tmp_path / "id_ed25519.pub"
+    path.write_text("ssh-ed25519 AAAA a@b\n", encoding="utf-8")
+    return path
+
+
+def test_ssh_is_not_configured_without_a_public_key():
+    assert SshConfig.from_env("pve.example.invalid", {}, env_file=None) is None
+    assert SshConfig.from_env("pve.example.invalid", {"PROXMOX_SSH_PUBKEY": ""}, env_file=None) is None
+
+
+def test_ssh_defaults_to_root_on_port_22(pubkey):
+    config = SshConfig.from_env("pve.example.invalid", {"PROXMOX_SSH_PUBKEY": str(pubkey)}, env_file=None)
+
+    assert config == SshConfig(host="pve.example.invalid", user="root", port=22, public_key=pubkey)
+
+
+def test_ssh_reads_user_and_port(pubkey):
+    environ = {"PROXMOX_SSH_PUBKEY": str(pubkey), "PROXMOX_SSH_USER": "admin", "PROXMOX_SSH_PORT": "2222"}
+
+    config = SshConfig.from_env("pve.example.invalid", environ, env_file=None)
+
+    assert (config.user, config.port) == ("admin", 2222)
+
+
+def test_ssh_expands_the_home_directory_of_the_key(pubkey, monkeypatch):
+    monkeypatch.setenv("HOME", str(pubkey.parent))
+
+    config = SshConfig.from_env("h", {"PROXMOX_SSH_PUBKEY": "~/id_ed25519.pub"}, env_file=None)
+
+    assert config.public_key == pubkey
+
+
+@pytest.mark.parametrize(
+    ("pve_host", "ssh_host"),
+    [
+        ("pve.example.invalid", "pve.example.invalid"),
+        ("pve.example.invalid:8006", "pve.example.invalid"),
+        ("192.0.2.10:8006", "192.0.2.10"),
+        ("[2001:db8::10]:8006", "2001:db8::10"),
+        ("[2001:db8::10]", "2001:db8::10"),
+        ("2001:db8::10", "2001:db8::10"),
+    ],
+)
+def test_ssh_uses_the_api_host_without_the_api_port(pubkey, pve_host, ssh_host):
+    config = SshConfig.from_env(pve_host, {"PROXMOX_SSH_PUBKEY": str(pubkey)}, env_file=None)
+
+    assert config.host == ssh_host
+
+
+def test_ssh_public_key_must_be_a_file(tmp_path):
+    environ = {"PROXMOX_SSH_PUBKEY": str(tmp_path / "missing.pub")}
+
+    with pytest.raises(ConfigError, match=r"PROXMOX_SSH_PUBKEY is not a file: .*missing\.pub"):
+        SshConfig.from_env("h", environ, env_file=None)
+
+
+@pytest.mark.parametrize("port", ["0", "65536", "ssh", "-1", "22.5", ""])
+def test_ssh_port_must_be_a_port_number(pubkey, port):
+    environ = {"PROXMOX_SSH_PUBKEY": str(pubkey), "PROXMOX_SSH_PORT": port}
+
+    if port == "":  # an empty value counts as unset
+        assert SshConfig.from_env("h", environ, env_file=None).port == 22
+        return
+    with pytest.raises(ConfigError, match="PROXMOX_SSH_PORT must be a port number"):
+        SshConfig.from_env("h", environ, env_file=None)
+
+
+def test_ssh_reads_the_env_file(pubkey, tmp_path):
+    env_file = write_env_file(tmp_path, f"PROXMOX_SSH_PUBKEY={pubkey}\nPROXMOX_SSH_USER=admin")
+
+    config = SshConfig.from_env("h", {}, env_file=env_file)
+
+    assert (config.public_key, config.user) == (pubkey, "admin")

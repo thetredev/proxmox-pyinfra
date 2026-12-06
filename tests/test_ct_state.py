@@ -1,7 +1,8 @@
 import pytest
-from fake_pve import FakeApi, alma_responses, forbidden
+from fake_pve import FakeApi, alma_responses, alma_shell, forbidden
 
 from proxmox.ct_state import Guest, PveReader
+from proxmox.ssh import ShellError
 
 ALMA = Guest(vmid=100, name="alma", node="pve", kind="lxc", status="running")
 
@@ -125,3 +126,35 @@ def test_a_ct_without_a_digest():
     current = PveReader(FakeApi(responses)).read_ct(ALMA, with_firewall=False)
 
     assert current.api_digest is None
+
+
+def test_read_ct_reads_the_raw_lxc_options_over_ssh():
+    shell = alma_shell()
+
+    current = PveReader(FakeApi(alma_responses()), shell).read_ct(ALMA, with_firewall=False, with_lxc=True)
+
+    assert current.canonical["lxc"] == {
+        "cgroup2": {"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}
+    }
+    assert shell.reads == [("pve", 100)]
+
+
+def test_read_ct_does_not_use_ssh_unless_asked():
+    shell = alma_shell()
+
+    current = PveReader(FakeApi(alma_responses()), shell).read_ct(ALMA, with_firewall=False)
+
+    assert "lxc" not in current.canonical
+    assert shell.reads == []
+
+
+def test_read_ct_without_an_ssh_login_cannot_read_raw_options():
+    with pytest.raises(ShellError, match="no SSH login is configured"):
+        PveReader(FakeApi(alma_responses())).read_ct(ALMA, with_firewall=False, with_lxc=True)
+
+
+def test_read_ct_passes_on_ssh_errors():
+    reader = PveReader(FakeApi(alma_responses()), alma_shell().__class__(error=ShellError("boom")))
+
+    with pytest.raises(ShellError, match="boom"):
+        reader.read_ct(ALMA, with_firewall=False, with_lxc=True)

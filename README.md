@@ -15,3 +15,21 @@ Written in Python, of course.
 | `proxmox ct --apply <plan file> --force` | Apply even though the node changed: the stored configuration is planned again against the node as it is now and that plan is applied (like `git push -f`). Never creates a CT over an ID that is already in use. |
 | `proxmox ct <config file> --yes` | Answer yes when asked whether an existing CT with the same hostname is the one meant (needed when there is no terminal). Set `vmid` in the config file to name the CT explicitly. |
 | `proxmox ct <config file> --json` | Only parse and validate `<config file>` and print it as JSON. Does not talk to PVE. |
+
+## Configuration
+
+The PVE API login is read from the environment or from a `.env` file in the working directory
+(the file wins): `PROXMOX_HOST`, `PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`, and
+optionally `PROXMOX_VERIFY_SSL`.
+
+The raw `lxc { }` block of a CT definition (`lxc.*` lines such as `lxc.cgroup2.devices.allow`)
+cannot be set through the API, so it is read and written over SSH, with proxmoxer's
+`ssh_paramiko` session:
+
+| Variable | Description |
+| --- | --- |
+| `PROXMOX_SSH_PUBKEY` | Path to your public SSH key file. The matching private key must be in your SSH agent. Required for a config with an `lxc` block. |
+| `PROXMOX_SSH_USER` | SSH user, default `root`. |
+| `PROXMOX_SSH_PORT` | SSH port, default `22`. |
+
+The node's host key must be in `~/.ssh/known_hosts`; unknown hosts are refused.

@@ -9,6 +9,9 @@ from typing import Any
 
 from proxmoxer import ResourceException
 
+from proxmox.plan_model import CHECK_OK, Check
+from proxmox.ssh import ShellError
+
 TEMPLATE = "local:vztmpl/almalinux-10-default_20250930_amd64.tar.xz"
 
 # CT 100 "alma" exactly as the Proxmox API returns it for tests/ct/almalinux.hcl (plus the values
@@ -155,3 +158,63 @@ def alma_responses(*, node: str = "pve", vmid: int = 100) -> dict[str, Any]:
     responses[f"{base}/firewall/aliases"] = []
     responses[f"{base}/firewall/ipset"] = []
     return responses
+
+
+# The config file of CT 100 "alma" on the node: what the API shows, plus the raw lxc.* lines of
+# tests/ct/almalinux.hcl, then a snapshot section that must never be touched.
+ALMA_CONF = """\
+arch: amd64
+cores: 1
+hostname: alma
+lxc.cgroup2.devices.allow: c 10:200 rwm
+lxc.cgroup2.devices.deny: b *:* m
+lxc.apparmor.profile: unconfined
+memory: 512
+ostype: centos
+
+[before-update]
+arch: amd64
+lxc.cgroup2.devices.allow: c 226:0 rw
+snaptime: 1765000000
+"""
+NEW_CONF = "arch: amd64\nhostname: alma\nostype: centos\n"  # a CT that was just created
+
+
+class FakeShell:
+    """Stand-in for ``NodeShell``: CT config files in memory; never opens a connection.
+
+    ``files`` maps ``(node, vmid)`` to the file's text; a CT that is not in it reads as a CT that
+    was just created. ``writes`` records ``(node, vmid, text)``. ``error`` is raised by every call.
+    """
+
+    def __init__(
+        self, files: dict[tuple[str, int], str] | None = None, *, error: Exception | None = None
+    ) -> None:
+        self.files = files if files is not None else {}
+        self.error = error
+        self.reads: list[tuple[str, int]] = []
+        self.writes: list[tuple[str, int, str]] = []
+
+    def check(self) -> Check:
+        if self.error:
+            return Check("lxc", "failed", str(self.error))
+        return Check("lxc", CHECK_OK, "raw LXC options are written over SSH as root@pve")
+
+    def read_ct_config(self, node: str, vmid: int) -> str:
+        if self.error:
+            raise self.error
+        self.reads.append((node, vmid))
+        return self.files.get((node, vmid), NEW_CONF)
+
+    def write_ct_config(self, node: str, vmid: int, previous: str, text: str) -> None:
+        if self.error:
+            raise self.error
+        if previous != self.files.get((node, vmid), NEW_CONF):
+            raise ShellError(f"/etc/pve/nodes/{node}/lxc/{vmid}.conf changed while it was being updated")
+        self.files[(node, vmid)] = text
+        self.writes.append((node, vmid, text))
+
+
+def alma_shell() -> FakeShell:
+    """A node on which CT 100 has the raw lxc.* lines of tests/ct/almalinux.hcl."""
+    return FakeShell({("pve", 100): ALMA_CONF})

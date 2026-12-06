@@ -8,8 +8,9 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from proxmox.ct_model import Slots, gib, touched_options
-from proxmox.plan_model import OP_REMOVE, VMID_PLACEHOLDER, Change, Step
+from proxmox.ct_model import Slots, gib, manages_lxc, touched_options
+from proxmox.ct_raw import RAW_KEYS, raw_params
+from proxmox.plan_model import METHOD_SSH, OP_REMOVE, VMID_PLACEHOLDER, Change, Step
 
 _SCALAR_PARAMS = {
     "hostname": "hostname",
@@ -161,8 +162,19 @@ def create_steps(node: str, vmid: int | None, desired: Mapping[str, Any]) -> lis
     params.update(_config_params(desired))
 
     steps = [Step("POST", f"nodes/{node}/lxc", params, "create the container")]
+    if manages_lxc(desired):
+        raw = {key: rules for key, rules in raw_params(desired["lxc"]).items() if rules}
+        steps.extend(_raw_lxc_steps(node, vmid_value, raw))
     steps.extend(firewall_steps(f"nodes/{node}/lxc/{vmid_value}/firewall", desired, {}, None))
     return steps
+
+
+def _raw_lxc_steps(node: str, vmid: Any, raw: Mapping[str, list[str]]) -> list[Step]:
+    """The edit of the CT's raw lxc.* lines over SSH (nothing if there is nothing to set)."""
+    if not raw:
+        return []
+    names = ", ".join(sorted(raw))
+    return [Step(METHOD_SSH, f"nodes/{node}/lxc/{vmid}/raw", dict(raw), f"set raw LXC options ({names})")]
 
 
 def _config_params(desired: Mapping[str, Any]) -> dict[str, Any]:
@@ -228,6 +240,14 @@ def update_steps(
         steps.append(
             Step("PUT", f"nodes/{node}/lxc/{vmid}/resize", {"disk": disk, "size": size}, f"grow {disk} to {size}")
         )
+    if "lxc" in touched:
+        raw = raw_params(desired["lxc"])
+        changed = {
+            RAW_KEYS[change.path.removeprefix("lxc.")]
+            for change in changes
+            if change.path.startswith("lxc.")
+        }
+        steps.extend(_raw_lxc_steps(node, vmid, {key: raw[key] for key in raw if key in changed}))
     if "firewall" in desired and "firewall" in touched:
         options = {
             change.path.split(".", 1)[1]

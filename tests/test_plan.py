@@ -1,9 +1,10 @@
 import pytest
-from fake_pve import FakeApi, alma_responses, forbidden
+from fake_pve import ALMA_CONF, FakeApi, FakeShell, alma_responses, alma_shell, forbidden
 from hcl_helpers import parse
 from plan_samples import alma_config, build, drifted_responses, new_ct_responses
 
 from proxmox.plan import PlanError
+from proxmox.ssh import ShellError
 from proxmox.plan_model import (
     ACTION_CREATE,
     ACTION_NONE,
@@ -322,10 +323,107 @@ def test_the_default_clock_is_used_when_none_is_given():
 
     plan = build_plan(
         alma_config(),
-        PveReader(FakeApi(alma_responses())),
+        PveReader(FakeApi(alma_responses()), alma_shell()),
         config_path="x",
         config_sha256="y",
         confirm=lambda guest: True,
     )
 
     assert plan.created.endswith("Z") and plan.created.startswith("20")
+
+
+# --- raw LXC options (over SSH) --------------------------------------------------------
+
+RAW_ALLOW = "lxc.cgroup2.devices.allow"
+DRIFTED_CONF = ALMA_CONF.replace("c 10:200 rwm", "c 226:128 rw")
+
+
+def test_a_matching_ct_has_its_raw_options_checked_over_ssh():
+    plan, _ = build(alma_responses())
+
+    assert plan.action == ACTION_NONE and plan.ok
+    (check,) = [check for check in plan.checks if check.subject == "lxc"]
+    assert "written over SSH as root@pve" in check.detail
+    assert plan.prior["lxc"] == {
+        "cgroup2": {"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}
+    }
+
+
+def test_raw_options_that_differ_are_changed_over_ssh():
+    shell = FakeShell({("pve", 100): DRIFTED_CONF})
+
+    plan, _ = build(alma_responses(), shell=shell)
+
+    assert plan.action == ACTION_UPDATE
+    assert [(c.path, c.op, c.before, c.after) for c in plan.changes] == [
+        ("lxc.cgroup2.devices_allow", OP_CHANGE, ["c 226:128 rw"], ["c 10:200 rwm"])
+    ]
+    assert [(step.method, step.path) for step in plan.steps] == [("SSH", "nodes/pve/lxc/100/raw")]
+    assert plan.steps[0].params == {RAW_ALLOW: ["c 10:200 rwm"]}
+    assert shell.writes == []  # planning only reads
+
+
+def test_a_new_ct_plans_its_raw_options_without_reading_anything():
+    shell = alma_shell()
+
+    plan, _ = build(new_ct_responses(), shell=shell)
+
+    assert plan.action == ACTION_CREATE and plan.ok
+    assert [step.method for step in plan.steps][:2] == ["POST", "SSH"]
+    assert plan.steps[1].path == f"nodes/pve/lxc/{VMID_PLACEHOLDER}/raw"
+    assert {"lxc.cgroup2.devices_allow", "lxc.cgroup2.devices_deny"} <= {c.path for c in plan.changes}
+    assert any(check.subject == "lxc" for check in plan.checks)
+    assert shell.reads == [] and shell.writes == []
+
+
+@pytest.mark.parametrize("responses", [alma_responses, new_ct_responses])
+def test_raw_options_need_an_ssh_login(responses):
+    from proxmox.ct_state import PveReader
+    from proxmox.plan import build_plan
+
+    with pytest.raises(PlanError, match="lxc block, which is written over SSH: set PROXMOX_SSH_PUBKEY"):
+        build_plan(
+            alma_config(),
+            PveReader(FakeApi(responses())),
+            config_path="x",
+            config_sha256="y",
+            confirm=lambda guest: True,
+        )
+
+
+def test_an_lxc_block_without_options_needs_no_ssh_login():
+    from proxmox.ct_state import PveReader
+    from proxmox.plan import build_plan
+
+    for block in ("lxc {\n}\n", "lxc {\n  cgroup2 {\n  }\n}\n"):
+        plan = build_plan(
+            parse(ALMA_HCL + block),
+            PveReader(FakeApi(new_ct_responses())),
+            config_path="x",
+            config_sha256="y",
+            confirm=lambda guest: True,
+        )
+
+        assert all(check.subject != "lxc" for check in plan.checks)
+        assert [step.method for step in plan.steps] == ["POST"]
+
+
+def test_a_config_without_an_lxc_block_never_uses_ssh():
+    shell = alma_shell()
+    config = {key: value for key, value in alma_config().items() if key != "lxc"}
+
+    plan, _ = build(alma_responses(), config, shell=shell)
+
+    assert plan.action == ACTION_NONE
+    assert shell.reads == [] and all(check.subject != "lxc" for check in plan.checks)
+
+
+def test_a_node_that_cannot_be_reached_over_ssh_fails_the_plan():
+    shell = FakeShell({("pve", 100): ALMA_CONF}, error=ShellError("SSH to root@pve:22 failed: refused"))
+
+    with pytest.raises(ShellError, match="refused"):
+        build(alma_responses(), shell=shell)
+
+    plan, _ = build(new_ct_responses(), shell=shell)  # a new CT is not read, only checked
+    assert not plan.ok
+    assert any(c.subject == "lxc" and c.status == CHECK_FAILED for c in plan.checks)

@@ -19,12 +19,15 @@ from typing import Any
 import requests
 from proxmoxer import ResourceException
 
-from proxmox.ct_model import diff_config
+from proxmox.ct_model import diff_config, manages_lxc
+from proxmox.ct_raw import RAW_KEYS, replace_raw_options
+from proxmox.ct_validation import is_cgroup_device_rule
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import Confirm, plan_desired
 from proxmox.plan_model import (
     ACTION_CREATE,
     CHECK_FAILED,
+    METHOD_SSH,
     OP_ADD,
     OP_REMOVE,
     VMID_PLACEHOLDER,
@@ -34,10 +37,11 @@ from proxmox.plan_model import (
     state_digest,
 )
 from proxmox.plan_render import render_plan, shown
+from proxmox.ssh import NodeShell, ShellError
 
 Progress = Callable[[str], None]
 
-_METHODS = ("POST", "PUT", "DELETE")
+_METHODS = ("POST", "PUT", "DELETE", METHOD_SSH)
 _CT_SUBPATH = re.compile(r"(config|resize|firewall(/.+)?)")
 DEFAULT_TASK_TIMEOUT = 1800.0  # seconds; creating a CT from a large template can take a while
 DEFAULT_POLL_INTERVAL = 2.0
@@ -84,19 +88,23 @@ def apply_plan(
     confirm: Confirm,
     progress: Progress,
     color: bool = False,
+    shell: NodeShell | None = None,
     task_timeout: float = DEFAULT_TASK_TIMEOUT,
     poll_interval: float = DEFAULT_POLL_INTERVAL,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> ApplyResult:
-    """Apply ``plan`` through ``api`` (a proxmoxer API), reporting what happens to ``progress``."""
+    """Apply ``plan`` through ``api`` (a proxmoxer API), reporting what happens to ``progress``.
+
+    ``shell`` is the SSH login to the node, which the raw LXC options need.
+    """
     if any(check.status == CHECK_FAILED for check in plan.checks):
         raise ApplyError("the plan has failed checks and cannot be applied")
     if not plan.steps:
         progress("Nothing to apply: the plan has no steps.")
         return ApplyResult(plan.vmid, 0, [], False)
 
-    reader = PveReader(api)
+    reader = PveReader(api, shell)
     final, replanned = _verified_plan(plan, reader, force=force, confirm=confirm, progress=progress)
     if not final.steps:
         progress("Nothing to apply: the node already matches the configuration.")
@@ -111,7 +119,7 @@ def apply_plan(
     for index, step in enumerate(steps, start=1):
         progress(f"[{index}/{len(steps)}] {step.description}")
         try:
-            result = _run(api, step)
+            result = _run(api, step, shell, final.node, vmid)
             if isinstance(result, str) and result.startswith("UPID:"):
                 _wait_for_task(api, result, task_timeout, poll_interval, sleep, monotonic)
         except ApplyError as exc:
@@ -171,7 +179,9 @@ def _find_drift(plan: Plan, reader: PveReader) -> Drift:
     if guest.node != plan.node:
         return Drift([f"CT {plan.vmid} moved from node {plan.node} to {guest.node}"], None, None)
 
-    current = reader.read_ct(guest, with_firewall="firewall" in plan.desired)
+    current = reader.read_ct(
+        guest, with_firewall="firewall" in plan.desired, with_lxc=manages_lxc(plan.desired)
+    )
     if state_digest(current.canonical) == plan.prior_digest:
         return Drift([], None, current.api_digest)
     lines = _drift_lines(plan.prior or {}, current.canonical)
@@ -247,6 +257,9 @@ def _validate_steps(steps: list[Step], node: str | None, vmid: int) -> None:
     for step in steps:
         if step.method not in _METHODS:
             raise ApplyError(f"unsupported method {step.method!r} in step {step.description!r}")
+        if step.method == METHOD_SSH:
+            _validate_raw_step(step, f"{base}/{vmid}/raw")
+            continue
         if step.method == "POST" and step.path == base:
             if step.params.get("vmid") != vmid:
                 raise ApplyError(f"step {step.description!r} would create a different CT ID")
@@ -261,7 +274,32 @@ def _validate_steps(steps: list[Step], node: str | None, vmid: int) -> None:
             raise ApplyError(f"refusing step with an unexpected API path: {step.path!r}")
 
 
-def _run(api: Any, step: Step) -> Any:
+def _validate_raw_step(step: Step, path: str) -> None:
+    """An edit over SSH only sets the managed lxc.* options, to rules LXC accepts."""
+    if step.path != path:
+        raise ApplyError(f"refusing step with an unexpected path: {step.path!r}")
+    allowed = set(RAW_KEYS.values())
+    for key, rules in step.params.items():
+        if key not in allowed:
+            raise ApplyError(f"refusing to set the raw LXC option {key!r}")
+        if not isinstance(rules, list) or not all(is_cgroup_device_rule(rule) for rule in rules):
+            raise ApplyError(f"refusing step: {key} must be a list of device rules, got {rules!r}")
+
+
+def _run_raw(shell: NodeShell | None, step: Step, node: str | None, vmid: int) -> None:
+    if shell is None:
+        raise ApplyError("raw LXC options are written over SSH, but no SSH login is configured")
+    try:
+        before = shell.read_ct_config(str(node), vmid)
+        shell.write_ct_config(str(node), vmid, before, replace_raw_options(before, step.params))
+    except ShellError as exc:
+        raise ApplyError(str(exc)) from exc
+
+
+def _run(api: Any, step: Step, shell: NodeShell | None, node: str | None, vmid: int) -> Any:
+    if step.method == METHOD_SSH:
+        _run_raw(shell, step, node, vmid)
+        return None
     resource = api(step.path)
     try:
         if step.method == "POST":

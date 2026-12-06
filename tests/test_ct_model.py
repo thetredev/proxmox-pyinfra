@@ -15,6 +15,7 @@ from proxmox.ct_model import (
     firewall_from_api,
     format_size,
     gib,
+    manages_lxc,
     parse_property_string,
     parse_size,
     reboot_note,
@@ -893,15 +894,6 @@ def test_touched_options():
     assert touched_options(changes) == {"memory", "network", "firewall", "hostname", "mount_point"}
 
 
-def test_lxc_block_is_not_managed():
-    """Raw lxc.* options cannot be read or written through the API, so they never show in a diff."""
-    desired = canonicalize(parse(FULL_CT))
-    current, _ = config_from_api(ALMA_CONFIG)
-
-    assert "lxc" not in desired
-    assert all(not change.path.startswith("lxc") for change in diff_config(desired, current, existing=True))
-
-
 @pytest.mark.parametrize(
     "path",
     [
@@ -978,3 +970,78 @@ def test_the_search_domain_of_a_live_ct_has_the_same_shape_as_the_configuration(
 
 def test_a_single_dns_server_stays_a_list():
     assert canon('dns {\n  servers = ["192.0.2.53"]\n}\n')["dns"] == {"servers": ["192.0.2.53"]}
+
+
+# --- raw LXC options -------------------------------------------------------------------
+
+LXC_CURRENT = {"lxc": {"cgroup2": {"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}}}
+
+
+def lxc_diff(extra: str, current=None, **options):
+    cur = {**alma_current(), **(LXC_CURRENT if current is None else current)}
+    return diff(extra, cur, base=ALMA_BASE, **options)
+
+
+def test_canonical_lxc_options_are_sorted():
+    out = canon('lxc {\n  cgroup2 {\n    devices_allow = ["c 226:128 rw", "c 10:200 rwm"]\n    devices_deny = []\n  }\n}\n')
+
+    assert out["lxc"] == {"cgroup2": {"devices_allow": ["c 10:200 rwm", "c 226:128 rw"], "devices_deny": []}}
+
+
+def test_canonical_empty_lxc_blocks():
+    assert canon("lxc {\n}\n")["lxc"] == {}
+    assert canon("lxc {\n  cgroup2 {\n  }\n}\n")["lxc"] == {"cgroup2": {}}
+    assert "lxc" not in canon("")
+
+
+def test_manages_lxc_only_when_an_option_is_set():
+    assert not manages_lxc(canon(""))
+    assert not manages_lxc(canon("lxc {\n}\n"))
+    assert not manages_lxc(canon("lxc {\n  cgroup2 {\n  }\n}\n"))
+    assert manages_lxc(canon("lxc {\n  cgroup2 {\n    devices_allow = []\n  }\n}\n"))
+    assert manages_lxc(canon('lxc {\n  cgroup2 {\n    devices_deny = ["a"]\n  }\n}\n'))
+
+
+def test_lxc_that_matches_is_no_change():
+    extra = 'lxc {\n  cgroup2 {\n    devices_allow = ["c 10:200 rwm"]\n    devices_deny = ["b *:* m"]\n  }\n}\n'
+
+    assert lxc_diff(extra) == []
+
+
+def test_lxc_order_of_rules_is_no_change():
+    current = {"lxc": {"cgroup2": {"devices_allow": ["a", "c 1:3 rw"]}}}
+
+    assert lxc_diff('lxc {\n  cgroup2 {\n    devices_allow = ["c 1:3 rw", "a"]\n  }\n}\n', current) == []
+
+
+def test_lxc_rules_added_changed_and_removed():
+    extra = 'lxc {\n  cgroup2 {\n    devices_allow = ["c 1:3 rw", "c 10:200 rwm"]\n    devices_deny = []\n  }\n}\n'
+
+    assert lxc_diff(extra) == [
+        Change("lxc.cgroup2.devices_allow", OP_CHANGE, ["c 10:200 rwm"], ["c 10:200 rwm", "c 1:3 rw"]),
+        Change("lxc.cgroup2.devices_deny", OP_REMOVE, ["b *:* m"], None),
+    ]
+
+
+def test_lxc_rules_for_an_option_the_ct_does_not_have_are_an_addition():
+    extra = 'lxc {\n  cgroup2 {\n    devices_allow = ["c 1:3 rw"]\n  }\n}\n'
+
+    assert lxc_diff(extra, {"lxc": {}}) == [Change("lxc.cgroup2.devices_allow", OP_ADD, None, ["c 1:3 rw"])]
+    assert diff(extra, {}, base=ALMA_BASE, existing=False)[-1] == Change(
+        "lxc.cgroup2.devices_allow", OP_ADD, None, ["c 1:3 rw"]
+    )
+
+
+def test_no_rules_where_the_ct_has_none_is_no_change():
+    extra = "lxc {\n  cgroup2 {\n    devices_allow = []\n  }\n}\n"
+
+    assert lxc_diff(extra, {"lxc": {}}) == []
+    assert lxc_diff(extra, {}) == []
+
+
+def test_options_that_the_config_does_not_mention_are_left_alone():
+    extra = 'lxc {\n  cgroup2 {\n    devices_deny = ["b *:* m"]\n  }\n}\n'
+
+    assert lxc_diff(extra) == []
+    assert lxc_diff("lxc {\n}\n") == []
+    assert lxc_diff("") == []

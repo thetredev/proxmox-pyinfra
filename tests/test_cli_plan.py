@@ -2,7 +2,7 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from fake_pve import FakeApi, alma_responses, forbidden
+from fake_pve import ALMA_CONF, FakeApi, FakeShell, alma_responses, alma_shell, forbidden
 from proxmoxer import ResourceException
 from plan_samples import drifted_responses, new_ct_responses
 from samples import ALMALINUX_SAMPLE
@@ -10,6 +10,7 @@ from samples import ALMALINUX_SAMPLE
 from proxmox import cli
 from proxmox.plan_model import ACTION_NONE, ACTION_UPDATE
 from proxmox.planfile import read_plan
+from proxmox.ssh import ShellError
 
 CONFIG = str(ALMALINUX_SAMPLE)
 
@@ -18,9 +19,11 @@ CONFIG = str(ALMALINUX_SAMPLE)
 def pve(monkeypatch, pve_env):
     """Make the CLI talk to a fake node; returns a function that sets what the node looks like."""
 
-    def use(responses, **options) -> FakeApi:
+    def use(responses, *, shell=None, **options) -> FakeApi:
         api = FakeApi(responses, **options)  # not a copy: hooks may change the node
+        use.shell = alma_shell() if shell is None else shell  # what the tests can look at
         monkeypatch.setattr(cli, "create_client", lambda config: api)
+        monkeypatch.setattr(cli, "create_shell", lambda config: use.shell)
         return api
 
     return use
@@ -440,3 +443,76 @@ def test_plan_colors_the_reboot_note_when_color_is_on(pve, monkeypatch, capsys):
     assert cli.main(["ct", CONFIG, "--yes"]) == 0
 
     assert "\033[38;5;208m[requires reboot]\033[0m" in capsys.readouterr().out
+
+
+# --- raw LXC options (over SSH) ----------------------------------------------------------
+
+DRIFTED_CONF = ALMA_CONF.replace("c 10:200 rwm", "c 226:128 rw")
+
+
+def test_plan_shows_a_raw_option_change_and_that_it_needs_a_reboot(pve, capsys):
+    pve(alma_responses(), shell=FakeShell({("pve", 100): DRIFTED_CONF}))
+
+    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+
+    out = capsys.readouterr().out
+    assert '  ~ lxc.cgroup2.devices_allow: ["c 226:128 rw"] -> ["c 10:200 rwm"]\n    [requires reboot]' in out
+    assert "[ok] lxc: raw LXC options are written over SSH as root@pve" in out
+
+
+def test_plan_needs_the_ssh_login_for_raw_options(pve, monkeypatch, capsys):
+    pve(alma_responses())
+    monkeypatch.setattr(cli, "create_shell", lambda config: None)
+
+    assert cli.main(["ct", CONFIG, "--yes"]) == 1
+
+    assert "set PROXMOX_SSH_PUBKEY" in capsys.readouterr().err
+
+
+def test_plan_reports_ssh_errors(pve, capsys):
+    pve(alma_responses(), shell=FakeShell({}, error=ShellError("SSH to root@pve:22 failed: refused")))
+
+    assert cli.main(["ct", CONFIG, "--yes"]) == 1
+
+    assert "error: SSH to root@pve:22 failed: refused" in capsys.readouterr().err
+
+
+def test_the_ssh_login_comes_from_the_environment(pve_env, monkeypatch, tmp_path):
+    key = tmp_path / "id.pub"
+    key.write_text("ssh-ed25519 AAAA a@b\n", encoding="utf-8")
+    monkeypatch.setenv("PROXMOX_SSH_PUBKEY", str(key))
+    seen = []
+    monkeypatch.setattr(cli, "create_client", lambda config: FakeApi(alma_responses()))
+    monkeypatch.setattr(cli, "create_shell", lambda config: seen.append(config) or alma_shell())
+
+    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+
+    assert [config.host for config in seen] == ["pve.example.invalid"]
+
+
+def test_apply_writes_raw_options_over_ssh(pve, tmp_path, capsys):
+    shell = FakeShell({("pve", 100): DRIFTED_CONF})
+    pve(alma_responses(), shell=shell)
+    path = tmp_path / "plan.bin"
+    assert cli.main(["ct", CONFIG, "--yes", "--store", str(path)]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "[1/1] set raw LXC options (lxc.cgroup2.devices.allow)" in out
+    assert "Applied 1 step(s). CT 100 now matches the configuration." in out
+    assert len(shell.writes) == 1 and "c 10:200 rwm" in shell.writes[0][2]
+
+
+def test_apply_reports_ssh_errors(pve, tmp_path, capsys):
+    shell = FakeShell({("pve", 100): DRIFTED_CONF})
+    pve(alma_responses(), shell=shell)
+    path = tmp_path / "plan.bin"
+    cli.main(["ct", CONFIG, "--yes", "--store", str(path)])
+    shell.error = ShellError("SSH to root@pve:22 failed: refused")
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path)]) == 1
+
+    assert "error: SSH to root@pve:22 failed: refused" in capsys.readouterr().err

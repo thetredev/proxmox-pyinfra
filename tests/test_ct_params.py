@@ -136,9 +136,10 @@ def test_rule_params():
 def test_create_steps_of_the_alma_config():
     desired = canonicalize(parse(FULL_CT))
 
-    first, *firewall = create_steps("pve", 205, desired)
+    first, raw, *firewall = create_steps("pve", 205, desired)
 
     assert (first.method, first.path) == ("POST", "nodes/pve/lxc")
+    assert (raw.method, raw.path) == ("SSH", "nodes/pve/lxc/205/raw")
     assert first.params["vmid"] == 205
     assert first.params["ostemplate"] == "local:vztmpl/debian-12-standard_12.7-1_amd64.tar.zst"
     assert first.params["password"] == "change-me"
@@ -588,3 +589,65 @@ def test_a_single_search_domain_is_sent_as_it_is():
     steps = steps_for('dns {\n  domain = "a.example"\n}\n')
 
     assert config_step(steps).params["searchdomain"] == "a.example"
+
+
+# --- raw LXC options (written over SSH) ------------------------------------------------
+
+RAW_ALLOW = "lxc.cgroup2.devices.allow"
+RAW_DENY = "lxc.cgroup2.devices.deny"
+LXC_CURRENT = {"cgroup2": {"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}}
+
+
+def raw_steps_for(extra: str, current_lxc=LXC_CURRENT):
+    desired = canon(extra, base=ALMA_BASE)
+    current, slots = config_from_api(copy.deepcopy(ALMA_CONFIG))
+    current["lxc"] = current_lxc
+    changes = diff_config(desired, current, existing=True)
+    return update_steps("pve", 100, desired, current, slots, changes, api_digest="abc")
+
+
+def test_a_new_ct_gets_its_raw_options_right_after_it_is_created():
+    desired = canon(
+        'lxc {\n  cgroup2 {\n    devices_allow = ["c 10:200 rwm"]\n    devices_deny = []\n  }\n}\n'
+    )
+
+    create, raw = create_steps("pve", None, desired)
+
+    assert create.method == "POST"
+    assert raw == Step(
+        "SSH",
+        f"nodes/pve/lxc/{VMID_PLACEHOLDER}/raw",
+        {RAW_ALLOW: ["c 10:200 rwm"]},
+        f"set raw LXC options ({RAW_ALLOW})",
+    )
+
+
+def test_a_new_ct_without_raw_rules_needs_no_ssh_step():
+    for extra in ("", "lxc {\n}\n", "lxc {\n  cgroup2 {\n    devices_allow = []\n  }\n}\n"):
+        steps = create_steps("pve", 205, canon(extra))
+
+        assert [step.method for step in steps] == ["POST"]
+
+
+def test_changed_raw_options_are_one_ssh_step_after_the_config_update():
+    steps = raw_steps_for(
+        'description = "x"\nlxc {\n  cgroup2 {\n    devices_allow = ["c 1:3 rw"]\n    devices_deny = []\n  }\n}\n'
+    )
+
+    assert [(step.method, step.path.removeprefix("nodes/pve/lxc/100/")) for step in steps] == [
+        ("PUT", "config"),
+        ("SSH", "raw"),
+    ]
+    assert steps[1].params == {RAW_ALLOW: ["c 1:3 rw"], RAW_DENY: []}
+    assert steps[1].description == f"set raw LXC options ({RAW_ALLOW}, {RAW_DENY})"
+
+
+def test_only_the_raw_options_that_changed_are_written():
+    steps = raw_steps_for('lxc {\n  cgroup2 {\n    devices_allow = ["c 1:3 rw"]\n    devices_deny = ["b *:* m"]\n  }\n}\n')
+
+    (step,) = steps
+    assert step.params == {RAW_ALLOW: ["c 1:3 rw"]}
+
+
+def test_matching_raw_options_need_no_step():
+    assert raw_steps_for('lxc {\n  cgroup2 {\n    devices_deny = ["b *:* m"]\n  }\n}\n') == []

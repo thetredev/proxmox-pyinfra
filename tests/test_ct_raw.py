@@ -1,0 +1,129 @@
+import pytest
+from fake_pve import ALMA_CONF
+
+from proxmox.ct_raw import (
+    RAW_KEYS,
+    conf_path,
+    lxc_from_conf,
+    raw_options,
+    raw_params,
+    replace_raw_options,
+)
+
+ALLOW = "lxc.cgroup2.devices.allow"
+DENY = "lxc.cgroup2.devices.deny"
+
+
+def test_conf_path_is_the_same_from_every_node():
+    assert conf_path("pve", 100) == "/etc/pve/nodes/pve/lxc/100.conf"
+
+
+def test_raw_keys_are_the_lxc_options_of_the_schema():
+    assert RAW_KEYS == {
+        "cgroup2.devices_allow": ALLOW,
+        "cgroup2.devices_deny": DENY,
+    }
+
+
+# --- reading ---------------------------------------------------------------------------
+
+
+def test_raw_options_of_the_main_section_only():
+    assert raw_options(ALMA_CONF) == {ALLOW: ["c 10:200 rwm"], DENY: ["b *:* m"]}
+
+
+def test_raw_options_keep_every_line_in_file_order():
+    text = f"{ALLOW}: c 1:3 rw\nhostname: x\n{ALLOW}: a\n"
+
+    assert raw_options(text) == {ALLOW: ["c 1:3 rw", "a"]}
+
+
+@pytest.mark.parametrize("line", [f"{ALLOW}: c 1:3 rw", f"{ALLOW} = c 1:3 rw", f"{ALLOW}:   c 1:3 rw  "])
+def test_both_spellings_of_a_raw_line_are_read(line):
+    assert raw_options(line + "\n") == {ALLOW: ["c 1:3 rw"]}
+
+
+def test_other_lines_are_not_managed():
+    text = "lxc.apparmor.profile: unconfined\nlxc.cap.drop:\nhostname: x\n#lxc.cgroup2.devices.allow: a\n"
+
+    assert raw_options(text) == {}
+
+
+def test_an_empty_file_has_no_options():
+    assert raw_options("") == {}
+    assert lxc_from_conf("") == {}
+
+
+def test_lxc_from_conf_is_canonical():
+    text = f"{ALLOW}: c 226:128 rw\n{ALLOW}: c 10:200 rwm\n{DENY}: b *:* m\n"
+
+    assert lxc_from_conf(text) == {
+        "cgroup2": {"devices_allow": ["c 10:200 rwm", "c 226:128 rw"], "devices_deny": ["b *:* m"]}
+    }
+
+
+def test_lxc_from_conf_leaves_out_what_the_file_does_not_set():
+    assert lxc_from_conf(f"{DENY}: a\n") == {"cgroup2": {"devices_deny": ["a"]}}
+
+
+def test_raw_params_name_the_file_keys():
+    lxc = {"cgroup2": {"devices_allow": ["c 10:200 rwm"], "devices_deny": []}}
+
+    assert raw_params(lxc) == {ALLOW: ["c 10:200 rwm"], DENY: []}
+
+
+# --- writing ---------------------------------------------------------------------------
+
+
+def test_replacing_keeps_every_other_line_and_the_snapshots():
+    new = replace_raw_options(ALMA_CONF, {ALLOW: ["c 1:3 rw"]})
+
+    assert new == ALMA_CONF.replace(f"{ALLOW}: c 10:200 rwm\n", "").replace(
+        "ostype: centos\n", f"ostype: centos\n{ALLOW}: c 1:3 rw\n"
+    )
+    assert f"{DENY}: b *:* m" in new  # not mentioned, so not touched
+    assert "[before-update]\narch: amd64\nlxc.cgroup2.devices.allow: c 226:0 rw\n" in new
+
+
+def test_new_lines_go_to_the_end_of_the_main_section():
+    new = replace_raw_options(ALMA_CONF, {ALLOW: ["a"], DENY: ["c 1:1 r"]})
+
+    main, _, snapshots = new.partition("\n[before-update]\n")
+    assert main.splitlines()[-2:] == [f"{ALLOW}: a", f"{DENY}: c 1:1 r"]
+    assert snapshots == "arch: amd64\nlxc.cgroup2.devices.allow: c 226:0 rw\nsnaptime: 1765000000\n"
+
+
+def test_blank_lines_before_a_section_stay_before_it():
+    text = "hostname: x\n\n[snap]\nhostname: y\n"
+
+    assert replace_raw_options(text, {ALLOW: ["a"]}) == f"hostname: x\n{ALLOW}: a\n\n[snap]\nhostname: y\n"
+
+
+def test_an_empty_list_removes_every_line_of_the_option():
+    new = replace_raw_options(ALMA_CONF, {ALLOW: []})
+
+    assert raw_options(new) == {DENY: ["b *:* m"]}
+    assert new.count("c 226:0 rw") == 1  # the snapshot section keeps its own
+
+
+def test_replacing_is_idempotent():
+    once = replace_raw_options(ALMA_CONF, {ALLOW: ["c 1:3 rw", "a"], DENY: []})
+
+    assert replace_raw_options(once, {ALLOW: ["c 1:3 rw", "a"], DENY: []}) == once
+    again = replace_raw_options(ALMA_CONF, raw_options(ALMA_CONF))
+    assert raw_options(again) == raw_options(ALMA_CONF)
+    assert replace_raw_options(again, raw_options(again)) == again
+
+
+def test_a_file_without_a_final_newline_gets_one():
+    assert replace_raw_options("hostname: x", {ALLOW: ["a"]}) == f"hostname: x\n{ALLOW}: a\n"
+
+
+def test_an_empty_file_can_be_filled():
+    assert replace_raw_options("", {ALLOW: ["a"]}) == f"{ALLOW}: a\n"
+    assert replace_raw_options("", {ALLOW: []}) == ""
+
+
+def test_other_raw_options_cannot_be_replaced():
+    with pytest.raises(ValueError, match="not a managed raw LXC option: lxc.apparmor.profile"):
+        replace_raw_options("", {"lxc.apparmor.profile": ["unconfined"]})

@@ -125,5 +125,6 @@ def pve_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
     }
     for name, value in values.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.delenv("PROXMOX_VERIFY_SSL", raising=False)
+    for name in ("PROXMOX_VERIFY_SSL", "PROXMOX_SSH_PUBKEY", "PROXMOX_SSH_USER", "PROXMOX_SSH_PORT"):
+        monkeypatch.delenv(name, raising=False)
     return values

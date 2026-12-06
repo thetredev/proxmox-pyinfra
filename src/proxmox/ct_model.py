@@ -222,7 +222,22 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
         }
     if "firewall" in config:
         out["firewall"] = _canonical_firewall(config["firewall"][0])
+    if "lxc" in config:
+        out["lxc"] = _canonical_lxc(config["lxc"][0])
     return out
+
+
+def _canonical_lxc(block: Mapping[str, Any]) -> dict[str, Any]:
+    """Raw LXC options: ``{"cgroup2": {"devices_allow": [...]}}`` with sorted rules."""
+    out: dict[str, Any] = {}
+    for controller, bodies in block.items():
+        out[controller] = {name: sorted(rules) for name, rules in bodies[0].items()}
+    return out
+
+
+def manages_lxc(desired: Mapping[str, Any]) -> bool:
+    """True if the configuration sets raw LXC options (which are read and written over SSH)."""
+    return any(body for body in desired.get("lxc", {}).values())
 
 
 def canonical_domains(domains: list[str] | str | None) -> list[str] | str | None:
@@ -650,7 +665,27 @@ def diff_config(
 
     if "firewall" in desired:
         _diff_firewall(changes, desired["firewall"], cur.get("firewall", {}), use_defaults)
+    if "lxc" in desired:
+        _diff_lxc(changes, desired["lxc"], cur.get("lxc", {}))
     return changes
+
+
+def _diff_lxc(
+    changes: list[Change], desired: Mapping[str, Mapping[str, list[str]]], current: Mapping[str, Any]
+) -> None:
+    """Raw options are lists of rules; no rules at all in the file is the same as unset."""
+    for controller, body in desired.items():
+        for name, rules in body.items():
+            old = current.get(controller, {}).get(name, [])
+            path = f"lxc.{controller}.{name}"
+            if rules == old:
+                continue
+            if not old:
+                changes.append(Change(path, OP_ADD, None, list(rules)))
+            elif not rules:
+                changes.append(Change(path, OP_REMOVE, list(old), None))
+            else:
+                changes.append(Change(path, OP_CHANGE, list(old), list(rules)))
 
 
 def _diff_firewall(

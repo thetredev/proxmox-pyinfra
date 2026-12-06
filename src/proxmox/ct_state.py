@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from proxmox.ct_model import Slots, config_from_api, firewall_from_api
+from proxmox.ct_raw import lxc_from_conf
+from proxmox.ssh import NodeShell, ShellError
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,10 +33,13 @@ class PveReader:
     """Read-only access to the Proxmox API (``GET`` requests only).
 
     ``api`` is a proxmoxer ``ProxmoxAPI`` (or anything with the same ``api(path).get(**params)``).
+    ``shell`` reads the raw LXC options, which the API does not show; it is None if no SSH login
+    is configured.
     """
 
-    def __init__(self, api: Any) -> None:
+    def __init__(self, api: Any, shell: NodeShell | None = None) -> None:
         self._api = api
+        self.shell = shell
 
     def get(self, path: str, **params: Any) -> Any:
         return self._api(path).get(**params)
@@ -56,13 +61,19 @@ class PveReader:
             if item.get("type") in ("lxc", "qemu")
         ]
 
-    def read_ct(self, guest: Guest, *, with_firewall: bool) -> CurrentCt:
-        """The config of a container and, if asked, its firewall, in canonical form."""
+    def read_ct(
+        self, guest: Guest, *, with_firewall: bool, with_lxc: bool = False
+    ) -> CurrentCt:
+        """The config of a container and, if asked, its firewall and raw LXC options."""
         base = f"nodes/{guest.node}/lxc/{guest.vmid}"
         config = self.get(f"{base}/config")
         canonical, slots = config_from_api(config)
         if with_firewall:
             canonical["firewall"] = self._read_firewall(f"{base}/firewall")
+        if with_lxc:
+            if self.shell is None:
+                raise ShellError("raw LXC options are read over SSH, but no SSH login is configured")
+            canonical["lxc"] = lxc_from_conf(self.shell.read_ct_config(guest.node, guest.vmid))
         return CurrentCt(guest, canonical, slots, config.get("digest"))
 
     def _read_firewall(self, base: str) -> dict[str, Any]:

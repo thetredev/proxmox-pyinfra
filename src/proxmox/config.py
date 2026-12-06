@@ -14,6 +14,9 @@ ENV_USER = "PROXMOX_USER"
 ENV_TOKEN_NAME = "PROXMOX_TOKEN_NAME"
 ENV_TOKEN_VALUE = "PROXMOX_TOKEN_VALUE"
 ENV_VERIFY_SSL = "PROXMOX_VERIFY_SSL"
+ENV_SSH_PUBKEY = "PROXMOX_SSH_PUBKEY"
+ENV_SSH_USER = "PROXMOX_SSH_USER"
+ENV_SSH_PORT = "PROXMOX_SSH_PORT"
 
 REQUIRED_ENV_VARS = (ENV_HOST, ENV_USER, ENV_TOKEN_NAME, ENV_TOKEN_VALUE)
 
@@ -67,6 +70,61 @@ class PveConfig:
             token_value=env[ENV_TOKEN_VALUE],
             verify_ssl=_parse_bool(env.get(ENV_VERIFY_SSL, "true"), ENV_VERIFY_SSL),
         )
+
+
+@dataclass(frozen=True, kw_only=True)
+class SshConfig:
+    """How to log in to the node over SSH (only needed for what the API cannot do)."""
+
+    host: str
+    user: str = "root"
+    port: int = 22
+    public_key: Path
+
+    @classmethod
+    def from_env(
+        cls,
+        pve_host: str,
+        environ: Mapping[str, str] | None = None,
+        env_file: Path | None = DEFAULT_ENV_FILE,
+    ) -> "SshConfig | None":
+        """The SSH login, or None if PROXMOX_SSH_PUBKEY is not set.
+
+        PROXMOX_SSH_PUBKEY is the path to the *public* key file (``~`` works); the matching
+        private key must be loaded in the SSH agent. Optional: PROXMOX_SSH_USER (default root)
+        and PROXMOX_SSH_PORT (default 22). The host is PROXMOX_HOST without the API port.
+
+        Raises:
+            ConfigError: if the key file does not exist or the port is not a port number.
+        """
+        env = _merge_sources(os.environ if environ is None else environ, env_file)
+        if not env.get(ENV_SSH_PUBKEY):
+            return None
+
+        public_key = Path(env[ENV_SSH_PUBKEY]).expanduser()
+        if not public_key.is_file():
+            raise ConfigError(f"{ENV_SSH_PUBKEY} is not a file: {public_key}")
+        return cls(
+            host=_ssh_host(pve_host),
+            user=env.get(ENV_SSH_USER, "root"),
+            port=_parse_port(env.get(ENV_SSH_PORT, "22")),
+            public_key=public_key,
+        )
+
+
+def _ssh_host(pve_host: str) -> str:
+    """The host of ``host``, ``host:port`` or ``[ipv6]:port`` (SSH does not use the API port)."""
+    if pve_host.startswith("["):
+        return pve_host[1:].partition("]")[0]
+    if pve_host.count(":") == 1:
+        return pve_host.partition(":")[0]
+    return pve_host
+
+
+def _parse_port(value: str) -> int:
+    if not value.strip().isdecimal() or not 1 <= int(value) <= 65535:
+        raise ConfigError(f"{ENV_SSH_PORT} must be a port number (1 - 65535), got {value!r}")
+    return int(value)
 
 
 def _merge_sources(environ: Mapping[str, str], env_file: Path | None) -> dict[str, str]:

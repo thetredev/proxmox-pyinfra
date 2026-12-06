@@ -749,12 +749,20 @@ def _validate_lxc(data: Mapping[str, Any]) -> None:
                 _check_cgroup_device_rule(f"lxc.cgroup2: {key}", rule)
 
 
-def _check_cgroup_device_rule(where: str, rule: str) -> None:
-    hint = 'a device rule like "c 10:200 rwm" (type c or b, major:minor or *, access from r, w, m)'
-    _check_pattern(where, "rule", rule, _CGROUP_DEVICE_RULE, hint)
+def is_cgroup_device_rule(rule: Any) -> bool:
+    """True for a device cgroup rule LXC accepts, e.g. ``a`` or ``c 10:200 rwm``."""
+    if not isinstance(rule, str) or not _CGROUP_DEVICE_RULE.fullmatch(rule):
+        return False
     access = rule.rpartition(" ")[2]
-    if rule != "a" and len(set(access)) != len(access):
-        raise ConfigError(f"{where}: rule must be {hint}, got {rule!r}")
+    return rule == "a" or len(set(access)) == len(access)
+
+
+def _check_cgroup_device_rule(where: str, rule: str) -> None:
+    if not is_cgroup_device_rule(rule):
+        raise ConfigError(
+            f"{where}: rule must be a device rule like \"c 10:200 rwm\" (type c or b, "
+            f"major:minor or *, access from r, w, m), got {rule!r}"
+        )
 
 
 # --- dns -------------------------------------------------------------------------------

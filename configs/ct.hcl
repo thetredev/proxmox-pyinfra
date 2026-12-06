@@ -539,7 +539,21 @@ network "net0" {
 ## lxc { }  - raw LXC options (single block)
 ## =============================================================================================
 ## These are the `lxc.*` lines of the container's config file on the node. Proxmox's API cannot
-## set them, so this tool only checks the block: `plan` and `apply` do not manage it.
+## read or write them, so this tool edits the file over SSH (`/etc/pve/nodes/<node>/lxc/<id>.conf`).
+## Only the options listed here are managed; every other line of the file is left as it is.
+## A managed option is replaced as a whole: once it is in the file here, its lines in the CT
+## config become exactly these rules (an empty list removes them).
+##
+## Needs an SSH login to the node, set in the environment or in `.env`:
+##   PROXMOX_SSH_PUBKEY  path to your PUBLIC key file, e.g. ~/.ssh/id_ed25519.pub. The matching
+##                       private key must be loaded in your SSH agent (`ssh-add -l`); the private
+##                       key itself is never read.
+##   PROXMOX_SSH_USER    optional, default root (writing the config needs root)
+##   PROXMOX_SSH_PORT    optional, default 22
+## The host is PROXMOX_HOST. Its SSH host key must already be in ~/.ssh/known_hosts (log in once
+## by hand); an unknown host is refused. Without PROXMOX_SSH_PUBKEY a config with an `lxc` block
+## cannot be planned. The plan checks the login. A running CT only picks up changed rules after a
+## reboot (the plan says so).
 ##
 ## cgroup2 { }  - `lxc.cgroup2.devices.*` lines (single block)
 ##   devices_allow  list of device rules the container may use

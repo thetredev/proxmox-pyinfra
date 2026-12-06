@@ -43,11 +43,16 @@ class Check:
     detail: str
 
 
+# The method of a step that is not an API call but an edit of the raw lxc.* lines of the CT's
+# config file over SSH. Its params map raw keys to the list of their values.
+METHOD_SSH = "SSH"
+
+
 @dataclass(frozen=True, slots=True)
 class Step:
-    """One Proxmox API call needed to apply the plan."""
+    """One Proxmox API call (or, with ``METHOD_SSH``, one edit over SSH) needed to apply the plan."""
 
-    method: str  # "POST", "PUT" or "DELETE"
+    method: str  # "POST", "PUT" or "DELETE"; or METHOD_SSH
     path: str  # relative to /api2/json, e.g. "nodes/pve/lxc/100/config"
     params: dict[str, Any]
     description: str

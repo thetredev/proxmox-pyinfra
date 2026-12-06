@@ -3,14 +3,15 @@ from typing import Any
 
 import pytest
 import requests
-from fake_pve import FakeApi, alma_responses, forbidden
+from fake_pve import ALMA_CONF, FakeApi, FakeShell, alma_responses, alma_shell, forbidden
 from hcl_helpers import parse
 from plan_samples import build, drifted_responses, new_ct_responses
 from proxmoxer import ResourceException
 
 from proxmox.apply import ApplyError, StateChangedError, apply_plan
 from proxmox.plan import PlanError
-from proxmox.plan_model import Check, Step
+from proxmox.plan_model import Check, Step, state_digest
+from proxmox.ssh import ShellError
 
 UPID = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzcreate:101:root@pam:"
 STATUS = f"nodes/pve/tasks/{UPID}/status"
@@ -24,6 +25,7 @@ def run(plan, api, *, force=False, confirm=lambda guest: True, **options):
     """Apply a plan without sleeping; returns the result, the messages and the sleeps."""
     messages: list[str] = []
     sleeps: list[float] = []
+    options.setdefault("shell", alma_shell())
     result = apply_plan(
         plan,
         api,
@@ -271,13 +273,13 @@ def test_a_new_ct_gets_a_free_id_and_the_task_is_awaited():
 
     result, messages, sleeps = run(plan, api, poll_interval=3.0)
 
-    create, *firewall = api.writes
+    create, *firewall = api.writes  # the raw LXC options are not an API call
     assert create[:2] == ("POST", "nodes/pve/lxc")
     assert create[2]["vmid"] == 101 and isinstance(create[2]["vmid"], int)
     assert all(path.startswith("nodes/pve/lxc/101/firewall") for _, path, _ in firewall)
     assert sleeps == [3.0]  # the task was still running once
     assert result.vmid == 101 and result.remaining == []
-    assert "Applying 8 step(s) to CT 101 on node pve:" in messages[1]
+    assert "Applying 9 step(s) to CT 101 on node pve:" in messages[1]
 
 
 def test_a_configured_id_is_used_without_asking_for_one():
@@ -382,7 +384,7 @@ def test_a_failed_task_stops_the_apply_and_shows_the_log():
         run(plan, api)
 
     message = str(raised.value)
-    assert "step 1/8 (create the container) failed" in message
+    assert "step 1/9 (create the container) failed" in message
     assert "task failed (unable to create CT 101 - boom); last log lines:" in message
     assert "    tar: error" in message
     assert "0 earlier step(s) were applied and are not rolled back" in message
@@ -415,7 +417,7 @@ def test_a_task_that_finishes_with_warnings_succeeded():
 
     result, _, _ = run(plan, api)
 
-    assert result.executed == 8
+    assert result.executed == 9
 
 
 def test_a_task_that_never_finishes_times_out():
@@ -537,3 +539,172 @@ def test_a_create_step_for_another_id_is_refused():
         run(replace(plan, steps=steps), api)
 
     assert api.writes == []
+
+
+# --- raw LXC options (over SSH) --------------------------------------------------------
+
+DRIFTED_CONF = ALMA_CONF.replace("c 10:200 rwm", "c 226:128 rw")
+RAW_ALLOW = "lxc.cgroup2.devices.allow"
+
+
+def raw_drift():
+    """A plan whose only difference is a raw option, and the shell it was made against."""
+    shell = FakeShell({("pve", 100): DRIFTED_CONF})
+    return build(alma_responses(), shell=shell)[0], shell
+
+
+def test_raw_options_are_written_over_ssh_and_nothing_goes_to_the_api():
+    plan, shell = raw_drift()
+    api = FakeApi(alma_responses())
+
+    result, messages, _ = run(plan, api, shell=shell)
+
+    assert api.writes == []
+    assert (result.vmid, result.executed, result.remaining) == (100, 1, [])
+    ((node, vmid, text),) = shell.writes
+    assert (node, vmid) == ("pve", 100)
+    assert text == ALMA_CONF.replace("lxc.cgroup2.devices.allow: c 10:200 rwm\n", "").replace(
+        "ostype: centos\n", "ostype: centos\nlxc.cgroup2.devices.allow: c 10:200 rwm\n"
+    )  # the rule moved to the end of the main section; every other line, and the snapshot, stayed
+    assert "[1/1] set raw LXC options (lxc.cgroup2.devices.allow)" in messages
+    assert "  ~ lxc.cgroup2.devices_allow:" in messages[0]
+
+
+def test_applying_raw_options_twice_changes_nothing_the_second_time():
+    plan, shell = raw_drift()
+    api = FakeApi(alma_responses())
+    run(plan, api, shell=shell)
+
+    again, _ = build(alma_responses(), shell=shell)  # planned against the node as it is now
+    result, messages, _ = run(again, api, shell=shell)
+
+    assert again.steps == [] and result.executed == 0 and len(shell.writes) == 1
+    assert "Nothing to apply: the plan has no steps." in messages
+
+
+def test_the_old_plan_is_refused_once_the_node_matches_it():
+    plan, shell = raw_drift()
+    run(plan, FakeApi(alma_responses()), shell=shell)
+
+    with pytest.raises(StateChangedError, match="devices_allow: was"):
+        run(plan, FakeApi(alma_responses()), shell=shell)
+
+
+def test_a_raw_option_that_changed_since_the_plan_stops_the_apply():
+    plan, shell = raw_drift()
+    shell.files[("pve", 100)] = ALMA_CONF.replace("c 10:200 rwm", "c 1:3 rw")
+
+    with pytest.raises(StateChangedError) as raised:
+        run(plan, FakeApi(alma_responses()), shell=shell)
+
+    assert raised.value.lines == [
+        "lxc.cgroup2.devices_allow: was [\"c 226:128 rw\"] when planned, now [\"c 1:3 rw\"]"
+    ]
+    assert shell.writes == []
+
+
+def test_force_plans_the_raw_options_again():
+    plan, shell = raw_drift()
+    shell.files[("pve", 100)] = ALMA_CONF.replace("c 10:200 rwm", "c 1:3 rw")
+
+    result, _, _ = run(plan, FakeApi(alma_responses()), shell=shell, force=True)
+
+    assert result.replanned and result.executed == 1
+    assert "lxc.cgroup2.devices.allow: c 10:200 rwm" in shell.writes[0][2]
+    assert "c 1:3 rw" not in shell.writes[0][2].split("[before-update]")[0]
+
+
+def test_a_new_ct_gets_its_raw_options_written_after_it_is_created():
+    plan = build(new_ct_responses())[0]
+    responses, api = creation_node()
+    shell = alma_shell()
+
+    result, _, _ = run(plan, api, shell=shell)
+
+    assert result.remaining == []
+    ((node, vmid, text),) = shell.writes
+    assert (node, vmid) == ("pve", 101)
+    assert "lxc.cgroup2.devices.allow: c 10:200 rwm\n" in text
+    assert "lxc.cgroup2.devices.deny: b *:* m\n" in text
+    assert text.startswith("arch: amd64\nhostname: alma\n")
+
+
+def test_without_an_ssh_login_raw_options_cannot_be_applied():
+    plan, _ = raw_drift()
+
+    with pytest.raises(ShellError, match="no SSH login is configured"):
+        apply_plan(
+            plan,
+            FakeApi(alma_responses()),
+            force=False,
+            confirm=lambda guest: True,
+            progress=lambda message: None,
+        )
+
+
+def test_a_failing_ssh_write_stops_the_apply_like_a_failing_api_call():
+    plan, shell = raw_drift()
+
+    class BrokenWrite(FakeShell):
+        def write_ct_config(self, *args):
+            raise ShellError("cannot write /etc/pve/nodes/pve/lxc/100.conf: read-only")
+
+    broken = BrokenWrite(shell.files)
+
+    with pytest.raises(ApplyError) as raised:
+        run(plan, FakeApi(alma_responses()), shell=broken)
+
+    message = str(raised.value)
+    assert "step 1/1 (set raw LXC options (lxc.cgroup2.devices.allow)) failed" in message
+    assert "read-only" in message and "0 earlier step(s) were applied" in message
+
+
+def raw_plan(path="nodes/pve/lxc/100/raw", params=None, method="SSH"):
+    plan, _ = raw_drift()
+    step = Step(method, path, {RAW_ALLOW: ["c 1:3 rw"]} if params is None else params, "raw")
+    return replace(plan, steps=[step])
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"lxc.apparmor.profile": ["unconfined"]},
+        {"lxc.mount.entry": ["/ /host none bind 0 0"]},
+        {RAW_ALLOW: "c 1:3 rw"},
+        {RAW_ALLOW: ["c 1:3 rw", "a; rm -rf /"]},
+        {RAW_ALLOW: ["c 1:3 rw\nlxc.apparmor.profile: unconfined"]},
+        {RAW_ALLOW: [5]},
+    ],
+)
+def test_raw_steps_may_only_set_device_rules_of_the_managed_options(params):
+    plan = raw_plan(params=params)
+    shell = FakeShell({("pve", 100): DRIFTED_CONF})
+
+    with pytest.raises(ApplyError, match="refusing"):
+        run(plan, FakeApi(alma_responses()), shell=shell, force=False)
+
+    assert shell.writes == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["nodes/pve/lxc/101/raw", "nodes/pve2/lxc/100/raw", "nodes/pve/lxc/100/config", "../raw"],
+)
+def test_raw_steps_are_only_for_this_ct(path):
+    plan = raw_plan(path=path)
+    shell = FakeShell({("pve", 100): DRIFTED_CONF})
+
+    with pytest.raises(ApplyError, match="refusing step with an unexpected path"):
+        run(plan, FakeApi(alma_responses()), shell=shell)
+
+    assert shell.writes == []
+
+
+def test_a_raw_step_in_a_plan_that_never_needed_ssh_is_refused_without_a_login():
+    plan = raw_plan()
+    prior = {key: value for key, value in plan.prior.items() if key != "lxc"}
+    desired = {key: value for key, value in plan.desired.items() if key != "lxc"}
+    plan = replace(plan, desired=desired, prior=prior, prior_digest=state_digest(prior))
+
+    with pytest.raises(ApplyError, match="written over SSH, but no SSH login is configured"):
+        run(plan, FakeApi(alma_responses()), shell=None)
