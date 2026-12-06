@@ -7,10 +7,18 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from proxmoxer import ResourceException
+
 from proxmox.ct_checks import Probe, run_checks
-from proxmox.ct_model import CREATE_ONLY_KEYS, canonicalize, diff_config, manages_lxc
-from proxmox.ct_params import create_steps, update_steps
-from proxmox.ct_state import Guest, PveReader
+from proxmox.ct_model import (
+    CREATE_ONLY_KEYS,
+    canonicalize,
+    complete_with_defaults,
+    diff_config,
+    manages_lxc,
+)
+from proxmox.ct_params import create_steps, removed_volumes, update_steps
+from proxmox.ct_state import CurrentCt, Guest, PveReader
 from proxmox.plan_model import (
     ACTION_CREATE,
     ACTION_NONE,
@@ -45,8 +53,12 @@ def build_plan(
     config_sha256: str,
     confirm: Confirm,
     now: datetime | None = None,
+    destroy_volumes: bool = False,
 ) -> Plan:
     """Plan what it takes to make the CT described by ``config`` exist and match it.
+
+    ``destroy_volumes``: also destroy the disks of mount points that the configuration removes
+    (otherwise Proxmox keeps them as unused disks of the CT).
 
     ``config`` is a validated config (see ``load_ct_config``). ``confirm`` is asked whether an
     existing CT with the same hostname is the one meant.
@@ -58,6 +70,7 @@ def build_plan(
         config_sha256=config_sha256,
         confirm=confirm,
         now=now,
+        destroy_volumes=destroy_volumes,
     )
 
 
@@ -69,6 +82,7 @@ def plan_desired(
     config_sha256: str,
     confirm: Confirm,
     now: datetime | None = None,
+    destroy_volumes: bool = False,
 ) -> Plan:
     """Like ``build_plan`` for a configuration that is already in canonical form.
 
@@ -88,7 +102,7 @@ def plan_desired(
 
     if target is None:
         return _plan_create(desired, reader, guests, common)
-    return _plan_update(desired, reader, target, common)
+    return _plan_update(desired, reader, target, common, destroy_volumes)
 
 
 def _find_target(desired: Mapping[str, Any], guests: list[Guest], confirm: Confirm) -> Guest | None:
@@ -163,7 +177,11 @@ def _plan_create(
 
 
 def _plan_update(
-    desired: dict[str, Any], reader: PveReader, target: Guest, common: dict[str, Any]
+    desired: dict[str, Any],
+    reader: PveReader,
+    target: Guest,
+    common: dict[str, Any],
+    destroy_volumes: bool,
 ) -> Plan:
     if desired.get("node") not in (None, target.node):
         raise PlanError(
@@ -171,27 +189,30 @@ def _plan_update(
             f"{desired['node']!r}; moving a CT to another node is not part of the plan"
         )
     # Raw LXC options can only be compared over SSH; without a login they are left out.
-    compare_lxc = manages_lxc(desired) and reader.shell is not None
-    current = reader.read_ct(target, with_firewall="firewall" in desired, with_lxc=compare_lxc)
+    compare_lxc = reader.shell is not None
+    current = _read_current(reader, target, desired, compare_lxc)
     comparable = desired if compare_lxc or "lxc" not in desired else {
         key: value for key, value in desired.items() if key != "lxc"
     }
-    changes = diff_config(comparable, current.canonical, existing=True)
-    _require_new_volumes(desired, changes)
+    wanted = complete_with_defaults(comparable, current.canonical)  # what is left out is reset
+    changes = diff_config(wanted, current.canonical, existing=True)
+    _require_new_volumes(wanted, changes)
     devices_change = any(change.path.startswith("device[") for change in changes)
     if devices_change and reader.shell is None:
         raise PlanError(_DEVICES_NEED_SSH)
-    checks = run_checks(desired, current.canonical, changes, Probe(reader, target.node), create=False)
-    checks += _ssh_checks(desired, reader, devices=devices_change)
+    checks = run_checks(wanted, current.canonical, changes, Probe(reader, target.node), create=False)
+    lxc_change = any(change.path.startswith("lxc.") for change in changes)
+    checks += _ssh_checks(desired, reader, devices=devices_change or lxc_change)
 
     steps = update_steps(
         target.node,
         target.vmid,
-        desired,
+        wanted,
         current.canonical,
         current.slots,
         changes,
         api_digest=current.api_digest,
+        destroy_volumes=destroy_volumes,
     )
     return Plan(
         action=ACTION_UPDATE if changes else ACTION_NONE,
@@ -203,9 +224,39 @@ def _plan_update(
         changes=changes,
         checks=checks,
         steps=steps,
-        warnings=_ignored_warnings(desired),
+        warnings=_ignored_warnings(desired) + _volume_warnings(changes, destroy_volumes),
         **common,
     )
+
+
+def _volume_warnings(changes: list[Change], destroy_volumes: bool) -> list[str]:
+    """What happens to the disk of a mount point that is removed."""
+    if destroy_volumes:
+        return [
+            f"mount_point[{label}]: the disk {volume} will be DESTROYED, its data is gone"
+            for label, volume in removed_volumes(changes).items()
+        ]
+    return [
+        f"mount_point[{label}]: the disk {volume} stays as an unused disk of the CT "
+        f"(--destroy-removed-disks destroys it)"
+        for label, volume in removed_volumes(changes).items()
+    ]
+
+
+def _read_current(
+    reader: PveReader, target: Guest, desired: Mapping[str, Any], with_lxc: bool
+) -> CurrentCt:
+    """The live CT with its firewall; what the configuration leaves out is compared too.
+
+    If the firewall cannot be read and the configuration has none, it is skipped: a token
+    without the right to see it is no reason to refuse to plan.
+    """
+    try:
+        return reader.read_ct(target, with_firewall=True, with_lxc=with_lxc)
+    except ResourceException:
+        if "firewall" in desired:
+            raise
+        return reader.read_ct(target, with_firewall=False, with_lxc=with_lxc)
 
 
 def _has_volume(body: Mapping[str, Any]) -> bool:

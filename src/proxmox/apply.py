@@ -19,14 +19,15 @@ from typing import Any
 import requests
 from proxmoxer import ResourceException
 
-from proxmox.ct_model import diff_config, manages_lxc
-from proxmox.ct_raw import DEVICES_KEY, RAW_KEYS, is_device_entry, replace_devices, replace_raw_options
+from proxmox.ct_model import diff_config
+from proxmox.ct_raw import DEVICES_KEY, RAW_KEYS, is_device_entry, is_own_volume, replace_devices, replace_raw_options
 from proxmox.ct_validation import is_cgroup_device_rule
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import Confirm, plan_desired
 from proxmox.plan_model import (
     ACTION_CREATE,
     CHECK_FAILED,
+    METHOD_DESTROY,
     METHOD_SSH,
     OP_ADD,
     OP_REMOVE,
@@ -41,7 +42,7 @@ from proxmox.ssh import NodeShell, ShellError
 
 Progress = Callable[[str], None]
 
-_METHODS = ("POST", "PUT", "DELETE", METHOD_SSH)
+_METHODS = ("POST", "PUT", "DELETE", METHOD_SSH, METHOD_DESTROY)
 _CT_SUBPATH = re.compile(r"(config|resize|firewall(/.+)?)")
 DEFAULT_TASK_TIMEOUT = 1800.0  # seconds; creating a CT from a large template can take a while
 DEFAULT_POLL_INTERVAL = 2.0
@@ -159,6 +160,7 @@ def _verified_plan(
         config_path=plan.config_file,
         config_sha256=plan.config_sha256,
         confirm=confirm,
+        destroy_volumes=any(step.method == METHOD_DESTROY for step in plan.steps),
     )
     if any(check.status == CHECK_FAILED for check in fresh.checks):
         failed = "; ".join(c.detail for c in fresh.checks if c.status == CHECK_FAILED)
@@ -179,9 +181,8 @@ def _find_drift(plan: Plan, reader: PveReader) -> Drift:
     if guest.node != plan.node:
         return Drift([f"CT {plan.vmid} moved from node {plan.node} to {guest.node}"], None, None)
 
-    current = reader.read_ct(
-        guest, with_firewall="firewall" in plan.desired, with_lxc=manages_lxc(plan.desired)
-    )
+    prior = plan.prior or {}  # what the plan compared is what is read again
+    current = reader.read_ct(guest, with_firewall="firewall" in prior, with_lxc="lxc" in prior)
     if state_digest(current.canonical) == plan.prior_digest:
         return Drift([], None, current.api_digest)
     lines = _drift_lines(plan.prior or {}, current.canonical)
@@ -260,6 +261,9 @@ def _validate_steps(steps: list[Step], node: str | None, vmid: int) -> None:
         if step.method == METHOD_SSH:
             _validate_raw_step(step, f"{base}/{vmid}/raw")
             continue
+        if step.method == METHOD_DESTROY:
+            _validate_destroy_step(step, f"{base}/{vmid}/config", vmid)
+            continue
         if step.method == "POST" and step.path == base:
             if step.params.get("vmid") != vmid:
                 raise ApplyError(f"step {step.description!r} would create a different CT ID")
@@ -272,6 +276,43 @@ def _validate_steps(steps: list[Step], node: str | None, vmid: int) -> None:
             or ".." in step.path.split("/")
         ):
             raise ApplyError(f"refusing step with an unexpected API path: {step.path!r}")
+
+
+def _validate_destroy_step(step: Step, path: str, vmid: int) -> None:
+    """Only a disk that Proxmox allocated for this very CT may be destroyed."""
+    volume = step.params.get("volume")
+    if step.path != path or set(step.params) != {"volume"} or not is_own_volume(str(volume), vmid):
+        raise ApplyError(f"refusing to destroy {volume!r}: not a disk of CT {vmid}")
+
+
+def _run_destroy(api: Any, step: Step, node: str | None, vmid: int) -> Any:
+    """Destroy the disk of a removed mount point, once it is an unused disk of the CT.
+
+    The disk is named, not numbered: Proxmox picks the ``unusedN`` slot when the mount point is
+    removed. It is only destroyed if exactly one unused entry holds this volume and nothing else
+    (rootfs, a mount point) still uses it. Deleting an unused entry destroys its volume.
+    """
+    volume = step.params["volume"]
+    path = f"nodes/{node}/lxc/{vmid}/config"
+    try:
+        config = api(path).get()
+        holders = [
+            key
+            for key, value in config.items()
+            if re.fullmatch(r"rootfs|mp[0-9]+|unused[0-9]+", key) and str(value).split(",")[0] == volume
+        ]
+        unused = [key for key in holders if key.startswith("unused")]
+        if len(unused) != 1 or len(unused) != len(holders):
+            raise ApplyError(
+                f"{volume} is not exactly one unused disk of CT {vmid} (held by: "
+                f"{', '.join(holders) or 'nothing'}); nothing was destroyed"
+            )
+        params = {"delete": unused[0]}
+        if config.get("digest"):
+            params["digest"] = config["digest"]
+        return api(path).put(**params)
+    except (ResourceException, requests.RequestException) as exc:
+        raise ApplyError(str(exc)) from exc
 
 
 def _validate_raw_step(step: Step, path: str) -> None:
@@ -306,6 +347,8 @@ def _run_raw(shell: NodeShell | None, step: Step, node: str | None, vmid: int) -
 
 
 def _run(api: Any, step: Step, shell: NodeShell | None, node: str | None, vmid: int) -> Any:
+    if step.method == METHOD_DESTROY:
+        return _run_destroy(api, step, node, vmid)
     if step.method == METHOD_SSH:
         _run_raw(shell, step, node, vmid)
         return None

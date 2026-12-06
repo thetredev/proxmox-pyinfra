@@ -10,6 +10,7 @@ from proxmox.ct_model import (
     canonical_domains,
     canonical_rule,
     canonicalize,
+    complete_with_defaults,
     config_from_api,
     diff_config,
     firewall_from_api,
@@ -1045,3 +1046,159 @@ def test_options_that_the_config_does_not_mention_are_left_alone():
     assert lxc_diff(extra) == []
     assert lxc_diff("lxc {\n}\n") == []
     assert lxc_diff("") == []
+
+
+# --- what a block leaves out is the default ---------------------------------------------
+
+
+def complete(extra: str, current: dict):
+    return complete_with_defaults(canon(extra, base=""), current)
+
+
+def test_a_network_without_ip6_resets_it():
+    current = {
+        "networks": {
+            "net0": {
+                "name": "eth0", "bridge": "vmbr0", "ip6": "2001:db8::10/64", "gateway6": "2001:db8::2",
+                "mtu": 1400, "firewall": True, "mac_address": "BC:24:11:00:00:01", "type": "veth",
+            }
+        }
+    }
+
+    wanted = complete('network "net0" {\n  name = "eth0"\n  bridge = "vmbr0"\n}\n', current)
+
+    assert wanted["networks"]["net0"] == {
+        "name": "eth0", "bridge": "vmbr0", "firewall": False, "mtu": None, "ip6": None, "gateway6": None,
+    }  # the MAC address and the type are not reset
+    assert [(c.path, c.op) for c in diff_config(wanted, current, existing=True)] == [
+        ("network[net0].firewall", OP_CHANGE),
+        ("network[net0].mtu", OP_REMOVE),
+        ("network[net0].ip6", OP_REMOVE),
+        ("network[net0].gateway6", OP_REMOVE),
+    ]
+
+
+def test_options_the_ct_has_at_their_default_are_not_touched():
+    current = {"networks": {"net0": {"name": "eth0", "bridge": "vmbr0", "firewall": False}}}
+
+    wanted = complete('network "net0" {\n  name = "eth0"\n  bridge = "vmbr0"\n}\n', current)
+
+    assert wanted["networks"]["net0"] == {"name": "eth0", "bridge": "vmbr0"}
+
+
+def test_what_the_file_does_not_mention_is_reset_or_removed():
+    current = {
+        "description": "x", "tags": ["a"], "start_on_boot": True, "cpu": {"cores": 4},
+        "features": {"nesting": True}, "memory": {"dedicated": 1024}, "dns": {"domain": "a.example"},
+        "rootfs": {"quota": True}, "networks": {"net0": {"name": "eth0", "bridge": "vmbr0"}},
+        "devices": {"/dev/fuse": {}}, "mount_points": {"/srv": {"backup": True}},
+        "firewall": {"options": {"enable": True}},
+    }
+
+    wanted = complete("", current)
+
+    assert wanted["description"] == "" and wanted["tags"] == [] and wanted["start_on_boot"] is False
+    assert wanted["cpu"] == {"cores": None}
+    assert wanted["features"]["nesting"] is False
+    assert wanted["memory"] == {"dedicated": 512}  # only what the CT has set is reset
+    assert wanted["dns"] == {"domain": None}
+    assert wanted["rootfs"] == {"quota": False}
+    assert (wanted["networks"], wanted["devices"], wanted["mount_points"]) == ({}, {}, {})
+    assert wanted["firewall"] == {"options": {"enable": False}}
+    removed = {c.path for c in diff_config(wanted, current, existing=True) if c.op == OP_REMOVE}
+    assert removed == {"network[net0]", "device[/dev/fuse]", "mount_point[/srv]", "dns.domain"} | {"cpu.cores"}
+
+
+def test_blocks_reset_the_options_they_leave_out():
+    current = {
+        "features": {"nesting": True, "fuse": True, "mount": ["nfs"]},
+        "cpu": {"cores": 4, "limit": 2, "units": 2048},
+        "memory": {"dedicated": 1024, "swap": 128},
+        "startup": {"order": 1, "up": 5},
+        "dns": {"domain": "a.example", "servers": ["192.0.2.1"]},
+    }
+    extra = "features {\n  fuse = true\n}\ncpu {\n}\nmemory {\n}\nstartup {\n}\ndns {\n}\n"
+
+    wanted = complete(extra, current)
+
+    assert wanted["features"] == {"fuse": True, "nesting": False, "mount": []}
+    assert wanted["cpu"] == {"cores": None, "limit": 0, "units": None}
+    assert wanted["memory"] == {"dedicated": 512, "swap": 512}
+    assert wanted["startup"] == {"order": None, "up": None}
+    assert wanted["dns"] == {"domain": None, "servers": None}
+
+
+def test_rootfs_mount_points_and_devices_reset_their_options():
+    current = {
+        "rootfs": {"storage": "ct", "size": "8G", "quota": True, "acl": True, "mount_options": ["noatime"], "replicate": False},
+        "mount_points": {"/srv": {"storage": "ct", "size": "1G", "backup": True, "keepattrs": True, "read_only": True}},
+        "devices": {"/dev/fuse": {"deny_write": True, "gid": 100, "mode": "0660", "uid": 100}},
+    }
+    extra = (
+        'rootfs {\n  storage = "ct"\n  size = "8G"\n}\n'
+        'mount_point "/srv" {\n  storage = "ct"\n  size = "1G"\n}\n'
+        'device "/dev/fuse" {\n}\n'
+    )
+
+    wanted = complete(extra, current)
+
+    assert wanted["rootfs"] == {
+        "storage": "ct", "size": "8G", "acl": None, "mount_options": None, "quota": False, "replicate": True,
+    }
+    assert wanted["mount_points"]["/srv"] == {
+        "storage": "ct", "size": "1G", "read_only": False, "backup": False, "keepattrs": False,
+    }
+    assert wanted["devices"]["/dev/fuse"] == {"deny_write": False, "gid": None, "mode": None, "uid": None}
+
+
+def test_an_item_that_is_not_on_the_ct_has_nothing_to_reset():
+    current = {"networks": {"net0": {"name": "eth0", "bridge": "vmbr0", "ip": "dhcp"}}}
+
+    wanted = complete('network "net1" {\n  name = "eth1"\n  bridge = "vmbr1"\n}\n', current)
+
+    assert wanted["networks"] == {"net1": {"name": "eth1", "bridge": "vmbr1"}}
+
+
+def test_a_firewall_block_resets_the_options_it_leaves_out():
+    current = {"firewall": {"options": {"enable": True, "macfilter": False, "policy_in": "DROP", "log_level_in": "info"}}}
+
+    wanted = complete("firewall {\n  radv = true\n}\n", current)
+
+    assert wanted["firewall"]["options"] == {
+        "radv": True, "enable": False, "macfilter": True, "log_level_in": "nolog", "policy_in": None,
+    }
+
+
+def test_a_firewall_block_without_options_gets_them_only_when_the_ct_has_some():
+    assert complete("firewall {\n}\n", {"firewall": {"options": {"enable": True}}})["firewall"]["options"] == {
+        "enable": False
+    }
+    assert "options" not in complete("firewall {\n}\n", {"firewall": {"options": {}}})["firewall"]
+
+
+def test_an_lxc_block_resets_the_rules_it_leaves_out():
+    current = {"lxc": {"cgroup2": {"devices_allow": ["a"], "devices_deny": ["b *:* m"]}}}
+
+    wanted = complete('lxc {\n  cgroup2 {\n    devices_allow = ["c 1:3 rw"]\n  }\n}\n', current)
+
+    assert wanted["lxc"]["cgroup2"] == {"devices_allow": ["c 1:3 rw"], "devices_deny": []}
+    assert [c.op for c in diff_config(wanted, current, existing=True)] == [OP_CHANGE, OP_REMOVE]
+
+
+def test_completing_does_not_change_its_input():
+    desired = canon('network "net0" {\n  name = "eth0"\n  bridge = "vmbr0"\n}\n', base="")
+    before = copy.deepcopy(desired)
+
+    complete_with_defaults(desired, {"networks": {"net0": {"ip": "dhcp"}}})
+
+    assert desired == before
+
+
+def test_an_empty_lxc_controller_block_removes_its_rules():
+    current = {"lxc": {"cgroup2": {"devices_allow": ["a"]}}}
+
+    assert complete("lxc {\n  cgroup2 {\n  }\n}\n", current)["lxc"] == {"cgroup2": {"devices_allow": []}}
+
+
+def test_a_raw_controller_the_ct_has_no_rules_for_has_nothing_to_reset():
+    assert "lxc" not in complete("", {"lxc": {"cgroup2": {}}})

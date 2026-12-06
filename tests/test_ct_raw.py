@@ -8,6 +8,7 @@ from proxmox.ct_raw import (
     raw_options,
     raw_params,
     is_device_entry,
+    is_own_volume,
     replace_devices,
     replace_raw_options,
 )
@@ -182,3 +183,24 @@ def test_no_devices_removes_every_device_line_of_the_main_section():
 def test_devices_are_written_into_an_empty_file():
     assert replace_devices("", ["/dev/a", "/dev/b"]) == "dev0: /dev/a\ndev1: /dev/b\n"
     assert replace_devices("", []) == ""
+
+
+# --- which volumes are a CT's own ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "volume",
+    ["ct:subvol-100-disk-1", "vm:vm-100-disk-0", "local-lvm:vm-100-disk-3", "local:100/vm-100-disk-0.raw", "ct:base-100-disk-0"],
+)
+def test_volumes_that_proxmox_allocated_for_a_ct(volume):
+    assert is_own_volume(volume, None) and is_own_volume(volume, 100)
+    assert not is_own_volume(volume, 101)
+
+
+@pytest.mark.parametrize(
+    "volume",
+    ["", "/srv/media", "/mnt/subvol-100-disk-1", "ct:subvol-100-disk-1/../x", "ct:subvol-100-disk-", "ct:subvol--disk-1",
+     "ct:100-disk-1", "ct:subvol-100-disk-1,size=1G", "ct:subvol-100-disk-1 ", "ct:backup/vzdump-lxc-100.tar", "iso:iso/a.iso"],
+)
+def test_volumes_that_are_not_a_cts_own_disk(volume):
+    assert not is_own_volume(volume, None)

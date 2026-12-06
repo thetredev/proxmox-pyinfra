@@ -674,3 +674,119 @@ def test_only_the_raw_options_that_changed_are_written():
 
 def test_matching_raw_options_need_no_step():
     assert raw_steps_for('lxc {\n  cgroup2 {\n    devices_deny = ["b *:* m"]\n  }\n}\n') == []
+
+
+# --- resetting what a block leaves out -------------------------------------------------
+
+
+def reset_steps(extra: str, api: dict | None = None, firewall: dict | None = None):
+    from proxmox.ct_model import complete_with_defaults
+
+    current, slots = config_from_api(copy.deepcopy(ALMA_CONFIG if api is None else api))
+    if firewall is not None:
+        current["firewall"] = firewall
+    desired = complete_with_defaults(canon(extra, base=ALMA_BASE), current)
+    changes = diff_config(desired, current, existing=True)
+    return update_steps("pve", 100, desired, current, slots, changes, api_digest="abc")
+
+
+def test_a_network_without_ip6_is_sent_without_it():
+    extra = 'network "net0" {\n  name = "eth0"\n  bridge = "vmbr0"\n  firewall = true\n}\n'
+
+    params = config_step(reset_steps(extra)).params
+
+    assert params["net0"] == "name=eth0,bridge=vmbr0,firewall=1,hwaddr=BC:24:11:BB:F1:46,type=veth"
+
+
+def test_options_without_a_default_are_deleted():
+    api = {**ALMA_CONFIG, "cpuunits": 2048, "startup": "order=1", "searchdomain": "a.example", "nameserver": "192.0.2.1"}
+
+    params = config_step(reset_steps("cpu {\n}\nstartup {\n}\ndns {\n}\n", api)).params
+
+    assert {"cores", "cpuunits", "startup", "searchdomain", "nameserver"} <= set(params["delete"].split(","))
+
+
+def test_a_limit_that_is_reset_is_sent_as_zero():
+    params = config_step(reset_steps("cpu {\n  cores = 1\n}\n", {**ALMA_CONFIG, "cpulimit": 2})).params
+
+    assert params["cpulimit"] == 0 and "cpulimit" not in params.get("delete", "")
+
+
+def test_memory_that_is_reset_is_sent_as_the_default():
+    params = config_step(reset_steps("memory {\n}\n")).params
+
+    assert params["swap"] == 512 and "memory" not in params
+
+
+def test_features_that_are_reset_are_sent_as_off():
+    api = {**ALMA_CONFIG, "features": "nesting=1,mount=nfs;cifs"}
+
+    assert config_step(reset_steps("features {\n  fuse = true\n}\n", api)).params["features"] == "fuse=1,nesting=0"
+
+
+def test_features_with_nothing_left_are_deleted():
+    params = config_step(reset_steps("features {\n}\n", {**ALMA_CONFIG, "features": "mount=nfs"})).params
+
+    assert "features" in params["delete"].split(",") and "features" not in params
+
+
+def test_firewall_options_that_are_reset_are_deleted_or_sent_as_defaults():
+    firewall = {"options": {"enable": True, "policy_in": "DROP", "log_level_in": "info"}, "rules": [], "aliases": {}, "ipsets": {}}
+
+    steps = reset_steps("firewall {\n}\n", firewall=firewall)
+
+    (step,) = [s for s in steps if s.path.endswith("/firewall/options")]
+    assert step.params == {"enable": 0, "log_level_in": "nolog", "delete": "policy_in"}
+
+
+def test_a_device_without_options_is_written_without_them():
+    api = {**ALMA_CONFIG, "dev0": "/dev/net/tun,mode=0660,gid=5"}
+
+    (step,) = [s for s in reset_steps('device "/dev/net/tun" {\n}\n', api) if s.method == "SSH"]
+
+    assert step.params == {"devices": ["/dev/net/tun"]}
+
+
+# --- destroying the disk of a removed mount point --------------------------------------
+
+MOUNT_POINT_API = {**ALMA_CONFIG}  # mp0: ct:subvol-100-disk-1 at /srv
+
+
+def removal_steps(destroy: bool, api: dict | None = None):
+    current, slots = config_from_api(copy.deepcopy(MOUNT_POINT_API if api is None else api))
+    from proxmox.ct_model import complete_with_defaults
+
+    desired = complete_with_defaults(canon("", base=ALMA_BASE), current)  # no mount point is wanted
+    changes = diff_config(desired, current, existing=True)
+    return update_steps("pve", 100, desired, current, slots, changes, api_digest="abc", destroy_volumes=destroy)
+
+
+def test_a_removed_mount_point_is_detached_and_its_disk_is_destroyed_only_on_request():
+    without = removal_steps(False)
+    with_destroy = removal_steps(True)
+
+    assert [s.method for s in without if s.method == "DESTROY"] == []
+    assert [s.method for s in with_destroy if s.method != "DESTROY"] == [s.method for s in without]
+    destroy = next(s for s in with_destroy if s.method == "DESTROY")
+    assert destroy.path == "nodes/pve/lxc/100/config"
+    assert destroy.params == {"volume": "ct:subvol-100-disk-1"}
+    assert destroy.description == "destroy the disk ct:subvol-100-disk-1 of the removed mount point /srv"
+    assert with_destroy[0].path == "nodes/pve/lxc/100/config" and with_destroy[1] is destroy  # right after it
+
+
+def test_a_bind_mount_has_no_disk_to_destroy():
+    api = {**ALMA_CONFIG, "mp1": "/srv/media,mp=/mnt/media"}
+
+    destroy = [s for s in removal_steps(True, api) if s.method == "DESTROY"]
+
+    assert [s.params["volume"] for s in destroy] == ["ct:subvol-100-disk-1"]
+
+
+def test_only_removals_destroy_a_disk():
+    current, slots = config_from_api(copy.deepcopy(ALMA_CONFIG))
+    desired = canon('mount_point "/srv" {\n  storage = "ct"\n  size = "2G"\n  backup = false\n}\n', base=ALMA_BASE)
+    changes = diff_config(desired, current, existing=True)
+
+    steps = update_steps("pve", 100, desired, current, slots, changes, api_digest="abc", destroy_volumes=True)
+
+    assert all(s.method != "DESTROY" for s in steps)

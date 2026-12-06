@@ -446,11 +446,7 @@ def test_apply_needs_the_pve_credentials(pve, tmp_path, monkeypatch, capsys):
 
 def test_the_root_password_never_reaches_the_output(pve, tmp_path, capsys):
     config = tmp_path / "new.hcl"
-    config.write_text(
-        'hostname = "alma"\npassword = "hunter22"\n'
-        'ostemplate = "local:vztmpl/almalinux-10-default_20250930_amd64.tar.xz"\n'
-        'rootfs {\n  storage = "ct"\n  size = "8G"\n}\n'
-    )
+    config.write_text(Path(CONFIG).read_text(encoding="utf-8") + 'password = "hunter22"\n', encoding="utf-8")
     upid = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzcreate:101:root@pam:"
     responses = new_ct_responses()
     responses |= {
@@ -816,3 +812,46 @@ def test_a_cycle_in_the_causes_ends_the_list():
     first.__cause__, second.__cause__ = second, first
 
     assert cli.error_locations(first) == []
+
+
+# --- --destroy-removed-disks -----------------------------------------------------------
+
+
+def config_without_mount_point(tmp_path):
+    text = Path(CONFIG).read_text(encoding="utf-8")
+    start = text.index('mount_point "/srv"')
+    end = text.index("}\n", start) + 2
+    path = tmp_path / "no-mp.hcl"
+    path.write_text(text[:start] + text[end:], encoding="utf-8")
+    return str(path)
+
+
+def test_a_removed_mount_point_keeps_its_disk_by_default(pve, tmp_path, capsys):
+    pve(alma_responses())
+
+    assert cli.main(["ct", config_without_mount_point(tmp_path), "--yes"]) == 0
+
+    out = capsys.readouterr().out
+    assert "- mount_point[/srv]" in out
+    assert "stays as an unused disk of the CT (--destroy-removed-disks destroys it)" in out
+
+
+def test_destroy_removed_disks_is_in_the_plan_and_in_a_stored_plan(pve, tmp_path, capsys):
+    pve(alma_responses())
+    plan_path = tmp_path / "plan.bin"
+
+    assert cli.main(["ct", config_without_mount_point(tmp_path), "--yes", "--destroy-removed-disks", "--store", str(plan_path)]) == 0
+
+    assert [s.method for s in read_plan(plan_path).steps] == ["PUT", "DESTROY"]
+    assert "DESTROYED" in " ".join(read_plan(plan_path).warnings)
+
+
+def test_destroy_removed_disks_belongs_to_planning(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", str(path), "--destroy-removed-disks"]) == 1
+    assert "belongs to planning" in capsys.readouterr().err
+
+    assert cli.main(["ct", CONFIG, "--json", "--destroy-removed-disks"]) == 1
+    assert "no meaning with --json" in capsys.readouterr().err

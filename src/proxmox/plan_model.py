@@ -46,6 +46,10 @@ class Check:
 # The method of a step that is not an API call but an edit of the raw lxc.* lines of the CT's
 # config file over SSH. Its params map raw keys to the list of their values.
 METHOD_SSH = "SSH"
+# The method of a step that destroys the disk a removed mount point used. Proxmox keeps it as an
+# unused disk (``unusedN``) of the CT; the number is only known when applying, so the step names
+# the volume and apply looks for exactly that one. Its params: ``{"volume": "<storage>:<volume>"}``.
+METHOD_DESTROY = "DESTROY"
 
 
 @dataclass(frozen=True, slots=True)

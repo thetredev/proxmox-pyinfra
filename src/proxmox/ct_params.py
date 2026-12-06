@@ -9,8 +9,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from proxmox.ct_model import Slots, gib, manages_lxc, touched_options
-from proxmox.ct_raw import DEVICES_KEY, RAW_KEYS, raw_params
-from proxmox.plan_model import METHOD_SSH, OP_REMOVE, VMID_PLACEHOLDER, Change, Step
+from proxmox.ct_raw import DEVICES_KEY, RAW_KEYS, is_own_volume, raw_params
+from proxmox.plan_model import METHOD_DESTROY, METHOD_SSH, OP_REMOVE, VMID_PLACEHOLDER, Change, Step
 
 _SCALAR_PARAMS = {
     "hostname": "hostname",
@@ -125,7 +125,9 @@ def volume_string(body: Mapping[str, Any], *, mount_path: str | None = None) -> 
 
 
 def features_string(features: Mapping[str, Any]) -> str:
-    return property_string(None, [(key, features.get(key)) for key in _FEATURE_OPTIONS])
+    """``key=value`` pairs; an empty ``mount`` list is left out (it is the default)."""
+    pairs = [(key, features.get(key)) for key in _FEATURE_OPTIONS]
+    return property_string(None, [(key, value) for key, value in pairs if value != []])
 
 
 def startup_string(startup: Mapping[str, Any]) -> str:
@@ -168,6 +170,30 @@ def create_steps(node: str, vmid: int | None, desired: Mapping[str, Any]) -> lis
         steps.extend(_raw_lxc_steps(node, vmid_value, raw))
     steps.extend(firewall_steps(f"nodes/{node}/lxc/{vmid_value}/firewall", desired, {}, None))
     return steps
+
+
+def removed_volumes(changes: list[Change]) -> dict[str, str]:
+    """The disk of every mount point that the changes remove (bind mounts have none)."""
+    removed = {}
+    for change in changes:
+        match = _PATH.fullmatch(change.path)
+        if match and match["name"] == "mount_point" and match["key"] is None and change.op == OP_REMOVE:
+            volume = str((change.before or {}).get("volume", ""))
+            if is_own_volume(volume, None):
+                removed[match["label"]] = volume
+    return removed
+
+
+def destroy_steps(node: str, vmid: int, changes: list[Change]) -> list[Step]:
+    return [
+        Step(
+            METHOD_DESTROY,
+            f"nodes/{node}/lxc/{vmid}/config",
+            {"volume": volume},
+            f"destroy the disk {volume} of the removed mount point {label}",
+        )
+        for label, volume in removed_volumes(changes).items()
+    ]
 
 
 def device_steps(
@@ -246,8 +272,12 @@ def update_steps(
     changes: list[Change],
     *,
     api_digest: str | None,
+    destroy_volumes: bool = False,
 ) -> list[Step]:
-    """The calls that bring an existing CT (and its firewall) to the configured state."""
+    """The calls that bring an existing CT (and its firewall) to the configured state.
+
+    ``destroy_volumes``: also destroy the disks of the mount points that are removed.
+    """
     touched = touched_options(changes)
     params, delete, resizes = _update_config(desired, current, slots, changes, touched)
 
@@ -262,6 +292,8 @@ def update_steps(
         steps.append(
             Step("PUT", f"nodes/{node}/lxc/{vmid}/resize", {"disk": disk, "size": size}, f"grow {disk} to {size}")
         )
+    if destroy_volumes:
+        steps.extend(destroy_steps(node, vmid, changes))
     steps.extend(
         device_steps(
             node,
@@ -306,21 +338,25 @@ def _update_config(
 
     for key, api in _SCALAR_PARAMS.items():
         if key in touched:
-            params[api] = api_value(desired[key])
+            if desired[key] in (None, ""):  # reset to the default: remove the option
+                delete.append(api)
+            else:
+                params[api] = api_value(desired[key])
     _set_or_delete(params, delete, "tags", ";".join(desired.get("tags", [])), "tags" in touched)
     if "environment" in touched:
         _set_or_delete(params, delete, "env", environment_string(desired["environment"]), True)
 
     for change in changes:
         block, _, key = change.path.partition(".")
-        if block == "cpu":
-            params[_CPU_PARAMS[key]] = change.after
-        elif block == "memory":
-            params[_MEMORY_PARAMS[key]] = change.after
+        if block in ("cpu", "memory"):
+            api = (_CPU_PARAMS if block == "cpu" else _MEMORY_PARAMS)[key]
+            _set_or_delete(params, delete, api, change.after, True, keep_zero=True)
     if "features" in touched:
-        params["features"] = features_string({**current.get("features", {}), **desired["features"]})
+        features = features_string({**current.get("features", {}), **desired["features"]})
+        _set_or_delete(params, delete, "features", features, True)
     if "startup" in touched:
-        params["startup"] = startup_string({**current.get("startup", {}), **desired["startup"]})
+        startup = startup_string({**current.get("startup", {}), **desired["startup"]})
+        _set_or_delete(params, delete, "startup", startup, True)
     for change in changes:
         if change.path.startswith("dns."):
             key = change.path.split(".")[1]
@@ -339,11 +375,17 @@ def space_separated(value: str | list[str]) -> str:
 
 
 def _set_or_delete(
-    params: dict[str, Any], delete: list[str], api: str, value: Any, wanted: bool
+    params: dict[str, Any],
+    delete: list[str],
+    api: str,
+    value: Any,
+    wanted: bool,
+    *,
+    keep_zero: bool = False,
 ) -> None:
     if not wanted:
         return
-    if value:
+    if value or (keep_zero and value == 0 and value is not None and not isinstance(value, bool)):
         params[api] = value
     else:
         delete.append(api)
@@ -476,14 +518,11 @@ def _option_steps(
     changed = {key: value for key, value in configured.items() if options is None or key in options}
     if not changed:
         return []
-    return [
-        Step(
-            "PUT",
-            f"{base}/options",
-            {key: api_value(value) for key, value in changed.items()},
-            "set the firewall options",
-        )
-    ]
+    params = {key: api_value(value) for key, value in changed.items() if value is not None}
+    unset = [key for key, value in changed.items() if value is None]
+    if unset:  # reset to the default: remove the option
+        params["delete"] = ",".join(unset)
+    return [Step("PUT", f"{base}/options", params, "set the firewall options")]
 
 
 def _alias_and_ipset_steps(

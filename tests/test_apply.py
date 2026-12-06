@@ -5,7 +5,7 @@ import pytest
 import requests
 from fake_pve import ALMA_CONF, FakeApi, FakeShell, alma_responses, alma_shell, forbidden
 from hcl_helpers import parse
-from plan_samples import build, drifted_responses, new_ct_responses
+from plan_samples import alma_config, build, drifted_responses, new_ct_responses
 from proxmoxer import ResourceException
 
 from proxmox.apply import ApplyError, StateChangedError, apply_plan
@@ -17,7 +17,7 @@ UPID = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzcreate:101:root@pam:"
 STATUS = f"nodes/pve/tasks/{UPID}/status"
 ALMA_HCL = (
     'hostname = "alma"\nostemplate = "local:vztmpl/almalinux-10-default_20250930_amd64.tar.xz"\n'
-    'rootfs {\n  storage = "ct"\n  size = "8G"\n}\n'
+    'rootfs {\n  storage = "ct"\n  size = "8G"\n  mount_options = ["discard", "lazytime", "noatime", "nosuid"]\n}\n'
 )
 
 
@@ -718,7 +718,7 @@ def test_a_raw_step_in_a_plan_that_never_needed_ssh_is_refused_without_a_login()
 def device_drift():
     """A plan whose only difference is a device, and the shell it was made against."""
     shell = alma_shell()
-    config = parse('vmid = 100\ndevices = ["/dev/net/tun", "/dev/fuse"]\nlxc {\n}\n')
+    config = alma_config() | {"devices": ["/dev/net/tun", "/dev/fuse"]}
     return build(alma_responses(), config, shell=shell)[0], shell
 
 
@@ -751,3 +751,180 @@ def test_devices_must_be_device_entries():
     not_a_list = replace(plan, steps=[Step("SSH", "nodes/pve/lxc/100/raw", {"devices": "/dev/fuse"}, "evil")])
     with pytest.raises(ApplyError, match="refusing step"):
         run(not_a_list, FakeApi(alma_responses()), shell=shell)
+
+
+# --- destroying the disk of a removed mount point ----------------------------------------
+
+DISK = "ct:subvol-100-disk-1"  # the disk of mount point /srv in the sample CT
+CONFIG_PATH = "nodes/pve/lxc/100/config"
+
+
+def removal_plan(destroy: bool = True):
+    """A plan that removes mount point /srv (CT 100's mp0) and, if asked, destroys its disk."""
+    config = {key: value for key, value in alma_config().items() if key != "mount_point"}
+    return build(alma_responses(), config, destroy=destroy)[0]
+
+
+def detaching_node():
+    """A node on which removing mp0 leaves its disk behind as unused0, as Proxmox does."""
+    responses = alma_responses()
+
+    def after_write(method, path, params):
+        config = responses[CONFIG_PATH]
+        if "mp0" in params.get("delete", "").split(","):
+            config["unused0"] = config.pop("mp0")
+        for key in params.get("delete", "").split(","):
+            if key.startswith("unused"):
+                config.pop(key, None)  # deleting an unused entry destroys its disk
+
+    return responses, FakeApi(responses, on_write=after_write)
+
+
+def test_the_disk_of_a_removed_mount_point_is_destroyed_by_name():
+    plan = removal_plan()
+    responses, api = detaching_node()
+
+    result, messages, _ = run(plan, api)
+
+    assert [(m, p, {k: v for k, v in params.items() if k != "digest"}) for m, p, params in api.writes] == [
+        ("PUT", CONFIG_PATH, {"delete": "mp0"}),
+        ("PUT", CONFIG_PATH, {"delete": "unused0"}),
+    ]
+    assert any(f"destroy the disk {DISK} of the removed mount point /srv" in message for message in messages)
+    assert "unused0" not in responses[CONFIG_PATH] and result.remaining == []
+
+
+def test_the_disk_stays_unused_without_the_request_to_destroy_it():
+    plan = removal_plan(destroy=False)
+    responses, api = detaching_node()
+
+    run(plan, api)
+
+    assert [params["delete"] for _, _, params in api.writes] == ["mp0"]
+    assert responses[CONFIG_PATH]["unused0"].startswith(DISK)
+
+
+def test_only_the_unused_entry_that_holds_that_very_disk_is_deleted():
+    plan = removal_plan()
+    responses, api = detaching_node()
+    responses[CONFIG_PATH]["unused0"] = "ct:subvol-100-disk-9"  # another leftover disk
+    responses[CONFIG_PATH]["unused1"] = "ct:subvol-100-disk-10"  # a name that merely starts alike
+
+    def after_write(method, path, params):
+        config = responses[CONFIG_PATH]
+        if "mp0" in params.get("delete", "").split(","):
+            config["unused2"] = config.pop("mp0")
+        for key in params.get("delete", "").split(","):
+            if key.startswith("unused"):
+                config.pop(key, None)
+
+    api.on_write = after_write
+
+    run(plan, api)
+
+    assert [params["delete"] for _, _, params in api.writes] == ["mp0", "unused2"]
+    assert responses[CONFIG_PATH]["unused0"] == "ct:subvol-100-disk-9"
+    assert responses[CONFIG_PATH]["unused1"] == "ct:subvol-100-disk-10"
+
+
+@pytest.mark.parametrize(
+    "setup",
+    [
+        lambda config: config.pop("mp0"),  # nothing holds the disk at all
+        lambda config: config.update(unused0="ct:subvol-100-disk-1", unused1="ct:subvol-100-disk-1"),  # two entries
+        lambda config: config.update(mp0="ct:subvol-100-disk-1,mp=/srv,size=1G"),  # still a mount point
+        lambda config: config.update(rootfs="ct:subvol-100-disk-1,size=8G"),  # still the root disk
+        lambda config: config.update(unused0="ct:subvol-100-disk-10"),  # a different disk
+    ],
+)
+def test_nothing_is_destroyed_unless_the_disk_is_exactly_one_unused_entry(setup):
+    plan = removal_plan()
+    responses = alma_responses()
+    api = FakeApi(responses, on_write=lambda *_: setup(responses[CONFIG_PATH]))
+
+    with pytest.raises(ApplyError, match="nothing was destroyed"):
+        run(plan, api)
+
+    assert [params["delete"] for _, _, params in api.writes] == ["mp0"]  # no destroy call
+
+
+def test_a_failing_destroy_call_stops_the_apply():
+    plan = removal_plan()
+    responses, api = detaching_node()
+    api.responses[CONFIG_PATH] = responses[CONFIG_PATH]
+
+    class Failing(FakeApi):
+        def request(self, method, path, params):
+            if method == "PUT" and params.get("delete") == "unused0":
+                raise ResourceException(500, "Internal Server Error", "volume is busy")
+            return super().request(method, path, params)
+
+    failing = Failing(responses, on_write=api.on_write)
+
+    with pytest.raises(ApplyError, match="volume is busy"):
+        run(plan, failing)
+
+
+def test_the_config_of_the_ct_cannot_be_read_before_destroying():
+    plan = removal_plan()
+    responses, _ = detaching_node()
+
+    class Unreadable(FakeApi):
+        def request(self, method, path, params):
+            if method == "GET" and path == CONFIG_PATH and any(m == "PUT" for m, *_ in self.requests):
+                raise forbidden("config")
+            return super().request(method, path, params)
+
+    api = Unreadable(responses, on_write=detaching_node()[1].on_write)
+
+    with pytest.raises(ApplyError, match="403 Forbidden"):
+        run(plan, api)
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [
+        (CONFIG_PATH, {"volume": "ct:subvol-101-disk-1"}),  # another CT's disk
+        (CONFIG_PATH, {"volume": "/srv/media"}),  # a host directory
+        (CONFIG_PATH, {"volume": DISK, "delete": "rootfs"}),  # more than the disk
+        (CONFIG_PATH, {}),
+        (CONFIG_PATH, {"volume": ["ct:subvol-100-disk-1"]}),
+        ("nodes/pve/lxc/101/config", {"volume": DISK}),  # another CT
+        ("nodes/pve/lxc/100/resize", {"volume": DISK}),
+    ],
+)
+def test_only_a_disk_of_this_ct_can_be_destroyed(path, params):
+    plan = replace(removal_plan(), steps=[Step("DESTROY", path, params, "evil")])
+    responses, api = detaching_node()
+
+    with pytest.raises(ApplyError, match="refusing to destroy"):
+        run(plan, api)
+
+    assert api.writes == []
+
+
+def test_force_plans_the_destruction_again():
+    plan = removal_plan()
+    responses, api = detaching_node()
+    responses[CONFIG_PATH]["memory"] = 1024  # the node changed since the plan
+
+    result, _, _ = run(plan, api, force=True)
+
+    assert result.replanned
+    assert [params["delete"] for _, _, params in api.writes][-1] == "unused0"
+
+
+def test_the_destroy_call_works_without_a_config_digest():
+    plan = removal_plan()
+    responses, api = detaching_node()
+    original = api.on_write
+
+    def after_write(method, path, params):
+        original(method, path, params)
+        responses[CONFIG_PATH].pop("digest", None)
+
+    api.on_write = after_write
+
+    run(plan, api)
+
+    assert api.writes[-1][2] == {"delete": "unused0"}

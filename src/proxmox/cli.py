@@ -80,6 +80,8 @@ def run_ct(args: argparse.Namespace) -> int:
         return run_apply_stored(args)
     if args.config_file is None:
         raise ConfigError("give a configuration file to plan, or --apply <plan file>")
+    if args.destroy_removed_disks and args.json:
+        raise ConfigError("--destroy-removed-disks has no meaning with --json")
     if args.force:
         raise ConfigError("--force only works together with --apply <plan file>")
     if args.apply is True and args.store is not None:
@@ -103,6 +105,7 @@ def run_ct(args: argparse.Namespace) -> int:
         config_path=str(args.config_file),
         config_sha256=sha256,
         confirm=confirmer(args.yes, on_stderr=args.store == STDIO),
+        destroy_volumes=args.destroy_removed_disks,
     )
     if args.apply is True:
         if not plan.ok:
@@ -137,6 +140,8 @@ def run_apply_stored(args: argparse.Namespace) -> int:
     if args.store is not None:
         raise ConfigError("--store cannot be combined with --apply")
 
+    if args.destroy_removed_disks:
+        raise ConfigError("--destroy-removed-disks belongs to planning; a stored plan carries it")
     plan = loads_plan_from_stdin() if args.apply == STDIO else read_plan(args.apply)
     pve_config = PveConfig.from_env()
     return apply_and_report(plan, pve_config, create_shell(pve_config), args)
@@ -256,6 +261,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ct_parser.add_argument(
         "--force", action="store_true", help="with --apply PLAN_FILE: apply even if the node has changed"
+    )
+    ct_parser.add_argument(
+        "--destroy-removed-disks",
+        action="store_true",
+        help=(
+            "also DESTROY the disk of every mount point that the configuration removes (without "
+            "this, Proxmox keeps it as an unused disk of the CT). Planning only: a stored plan "
+            "carries the decision."
+        ),
     )
     ct_parser.add_argument(
         "-y",

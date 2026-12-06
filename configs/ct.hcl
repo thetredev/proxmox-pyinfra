@@ -15,6 +15,19 @@
 ## config (tests/test_ct_reference.py), so the values shown here are all accepted.
 ##
 ## General rules
+##   * The file is the whole truth about an EXISTING CT: what it does not set is reset to the
+##     Proxmox default, or removed, when the CT has it set to something else (the plan shows
+##     each as a `~` or `-` change). That covers options (`description`, `tags`, ...), options
+##     left out of a block or item (`ip6` of a `network`), and whole blocks and items that are
+##     gone: networks, mount points, devices, firewall rules, aliases and IP sets, raw `lxc`
+##     rules. A removed mount point is detached by Proxmox, not destroyed: its disk stays as an
+##     unused disk (`unusedN`) of the CT. `proxmox ct <file> --destroy-removed-disks` also
+##     destroys it, and only that disk: it must be one that Proxmox allocated for this CT, and when
+##     applying, exactly one `unusedN` entry may hold it and nothing else may still use it.
+##     The data is gone for good, so read the plan first (it warns "DESTROYED"). Never reset: `hostname`, `ostype`, `architecture`, `unprivileged`,
+##     `template`, the rootfs/mount point volume itself, a network's `name`, `bridge`, `type`
+##     and `mac_address`. Removed devices and `lxc` rules are removed over SSH (see below).
+##     A file that only names the CT therefore removes almost everything from it.
 ##   * Nothing is required to parse a file. What is needed depends on the CT, and is checked when
 ##     planning: to find an existing CT, `vmid` or `hostname`; to CREATE one, `hostname` and a
 ##     `rootfs` with `storage` + `size` (or `volume`), likewise for every `mount_point` that is

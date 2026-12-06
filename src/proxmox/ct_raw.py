@@ -25,6 +25,9 @@ _OPTION_BY_RAW_KEY = {raw: option for option, raw in RAW_KEYS.items()}
 # the key of a step's params that holds the device entries ("<path>,deny-write=1,gid=100,...")
 DEVICES_KEY = "devices"
 _DEV_LINE = re.compile(r"(dev[0-9]+):\s*(.*?)\s*")
+_OWN_VOLUME = re.compile(
+    r"[A-Za-z][A-Za-z0-9._-]*:(?:[0-9]+/)?(?:subvol|vm|base)-(?P<vmid>[0-9]+)-disk-[0-9]+(?:\.[a-z0-9]+)?"
+)
 _DEVICE_ENTRY = re.compile(
     r"/dev/[A-Za-z0-9_.+/-]+(?:,(?:deny-write=[01]|gid=[0-9]+|uid=[0-9]+|mode=0[0-7]{3,4}))*"
 )
@@ -71,6 +74,15 @@ def raw_params(lxc: Mapping[str, Mapping[str, list[str]]]) -> dict[str, list[str
         for controller, body in lxc.items()
         for name, values in body.items()
     }
+
+
+def is_own_volume(volume: str, vmid: int | None) -> bool:
+    """True for a volume that Proxmox allocated for a CT (``ct:subvol-100-disk-1``, ...).
+
+    With ``vmid`` it must belong to that CT; a host path (a bind mount) never matches.
+    """
+    match = _OWN_VOLUME.fullmatch(volume)
+    return match is not None and (vmid is None or int(match["vmid"]) == vmid)
 
 
 def is_device_entry(entry: Any) -> bool:

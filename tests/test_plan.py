@@ -1,6 +1,7 @@
 import pytest
 from fake_pve import ALMA_CONF, FakeApi, FakeShell, alma_responses, alma_shell, forbidden
 from hcl_helpers import parse
+from samples import ALMALINUX_SAMPLE
 from plan_samples import alma_config, build, drifted_responses, new_ct_responses
 
 from proxmox.plan import PlanError
@@ -17,7 +18,8 @@ from proxmox.plan_model import (
     state_digest,
 )
 
-ALMA_HCL = 'hostname = "alma"\nrootfs {\n  storage = "ct"\n  size = "8G"\n}\n'
+FULL_ALMA = ALMALINUX_SAMPLE.read_text(encoding="utf-8")  # matches CT 100 exactly
+ALMA_HCL = 'hostname = "alma"\nrootfs {\n  storage = "ct"\n  size = "8G"\n  mount_options = ["discard", "lazytime", "noatime", "nosuid"]\n}\n'
 
 
 def guests(*items: tuple[int, str, str]) -> list[dict[str, object]]:
@@ -67,18 +69,39 @@ def test_ostemplate_is_ignored_for_an_existing_ct():
     assert all(change.path != "ostemplate" for change in plan.changes)
 
 
-def test_the_firewall_is_only_read_when_the_config_has_one():
-    config = parse(ALMA_HCL)
+def test_the_firewall_is_read_even_if_the_config_has_none():
+    """What the configuration leaves out is compared too, so rules the CT has would be removed."""
+    config = {key: value for key, value in alma_config().items() if key != "firewall"}
 
-    _, without = build(alma_responses(), config)
-    _, with_firewall = build(alma_responses())
+    plan, api = build(alma_responses(), config)
 
-    assert not any("firewall" in path for _, path, _ in without.requests)
-    assert any(path.endswith("firewall/rules") for _, path, _ in with_firewall.requests)
+    assert any(path.endswith("firewall/rules") for _, path, _ in api.requests)
+    assert [c.path for c in plan.changes if c.path.startswith("firewall.rule")] == [
+        f"firewall.rule[{i}]" for i in range(6)
+    ]
+
+
+def test_a_firewall_that_cannot_be_read_is_skipped_if_the_config_has_none():
+    config = {key: value for key, value in alma_config().items() if key != "firewall"}
+    responses = alma_responses()
+    responses["nodes/pve/lxc/100/firewall/options"] = forbidden("firewall")
+
+    plan, _ = build(responses, config)
+
+    assert not any(c.path.startswith("firewall") for c in plan.changes)
+    assert "firewall" not in plan.prior
+
+
+def test_a_firewall_that_cannot_be_read_is_an_error_if_the_config_has_one():
+    responses = alma_responses()
+    responses["nodes/pve/lxc/100/firewall/options"] = forbidden("firewall")
+
+    with pytest.raises(Exception, match="403 Forbidden"):
+        build(responses)
 
 
 def test_create_only_options_are_reported_as_ignored_for_an_existing_ct():
-    config = parse(ALMA_HCL + 'pool = "prod"\npassword = "secret"\nstart = true\nnode = "pve"\n')
+    config = parse(FULL_ALMA + 'pool = "prod"\npassword = "secret"\nstart = true\nnode = "pve"\n')
 
     plan, _ = build(alma_responses(), config)
 
@@ -213,7 +236,7 @@ def never(_guest):
 
 
 def test_a_vmid_names_the_ct_without_asking():
-    config = parse(ALMA_HCL + "vmid = 100\n")
+    config = parse(FULL_ALMA + "vmid = 100\n")
 
     plan, _ = build(alma_responses(), config, confirm=never)
 
@@ -409,13 +432,15 @@ def test_a_device_change_of_an_existing_ct_needs_an_ssh_login():
 
 
 def test_an_existing_ct_whose_devices_match_needs_no_ssh_login():
-    plan = plan_without_ssh(alma_responses(), parse('vmid = 100\ndevices = ["/dev/net/tun"]\n'))
+    config = {key: value for key, value in alma_config().items() if key != "lxc"}
+
+    plan = plan_without_ssh(alma_responses(), config)
 
     assert plan.action == ACTION_NONE and all(check.subject != "lxc" for check in plan.checks)
 
 
 def test_a_device_change_is_planned_as_an_ssh_step_and_the_login_is_checked():
-    config = parse('vmid = 100\ndevices = ["/dev/net/tun", "/dev/fuse"]\n')
+    config = alma_config() | {"devices": ["/dev/net/tun", "/dev/fuse"]}
 
     plan, _ = build(alma_responses(), config)
 
@@ -467,14 +492,28 @@ def test_an_lxc_block_without_options_needs_no_ssh_login():
         assert [step.method for step in plan.steps] == ["POST"]
 
 
-def test_a_config_without_an_lxc_block_never_uses_ssh():
+def test_a_config_without_an_lxc_block_removes_the_raw_rules_the_ct_has():
     shell = alma_shell()
     config = {key: value for key, value in alma_config().items() if key != "lxc"}
 
     plan, _ = build(alma_responses(), config, shell=shell)
 
-    assert plan.action == ACTION_NONE
-    assert shell.reads == [] and all(check.subject != "lxc" for check in plan.checks)
+    assert [(c.path, c.op) for c in plan.changes] == [
+        ("lxc.cgroup2.devices_allow", OP_REMOVE),
+        ("lxc.cgroup2.devices_deny", OP_REMOVE),
+    ]
+    assert [(s.method, s.params) for s in plan.steps] == [
+        ("SSH", {"lxc.cgroup2.devices.allow": [], "lxc.cgroup2.devices.deny": []})
+    ]
+    assert any(check.subject == "lxc" and check.status == "ok" for check in plan.checks)
+
+
+def test_without_an_ssh_login_an_omitted_lxc_block_is_left_alone():
+    config = {key: value for key, value in alma_config().items() if key != "lxc"}
+
+    plan = plan_without_ssh(alma_responses(), config)
+
+    assert plan.action == ACTION_NONE and all(check.subject != "lxc" for check in plan.checks)
 
 
 def test_a_node_that_cannot_be_reached_over_ssh_fails_the_plan():
@@ -491,21 +530,26 @@ def test_a_node_that_cannot_be_reached_over_ssh_fails_the_plan():
 # --- what is required depends on whether the CT exists ----------------------------------
 
 
-def test_an_existing_ct_is_found_by_its_id_alone_and_needs_nothing_else():
-    plan, _ = build(alma_responses(), parse("vmid = 100\n"))
+def test_an_existing_ct_is_found_by_its_id_alone_and_everything_else_is_reset():
+    plan, _ = build(alma_responses(), parse("vmid = 100\n"), shell=alma_shell())
 
-    assert plan.action == ACTION_NONE and plan.changes == [] and plan.steps == []
     assert (plan.hostname, plan.vmid, plan.node) == ("alma", 100, "pve")
+    assert plan.action == ACTION_UPDATE and plan.ok
+    removed = {c.path for c in plan.changes if c.op == OP_REMOVE}
+    assert {"network[net0]", "network[net1]", "mount_point[/srv]", "device[/dev/net/tun]"} <= removed
+    assert {"firewall.rule[0]", "lxc.cgroup2.devices_allow"} <= removed
 
 
 def test_an_existing_ct_is_found_by_its_hostname_alone():
     plan, _ = build(alma_responses(), parse('hostname = "alma"\n'))
 
-    assert plan.action == ACTION_NONE and plan.vmid == 100
+    assert plan.vmid == 100 and plan.action == ACTION_UPDATE
 
 
 def test_an_existing_ct_does_not_need_a_complete_rootfs():
-    plan, _ = build(alma_responses(), parse("vmid = 100\nrootfs {\n  quota = true\n}\n"))
+    config = alma_config() | {"rootfs": [{"quota": True, "mount_options": ["discard", "lazytime", "noatime", "nosuid"]}]}
+
+    plan, _ = build(alma_responses(), config)
 
     assert [(c.path, c.op) for c in plan.changes] == [("rootfs.quota", OP_CHANGE)]
     assert plan.ok and plan.steps[0].params["rootfs"].startswith("ct:subvol-100-disk-0")
@@ -552,8 +596,98 @@ def test_a_mount_point_added_to_an_existing_ct_needs_a_volume():
 
 
 def test_a_mount_point_added_with_a_volume_is_fine_and_an_existing_one_needs_nothing_more():
-    added = parse('vmid = 100\nmount_point "/data" {\n  volume = "/srv/data"\n}\n')
-    existing = parse('vmid = 100\nmount_point "/srv" {\n  quota = true\n}\n')
+    base = alma_config()
+    added = base | {"mount_point": [*base["mount_point"], {"/data": {"volume": "/srv/data"}}]}
+    (srv,) = base["mount_point"][0].values()
+    existing = base | {"mount_point": [{"/srv": {**srv, "quota": True}}]}
 
-    assert any(c.path == "mount_point[/data]" for c in build(alma_responses(), added)[0].changes)
+    assert [c.path for c in build(alma_responses(), added)[0].changes] == ["mount_point[/data]"]
     assert [c.path for c in build(alma_responses(), existing)[0].changes] == ["mount_point[/srv].quota"]
+
+
+def test_removing_a_mount_point_from_the_config_removes_it_from_the_ct():
+    config = alma_config() | {"mount_point": []}
+    del config["mount_point"]
+
+    plan, _ = build(alma_responses(), config)
+
+    assert [(c.path, c.op) for c in plan.changes] == [("mount_point[/srv]", OP_REMOVE)]
+    (step,) = plan.steps
+    assert step.params["delete"] == "mp0"
+
+
+# --- what a block leaves out is the default ---------------------------------------------
+
+
+def test_removing_ip6_from_a_network_resets_it_on_the_ct():
+    config = alma_config()
+    config["network"] = [
+        {"net0": {key: value for key, value in config["network"][0]["net0"].items() if key not in ("ip6", "gateway6")}},
+        config["network"][1],
+    ]
+
+    plan, _ = build(alma_responses(), config)
+
+    assert [(c.path, c.op) for c in plan.changes] == [
+        ("network[net0].ip6", OP_REMOVE),
+        ("network[net0].gateway6", OP_REMOVE),
+    ]
+    (step,) = [s for s in plan.steps if s.path.endswith("/config")]
+    assert step.params["net0"] == "name=eth0,bridge=vmbr0,firewall=1,hwaddr=BC:24:11:BB:F1:46,type=veth"
+    assert plan.desired["networks"]["net0"].get("ip6") is None and "ip6" not in plan.desired["networks"]["net0"]
+
+
+def test_options_removed_from_the_file_are_reset_on_the_ct():
+    config = {key: value for key, value in alma_config().items() if key not in ("description", "start_on_boot")}
+
+    plan, _ = build(alma_responses(), config)
+
+    assert [(c.path, c.op) for c in plan.changes] == [("description", OP_CHANGE), ("start_on_boot", OP_CHANGE)]
+    (step,) = plan.steps
+    assert step.params["onboot"] == 0 and step.params["delete"] == "description"
+
+
+def test_removed_devices_need_the_ssh_login_because_they_are_removed_over_ssh():
+    config = {key: value for key, value in alma_config().items() if key != "devices"}
+
+    with pytest.raises(PlanError, match="devices, which only root@pam may set"):
+        plan_without_ssh(alma_responses(), config)
+
+    plan, _ = build(alma_responses(), config)
+    assert [(c.path, c.op) for c in plan.changes] == [("device[/dev/net/tun]", OP_REMOVE)]
+    assert [(s.method, s.params) for s in plan.steps] == [("SSH", {"devices": []})]
+
+
+# --- the disk of a removed mount point -------------------------------------------------
+
+
+def without_mount_point():
+    return {key: value for key, value in alma_config().items() if key != "mount_point"}
+
+
+def test_a_removed_mount_point_says_that_its_disk_stays():
+    plan, _ = build(alma_responses(), without_mount_point())
+
+    assert [s.method for s in plan.steps] == ["PUT"]
+    assert plan.warnings[-1] == (
+        "mount_point[/srv]: the disk ct:subvol-100-disk-1 stays as an unused disk of the CT "
+        "(--destroy-removed-disks destroys it)"
+    )
+
+
+def test_a_removed_mount_point_can_have_its_disk_destroyed():
+    plan, _ = build(alma_responses(), without_mount_point(), destroy=True)
+
+    assert [s.method for s in plan.steps] == ["PUT", "DESTROY"]
+    assert plan.steps[1].params == {"volume": "ct:subvol-100-disk-1"}
+    assert plan.warnings[-1] == "mount_point[/srv]: the disk ct:subvol-100-disk-1 will be DESTROYED, its data is gone"
+
+
+def test_nothing_is_destroyed_for_a_mount_point_that_stays_or_is_a_bind_mount():
+    plan, _ = build(alma_responses(), alma_config(), destroy=True)
+    assert plan.steps == [] and plan.warnings == [w for w in plan.warnings if "mount_point" not in w]
+
+    responses = alma_responses()
+    responses["nodes/pve/lxc/100/config"]["mp1"] = "/srv/media,mp=/mnt/media"
+    plan, _ = build(responses, alma_config(), destroy=True)
+    assert [s.method for s in plan.steps] == ["PUT"] and not any("DESTROY" in w for w in plan.warnings)

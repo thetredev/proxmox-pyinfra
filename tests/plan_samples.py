@@ -27,6 +27,7 @@ def build(
     *,
     confirm: Callable[[Guest], bool] | None = None,
     shell: FakeShell | None = None,
+    destroy: bool = False,
 ) -> tuple[Plan, FakeApi]:
     """Plan ``config`` (default: the almalinux sample) against a fake node (and its SSH shell)."""
     api = FakeApi(dict(responses))
@@ -37,6 +38,7 @@ def build(
         config_sha256="sha256-of-the-file",
         confirm=confirm or (lambda guest: True),
         now=NOW,
+        destroy_volumes=destroy,
     )
     return plan, api
 

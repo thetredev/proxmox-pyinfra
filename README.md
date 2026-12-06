@@ -10,6 +10,17 @@ See [tests/ct/minimal.hcl](tests/ct/minimal.hcl) for a minimal example.
 
 See [configs/ct.hcl](configs/ct.hcl) for documentation of all avalable options. Read this one carefully.
 
+## What the configuration removes
+
+For a CT that already exists, the HCL2 file is the whole truth: whatever it does not set is reset to
+the Proxmox default (or removed) if the CT has it set to something else. That includes options,
+options left out of a block (`ip6` of a `network`), and whole networks, mount points, devices,
+firewall rules, aliases, IP sets and raw `lxc` rules. A removed mount point is detached, not
+destroyed: its disk stays as an unused disk of the CT. Add `--destroy-removed-disks` when planning
+to destroy that disk too (only that exact disk, and only after Proxmox has detached it; the data is
+gone for good). The plan lists each as a change, so read it before applying. See `configs/ct.hcl` for
+what is never reset.
+
 ## Configuration
 
 The PVE API login is read from the environment or from a `.env` file in the working directory

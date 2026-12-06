@@ -120,6 +120,75 @@ _FIREWALL_DEFAULTS: dict[str, Any] = {
     "log_level_out": "nolog",
 }
 
+# What an option that the configuration leaves out is set back to on an existing CT: the value
+# Proxmox assumes, or None when the option is simply removed. Left alone are what cannot change
+# after creation or says which CT is meant (hostname, ostype, architecture, unprivileged,
+# template, the volume itself, a network's name, bridge, type and MAC address).
+_RESET_SCALARS: dict[str, Any] = {
+    "description": "",
+    "tags": [],
+    "start_on_boot": False,
+    "protection": False,
+    "debug": False,
+    "console": True,
+    "console_mode": "tty",
+    "tty": 2,
+    "entrypoint": None,
+    "environment": {},
+    "hookscript": None,
+    "timezone": None,
+}
+_RESET_BLOCKS: dict[str, dict[str, Any]] = {
+    "features": {
+        "force_rw_sys": False,
+        "fuse": False,
+        "keyctl": False,
+        "mknod": False,
+        "nesting": False,
+        "mount": [],
+    },
+    "cpu": {"cores": None, "limit": 0, "units": None},
+    "memory": {"dedicated": 512, "swap": 512},
+    "startup": {"order": None, "up": None, "down": None},
+    "dns": {"domain": None, "servers": None},
+}
+_RESET_VOLUME: dict[str, Any] = {
+    "acl": None,
+    "idmap": None,
+    "mount_options": None,
+    "quota": False,
+    "replicate": True,
+    "read_only": False,
+    "shared": False,
+}
+_RESET_MOUNT_POINT = {**_RESET_VOLUME, "backup": False, "keepattrs": False}
+_RESET_NETWORK: dict[str, Any] = {
+    "firewall": False,
+    "link_down": False,
+    "host_managed": False,
+    "mtu": None,
+    "ip": None,
+    "gateway": None,
+    "ip6": None,
+    "gateway6": None,
+    "vlan_tag": None,
+    "trunks": None,
+    "rate_limit": None,
+}
+_RESET_DEVICE: dict[str, Any] = {"deny_write": False, "gid": None, "mode": None, "uid": None}
+_RESET_FIREWALL: dict[str, Any] = {
+    "enable": False,
+    "radv": False,
+    "dhcp": False,
+    "ipfilter": False,
+    "macfilter": True,
+    "ndp": True,
+    "log_level_in": "nolog",
+    "log_level_out": "nolog",
+    "policy_in": None,
+    "policy_out": None,
+}
+
 _VOLUME_FLAGS = ("acl", "quota", "replicate", "read_only", "shared", "backup", "keepattrs")
 _NETWORK_FLAGS = ("firewall", "link_down", "host_managed")
 _IP_KEYWORDS = frozenset({"dhcp", "manual", "auto"})
@@ -634,6 +703,69 @@ def _compare_collection(
     for label, item in current.items():
         if label not in desired:
             changes.append(Change(f"{name}[{label}]", OP_REMOVE, dict(item), None))
+
+
+def _reset(wanted: dict[str, Any], live: Mapping[str, Any], resets: Mapping[str, Any]) -> None:
+    """Add to ``wanted`` the options it leaves out but the live CT has set to something else."""
+    for key, default in resets.items():
+        if key in wanted or key not in live:
+            continue
+        value = live[key]
+        if value is None or (default is not None and _same(default, value)):
+            continue
+        wanted[key] = copy.deepcopy(default)
+
+
+def complete_with_defaults(desired: Mapping[str, Any], current: Mapping[str, Any]) -> dict[str, Any]:
+    """The configuration of an existing CT with everything it leaves out made explicit.
+
+    The configuration is the whole truth about the CT: what it does not set is reset to the
+    default, or removed, if the live CT has it set to something else (see ``_RESET_*`` for what
+    cannot be reset). That holds for options, for the options of a block or item that is there,
+    and for what is left out altogether: a block, or every network, mount point, device, firewall
+    rule, alias, IP set and raw LXC rule. A removed mount point is detached by Proxmox, not
+    destroyed. Only what ``current`` contains can be reset, so it must have been read.
+    """
+    out = copy.deepcopy(dict(desired))
+    _reset(out, current, _RESET_SCALARS)
+    for block, resets in _RESET_BLOCKS.items():
+        wanted = out.get(block, {})
+        _reset(wanted, current.get(block, {}), resets)
+        if wanted:
+            out[block] = wanted
+    rootfs = out.get("rootfs", {})
+    _reset(rootfs, current.get("rootfs", {}), _RESET_VOLUME)
+    if rootfs:
+        out["rootfs"] = rootfs
+
+    for key, resets in (
+        ("mount_points", _RESET_MOUNT_POINT),
+        ("networks", _RESET_NETWORK),
+        ("devices", _RESET_DEVICE),
+    ):
+        if key not in out and current.get(key):
+            out[key] = {}  # none are wanted: all are removed
+        for label, body in out.get(key, {}).items():
+            _reset(body, current.get(key, {}).get(label, {}), resets)
+
+    live_firewall = current.get("firewall")
+    if live_firewall is not None:
+        firewall = out.get("firewall", {})
+        options = firewall.get("options", {})
+        _reset(options, live_firewall.get("options", {}), _RESET_FIREWALL)
+        if options:
+            firewall["options"] = options
+        for key, empty in (("rules", []), ("aliases", {}), ("ipsets", {})):
+            if key not in firewall and live_firewall.get(key):
+                firewall[key] = empty
+        if firewall:
+            out["firewall"] = firewall
+
+    for controller, live in current.get("lxc", {}).items():
+        if live:
+            body = out.setdefault("lxc", {}).setdefault(controller, {})
+            _reset(body, live, {name: [] for name in live})
+    return out
 
 
 def diff_config(
