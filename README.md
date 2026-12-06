@@ -1,6 +1,6 @@
-# proxmox - CLI tool to configure Proxmox CTs and VMs
+# proxmox-pyinfra - CLI tool to configure Proxmox CTs and VMs
 
-... using [pyinfra](https://github.com/pyinfra-dev/pyinfra) and [proxmoxer](https://github.com/proxmoxer/proxmoxer).
+... using [proxmoxer](https://github.com/proxmoxer/proxmoxer) and [pyinfra](https://github.com/pyinfra-dev/pyinfra).
 
 Think of [Terraform](https://developer.hashicorp.com/terraform), but specific to Proxmox. Written in Python, of course.
 
