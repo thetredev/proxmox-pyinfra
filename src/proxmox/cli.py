@@ -20,7 +20,7 @@ from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import Confirm, PlanError, build_plan, plan_desired
 from proxmox.plan_model import Plan
 from proxmox.plan_render import describe_change, headline, render_plan, summary
-from proxmox.planfile import PlanFileError, read_plan, write_plan
+from proxmox.planfile import PlanFileError, dumps, loads, read_plan, write_plan
 from proxmox.pve import create_client, get_version
 from proxmox.ssh import NodeShell, ShellError, create_shell
 
@@ -32,8 +32,12 @@ def print_version(_args: argparse.Namespace) -> int:
     return 0
 
 
-def confirmer(assume_yes: bool) -> Confirm:
-    """Ask whether an existing CT is the one meant (or answer yes without asking)."""
+def confirmer(assume_yes: bool, *, on_stderr: bool = False) -> Confirm:
+    """Ask whether an existing CT is the one meant (or answer yes without asking).
+
+    ``on_stderr`` keeps standard output free (it carries a plan with ``--store -``).
+    """
+    stream = sys.stderr if on_stderr else sys.stdout
 
     def confirm(guest: Guest) -> bool:
         question = (
@@ -41,31 +45,45 @@ def confirmer(assume_yes: bool) -> Confirm:
             f"(node {guest.node}). Is this the CT you mean?"
         )
         if assume_yes:
-            print(f"{question} yes (--yes)")
+            print(f"{question} yes (--yes)", file=stream)
             return True
         if not sys.stdin.isatty():
             raise PlanError(
                 f"{question} Cannot ask here; pass --yes to confirm, or set vmid in the "
                 f"configuration"
             )
-        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+        prompt = f"{question} [y/N] "
+        if on_stderr:
+            print(prompt, end="", file=stream, flush=True)
+            prompt = ""
+        return input(prompt).strip().lower() in ("y", "yes")
 
     return confirm
 
 
-def use_color() -> bool:
+def use_color(stream: Any = None) -> bool:
     """Colour the output on a terminal, unless NO_COLOR is set (https://no-color.org)."""
-    return sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    stream = sys.stdout if stream is None else stream
+    return stream.isatty() and not os.environ.get("NO_COLOR")
+
+
+STDIO = Path("-")  # as a --store or --apply value: standard output / standard input (binary)
 
 
 def run_ct(args: argparse.Namespace) -> int:
-    """Plan a container (the default), optionally store the plan, or apply a stored plan."""
-    if args.apply is not None:
-        return run_apply(args)
+    """Plan a container (the default), optionally store the plan, or apply it.
+
+    ``--apply`` without a value plans and applies in one go, with nothing written to disk, like
+    ``--store -`` piped into ``--apply -``. ``--apply <plan file>`` applies a stored plan.
+    """
+    if args.apply is not None and args.apply is not True:
+        return run_apply_stored(args)
     if args.config_file is None:
         raise ConfigError("give a configuration file to plan, or --apply <plan file>")
     if args.force:
-        raise ConfigError("--force only works together with --apply")
+        raise ConfigError("--force only works together with --apply <plan file>")
+    if args.apply is True and args.store is not None:
+        raise ConfigError("--store cannot be combined with --apply")
 
     if not args.config_file.exists():
         raise ConfigError(f"cannot read config file {args.config_file.as_posix()}: not found")
@@ -84,33 +102,54 @@ def run_ct(args: argparse.Namespace) -> int:
         reader,
         config_path=str(args.config_file),
         config_sha256=sha256,
-        confirm=confirmer(args.yes),
+        confirm=confirmer(args.yes, on_stderr=args.store == STDIO),
     )
+    if args.apply is True:
+        if not plan.ok:
+            print(render_plan(plan, color=use_color()))
+            print("error: not applying a plan that cannot be applied", file=sys.stderr)
+            return 1
+        return apply_and_report(plan, pve_config, reader.shell, args)
     if args.store is None:
         print(render_plan(plan, color=use_color()))
         return 0 if plan.ok else 1
 
     # --store: save the plan instead of printing the diff; show the diff only if it cannot be saved
+    to_stdout = args.store == STDIO
+    messages = sys.stderr if to_stdout else sys.stdout  # stdout carries the plan itself
     if not plan.ok:
-        print(render_plan(plan, color=use_color()))
+        print(render_plan(plan, color=use_color(messages)), file=messages)
         print(f"error: not storing a plan that cannot be applied: {args.store}", file=sys.stderr)
         return 1
-    write_plan(plan, args.store)
-    print(f"{headline(plan)}\n{summary(plan)}\nPlan saved to {args.store}")
+    if to_stdout:
+        sys.stdout.buffer.write(dumps(plan))
+        sys.stdout.buffer.flush()
+    else:
+        write_plan(plan, args.store)
+    print(f"{headline(plan)}\n{summary(plan)}\nPlan saved to {args.store}", file=messages)
     return 0
 
 
-def run_apply(args: argparse.Namespace) -> int:
-    """Apply a stored plan, unless the node changed since it was made (or with --force)."""
+def run_apply_stored(args: argparse.Namespace) -> int:
+    """Apply a stored plan (``-``: from standard input), unless the node changed since."""
     if args.config_file is not None:
         raise ConfigError("--apply takes a plan file, not a configuration file")
     if args.store is not None:
         raise ConfigError("--store cannot be combined with --apply")
 
-    plan = read_plan(args.apply)
+    plan = loads_plan_from_stdin() if args.apply == STDIO else read_plan(args.apply)
     pve_config = PveConfig.from_env()
+    return apply_and_report(plan, pve_config, create_shell(pve_config), args)
+
+
+def loads_plan_from_stdin() -> Plan:
+    return loads(sys.stdin.buffer.read())
+
+
+def apply_and_report(
+    plan: Plan, pve_config: PveConfig, shell: NodeShell | None, args: argparse.Namespace
+) -> int:
     client = create_client(pve_config)
-    shell = create_shell(pve_config)
     result = apply_plan(
         plan,
         client,
@@ -201,16 +240,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--store",
         type=Path,
         metavar="PLAN_FILE",
-        help="also save the plan to a (binary) file that --apply can use",
+        help="save the plan to a (binary) file that --apply can use instead of printing it; '-' writes it to standard output",
     )
     ct_parser.add_argument(
         "--apply",
+        nargs="?",
+        const=True,
         type=Path,
         metavar="PLAN_FILE",
-        help="apply a stored plan, unless the node changed since the plan was made",
+        help=(
+            "with CONFIG_FILE: plan and apply right away, without writing a plan file (like "
+            "--store - piped into --apply -). With PLAN_FILE ('-': standard input): apply a "
+            "stored plan, unless the node changed since the plan was made"
+        ),
     )
     ct_parser.add_argument(
-        "--force", action="store_true", help="with --apply: apply even if the node has changed"
+        "--force", action="store_true", help="with --apply PLAN_FILE: apply even if the node has changed"
     )
     ct_parser.add_argument(
         "-y",

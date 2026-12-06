@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from samples import ALMALINUX_SAMPLE
 
 from proxmox import cli
 from proxmox.plan_model import ACTION_NONE, ACTION_UPDATE, Change
-from proxmox.planfile import read_plan
+from proxmox.planfile import loads, read_plan
 from proxmox.ssh import ShellError
 
 CONFIG = str(ALMALINUX_SAMPLE)
@@ -639,3 +640,138 @@ def _apply_with_leftovers(real):
 
 
 _FAKE_LEFTOVER = [Change("memory.dedicated", "change", 256, 512)]
+
+
+# --- applying on the fly (no plan file) ------------------------------------------------
+
+
+def test_apply_without_a_plan_file_plans_and_applies_in_one_go(pve, tmp_path, capsys):
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, alma_responses))
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Applying 6 step(s) to CT 100 on node pve:" in out
+    assert "Applied 6 step(s). CT 100 now matches the configuration." in out
+    assert [method for method, _, _ in api.writes] == ["PUT"] * 4 + ["POST"] * 2
+    assert list(tmp_path.iterdir()) == []  # nothing was written to disk
+
+
+def test_apply_on_the_fly_writes_raw_options_over_ssh(pve, capsys):
+    shell = FakeShell({("pve", 100): DRIFTED_CONF})
+    pve(alma_responses(), shell=shell)
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+
+    assert len(shell.writes) == 1 and "c 10:200 rwm" in shell.writes[0][2]
+
+
+def test_apply_on_the_fly_of_a_matching_ct_does_nothing(pve, capsys):
+    api = pve(alma_responses())
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+
+    assert "Nothing to apply" in capsys.readouterr().out
+    assert api.writes == []
+
+
+def test_apply_on_the_fly_refuses_a_plan_that_cannot_be_applied(pve, capsys):
+    responses = new_ct_responses()
+    responses["nodes/pve/storage/local/content"] = []
+    api = pve(responses)
+
+    assert cli.main(["ct", CONFIG, "--apply"]) == 1
+
+    captured = capsys.readouterr()
+    assert "[FAILED] ostemplate:" in captured.out
+    assert "not applying a plan that cannot be applied" in captured.err
+    assert api.writes == []
+
+
+def test_apply_on_the_fly_cannot_be_combined_with_store_or_force(pve, tmp_path, capsys):
+    pve(alma_responses())
+
+    assert cli.main(["ct", CONFIG, "--apply", "--store", str(tmp_path / "p.bin")]) == 1
+    assert "--store cannot be combined with --apply" in capsys.readouterr().err
+    assert cli.main(["ct", CONFIG, "--apply", "--force"]) == 1
+    assert "--force only works together with --apply <plan file>" in capsys.readouterr().err
+
+
+def test_apply_needs_a_configuration_or_a_plan_file(pve, capsys):
+    pve(alma_responses())
+
+    assert cli.main(["ct", "--apply"]) == 1
+
+    assert "give a configuration file to plan" in capsys.readouterr().err
+
+
+# --- standard input and output ---------------------------------------------------------
+
+
+def test_store_dash_writes_the_plan_to_standard_output(pve, capsysbinary):
+    pve(drifted_responses())
+
+    assert cli.main(["ct", CONFIG, "--yes", "--store", "-"]) == 0
+
+    captured = capsysbinary.readouterr()
+    plan = loads(captured.out)  # stdout is the plan and nothing else
+    assert plan.action == ACTION_UPDATE and len(plan.steps) == 6
+    assert b"Plan saved to -" in captured.err and b"11 change(s)" in captured.err
+
+
+def test_a_plan_that_cannot_be_stored_is_shown_on_standard_error(pve, capsysbinary):
+    responses = new_ct_responses()
+    responses["nodes/pve/storage/local/content"] = []
+    pve(responses)
+
+    assert cli.main(["ct", CONFIG, "--store", "-"]) == 1
+
+    captured = capsysbinary.readouterr()
+    assert captured.out == b""
+    assert b"[FAILED] ostemplate:" in captured.err and b"not storing a plan" in captured.err
+
+
+def test_apply_dash_reads_the_plan_from_standard_input(pve, tmp_path, monkeypatch, capsys):
+    pve(drifted_responses())
+    path = tmp_path / "plan.bin"
+    cli.main(["ct", CONFIG, "--yes", "--store", str(path)])
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, alma_responses))
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(path.read_bytes())))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "--apply", "-"]) == 0
+
+    assert "Applied 6 step(s). CT 100 now matches the configuration." in capsys.readouterr().out
+    assert len(api.writes) == 6
+
+
+def test_apply_dash_rejects_input_that_is_not_a_plan(pve, monkeypatch, capsys):
+    pve(alma_responses())
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"hello")))
+
+    assert cli.main(["ct", "--apply", "-"]) == 1
+
+    assert "not a plan file" in capsys.readouterr().err
+
+
+def test_use_color_looks_at_the_given_stream(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
+
+    assert cli.use_color(SimpleNamespace(isatty=lambda: True)) is True
+    assert cli.use_color(SimpleNamespace(isatty=lambda: False)) is False
+
+
+def test_the_question_goes_to_standard_error_when_standard_output_carries_the_plan(
+    pve, monkeypatch, capsysbinary
+):
+    pve(alma_responses())
+    interactive(monkeypatch, "y", questions := [])
+
+    assert cli.main(["ct", CONFIG, "--store", "-"]) == 0
+
+    captured = capsysbinary.readouterr()
+    assert questions == [""]  # the prompt text was written to stderr instead
+    assert b"Is this the CT you mean? [y/N] " in captured.err
+    assert loads(captured.out).action == ACTION_NONE
