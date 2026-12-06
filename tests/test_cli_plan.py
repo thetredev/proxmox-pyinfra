@@ -1104,7 +1104,7 @@ def test_a_stored_plan_checks_the_infra_dir_first_too(pve, tmp_path, capsys):
 def test_boot_and_configure_need_apply(capsys, option):
     assert cli.main(["ct", CONFIG, *option]) == 1
 
-    assert "--boot, --bootstrap and --configure only work together with --apply" in capsys.readouterr().err
+    assert "--boot, --bootstrap, --bootstrap-internet and --configure only work together with --apply" in capsys.readouterr().err
 
 
 def test_boot_and_configure_do_not_go_with_json(capsys):
@@ -1306,3 +1306,129 @@ def test_a_ct_that_vanished_cannot_be_bootstrapped():
     args = SimpleNamespace(bootstrap=True)
     with pytest.raises(cli.ApplyError, match="cannot bootstrap CT 100: it does not exist"):
         cli.run_bootstrap(plan, FakeApi({"cluster/resources": []}), None, 100, args)
+
+
+# --- bootstrap: internet check ------------------------------------------------------------
+
+INTERNET_BLOCK = """
+bootstrap {
+  internet {
+    check   = true
+    host    = "example.org"
+    timeout = 0
+  }
+  booted = ["echo booted"]
+}
+"""
+
+
+class OfflineShell(BootstrapShell):
+    """Like BootstrapShell, but `ping` (run as `timeout 30 pct exec ... ping`) fails."""
+
+    def run(self, command):
+        if command[0] == "timeout":
+            self.commands.append(command)
+            return "", "ping: connect: Network is unreachable\n", 2
+        return super().run(command)
+
+
+def pings(shell):
+    return [c for c in shell.commands if c[0] == "timeout"]
+
+
+def test_the_bootstrap_does_not_check_the_internet_by_default(pve, tmp_path):
+    shell = BootstrapShell()
+    creating_node(pve, shell)
+    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--apply"]) == 0
+    assert pings(shell) == []
+
+
+def test_the_internet_block_makes_the_ct_ping_before_the_booted_scripts(pve, tmp_path, capsys):
+    shell = BootstrapShell()
+    creating_node(pve, shell)
+
+    assert cli.main(["ct", bootstrap_config(tmp_path, INTERNET_BLOCK), "--yes", "--apply"]) == 0
+
+    (ping,) = pings(shell)
+    assert ping[-4:] == ["ping", "-c", "3", "example.org"]
+    assert shell.commands.index(ping) < shell.commands.index(shell.commands[-1])
+    assert shell.commands[-1][-1] == "echo booted"
+    assert "CT 101 - alma can reach example.org" in capsys.readouterr().out
+
+
+def test_no_bootstrap_internet_overrules_the_block(pve, tmp_path):
+    shell = BootstrapShell()
+    creating_node(pve, shell)
+    config = bootstrap_config(tmp_path, INTERNET_BLOCK)
+    assert cli.main(["ct", config, "--yes", "--apply", "--no-bootstrap-internet"]) == 0
+    assert pings(shell) == []
+
+
+def test_bootstrap_internet_and_ping_overrule_a_block_without_a_check(pve, tmp_path):
+    shell = BootstrapShell()
+    creating_node(pve, shell)
+    argv = ["ct", bootstrap_config(tmp_path), "--yes", "--apply", "--bootstrap-internet", "--ping", "example.net"]
+    assert cli.main(argv) == 0
+    assert pings(shell)[0][-1] == "example.net"
+
+
+def test_yes_runs_the_booted_scripts_without_internet(pve, tmp_path, capsys):
+    shell = OfflineShell()
+    creating_node(pve, shell)
+
+    assert cli.main(["ct", bootstrap_config(tmp_path, INTERNET_BLOCK), "--yes", "--apply"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Network is unreachable" in out
+    assert "Run the booted scripts anyway, without internet access? yes (--yes)" in out
+    assert shell.commands[-1][-1] == "echo booted"
+
+
+def test_an_offline_ct_asks_and_the_answer_decides(pve, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    answers = iter(["", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    config = bootstrap_config(tmp_path, INTERNET_BLOCK)
+
+    shell = OfflineShell()
+    creating_node(pve, shell)
+    assert cli.main(["ct", config, "--apply"]) == 1  # Enter means no
+    assert "has no internet access after 0 seconds" in capsys.readouterr().err
+    assert not any(c[-1] == "echo booted" for c in shell.commands)
+
+    shell = OfflineShell()
+    creating_node(pve, shell)
+    assert cli.main(["ct", config, "--apply"]) == 0  # y
+    assert "warning: running the booted scripts without internet access" in capsys.readouterr().out
+    assert shell.commands[-1][-1] == "echo booted"
+
+
+def test_an_offline_ct_without_a_terminal_and_without_yes_is_an_error(pve, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
+    shell = OfflineShell()
+    creating_node(pve, shell)
+
+    assert cli.main(["ct", bootstrap_config(tmp_path, INTERNET_BLOCK), "--apply"]) == 1
+
+    assert "Cannot ask here; pass --yes to run the scripts anyway" in capsys.readouterr().err
+    assert not any(c[-1] == "echo booted" for c in shell.commands)
+
+
+def test_the_internet_settings_are_kept_in_a_stored_plan(pve, tmp_path):
+    pve(new_ct_responses())
+    plan_path = tmp_path / "plan.bin"
+    argv = ["ct", bootstrap_config(tmp_path, INTERNET_BLOCK), "--yes", "--store", str(plan_path)]
+    assert cli.main(argv) == 0
+    assert read_plan(plan_path).desired["bootstrap"]["internet"] == {
+        "check": True, "host": "example.org", "timeout": 0
+    }
+
+
+def test_bootstrap_internet_needs_apply(capsys):
+    assert cli.main(["ct", CONFIG, "--no-bootstrap-internet"]) == 1
+    assert "--bootstrap-internet and --configure only work together with --apply" in capsys.readouterr().err
+
+
+def test_ping_needs_configure_or_bootstrap_internet(capsys):
+    assert cli.main(["ct", CONFIG, "--apply", "--ping", "example.org"]) == 1
+    assert "--ping only works together with --configure or --bootstrap-internet" in capsys.readouterr().err

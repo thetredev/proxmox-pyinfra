@@ -3,7 +3,6 @@
 import argparse
 import json
 import os
-import re
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -13,7 +12,7 @@ import requests
 from proxmoxer import AuthenticationError, ResourceException
 
 from proxmox.apply import ApplyError, apply_plan, start_ct
-from proxmox.bootstrap import bootstrap_ct
+from proxmox.bootstrap import ConfirmOffline, bootstrap_ct, internet_check
 from proxmox.destroy import destroy_ct, referenced_disks, stop_ct
 from proxmox.config import ConfigError, PveConfig, SshConfig
 from proxmox.configure import (
@@ -30,6 +29,7 @@ from proxmox.configure import (
 )
 from proxmox.ct import config_digest, load_ct_config
 from proxmox.ct_model import canonicalize
+from proxmox.ct_validation import PING_HOST
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import Confirm, PlanError, build_plan, find_target, plan_desired
 from proxmox.plan_model import ACTION_CREATE, Plan
@@ -154,11 +154,15 @@ def check_apply_extras(args: argparse.Namespace) -> None:
 
     Checking the directory now means a typo does not surface after the CT was already changed.
     """
-    if args.ping is not None and args.configure is None:
-        raise ConfigError("--ping only works together with --configure")
-    if args.boot or args.bootstrap or args.configure is not None:
+    if args.ping is not None and args.configure is None and not args.bootstrap_internet:
+        raise ConfigError("--ping only works together with --configure or --bootstrap-internet")
+    extras = args.boot or args.bootstrap or args.bootstrap_internet is not None
+    if extras or args.configure is not None:
         if args.apply is None or args.json:
-            raise ConfigError("--boot, --bootstrap and --configure only work together with --apply")
+            raise ConfigError(
+                "--boot, --bootstrap, --bootstrap-internet and --configure only work together "
+                "with --apply"
+            )
         if args.configure is not None:
             args.configure = check_infra_dir(args.configure)
 
@@ -225,9 +229,31 @@ def run_bootstrap(
     guest = next((g for g in PveReader(client).guests() if g.vmid == vmid), None)
     if guest is None:
         raise ApplyError(f"cannot bootstrap CT {vmid}: it does not exist")
+    internet = internet_check(block, check=args.bootstrap_internet, host=args.ping)
     print(f"\nBootstrapping CT {vmid} - {guest.name} ...", flush=True)
-    bootstrap_ct(client, shell, guest, block, progress=print)
+    bootstrap_ct(
+        client, shell, guest, block, progress=print,
+        internet=internet, confirm_offline=offline_confirmer(args.yes),
+    )
     return True
+
+
+def offline_confirmer(assume_yes: bool) -> ConfirmOffline:
+    """Ask whether the ``booted`` scripts should run although the CT has no internet access.
+
+    The default is no. ``--yes`` answers yes; without a terminal and without ``--yes`` it is an error.
+    """
+
+    def confirm(problem: str) -> bool:
+        question = f"{problem}. Run the booted scripts anyway, without internet access?"
+        if assume_yes:
+            print(f"{question} yes (--yes)")
+            return True
+        if not sys.stdin.isatty():
+            raise PlanError(f"{problem}. Cannot ask here; pass --yes to run the scripts anyway")
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+    return confirm
 
 
 def apply_rounds(
@@ -430,7 +456,7 @@ def build_destroy_parser() -> argparse.ArgumentParser:
 
 def hostname_argument(text: str) -> str:
     """An argparse ``type`` for a host name or address to ping (never something like ``-f``)."""
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", text):
+    if not PING_HOST.fullmatch(text):
         raise argparse.ArgumentTypeError(f"not a host name: {text!r}")
     return text
 
@@ -666,6 +692,16 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ct_parser.add_argument(
+        "--bootstrap-internet",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "with --apply: make the CT reach the internet (ping) before the `booted` scripts of the "
+            "bootstrap block run, or not (--no-bootstrap-internet), whatever `bootstrap { internet "
+            "{ check } }` says. If it cannot, you are asked whether to run them anyway"
+        ),
+    )
+    ct_parser.add_argument(
         "--configure",
         type=Path,
         metavar="INFRA_DIR",
@@ -680,7 +716,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=hostname_argument,
         default=None,
         metavar="FQDN",
-        help=f"with --configure: the host the CT has to ping to prove internet access (default: {INTERNET_HOST})",
+        help=(
+            "with --configure or --bootstrap-internet: the host the CT has to ping to prove "
+            f"internet access (default: {INTERNET_HOST}; for the bootstrap: `internet {{ host }}`)"
+        ),
     )
     ct_parser.add_argument(
         "--force", action="store_true", help="with --apply PLAN_FILE: apply even if the node has changed"

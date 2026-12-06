@@ -46,9 +46,9 @@ something was left):
    `pct mount`, and each script runs on the PVE host in that root file system with
    `systemd-nspawn` (not booted), as `sh -e`. The volumes are unmounted afterwards.
 2. The CT is started, whatever `boot` says.
-3. `booted`: `pct exec` is tried until it gets in (up to 2 minutes; the CT's address and internet
-   access are not checked), then `Bootstrapping CT ... ` is printed and each script runs inside the
-   CT as `sh -e`.
+3. `booted`: `pct exec` is tried until it gets in (up to 2 minutes; the CT's address is not
+   checked), then `Bootstrapping CT ... ` is printed and each script runs inside the CT as `sh -e`.
+   Internet access is not checked either, unless you ask for it (see below).
 
 A failing script stops the apply with an error. The scripts run on the node over the SSH login of
 `PROXMOX_SSH_PUBKEY` (as root), and `systemd-container` has to be installed there. The block runs
@@ -57,6 +57,29 @@ only for a CT that the apply created, never for an existing one, unless you pass
 ID range (`--private-users=100000:65536`, no ownership change). Script output is shown when a script
 ends, not while it runs. The block is not part of the CT's configuration and is never compared with
 the node.
+
+### Waiting for internet access before `booted`
+
+Scripts that install packages need a working network. Ask for a check with a nested block:
+
+```hcl
+bootstrap {
+  internet {
+    check   = true          # default: false
+    host    = "google.com"  # default: google.com
+    timeout = 300           # seconds, default 300; 0 looks once
+  }
+  booted = [...]
+}
+```
+
+Before the first `booted` script the CT has to ping `host` three times (run inside the CT with
+`pct exec`, so the CT needs `ping`), retried every 2 seconds until `timeout`. If it still cannot,
+you are asked whether to run the `booted` scripts anyway (default: no). `--yes` answers yes; without
+a terminal and without `--yes` the apply stops with an error and no `booted` script runs
+(`--apply --bootstrap` runs them again later). On the command line, `--bootstrap-internet` or
+`--no-bootstrap-internet` overrides `check`, and `--ping <fqdn>` overrides `host`. `initial` scripts
+are never checked: they run on the node, not in the CT's network.
 
 ## What the configuration removes
 
@@ -312,6 +335,11 @@ proxmox ct <config file> --apply --boot
 # Run the `bootstrap` block of the config file after the apply even though the CT already exists
 # (by default it only runs for a CT that this apply created). See "Bootstrapping a new CT".
 proxmox ct <config file> --apply --bootstrap
+
+# Make the CT reach the internet (ping, default google.com or `--ping <fqdn>`) before the `booted`
+# bootstrap scripts run, or not (`--no-bootstrap-internet`), whatever `bootstrap { internet { check } }`
+# says. If it cannot, you are asked whether to run them anyway (`--yes`: yes).
+proxmox ct <config file> --apply --bootstrap-internet
 
 # After the apply, boot the CT (like `--boot`) and configure its inside with pyinfra, like
 # `proxmox ct configure --id <ID> <infra dir>` with its default options. The ID is the one of the CT

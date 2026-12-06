@@ -299,6 +299,8 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
     if "bootstrap" in config:
         body = config["bootstrap"][0]
         out["bootstrap"] = {key: list(body.get(key, [])) for key in ("initial", "booted")}
+        if "internet" in body:
+            out["bootstrap"]["internet"] = dict(body["internet"][0])
     return out
 
 

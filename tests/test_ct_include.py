@@ -350,3 +350,17 @@ def test_bootstrap_blocks_merge_and_their_lists_are_replaced(write):
 
     assert load_ct_config(main)["bootstrap"] == [{"initial": ["a"], "booted": ["c"]}]
     assert canonicalize(load_ct_config(main))["bootstrap"] == {"initial": ["a"], "booted": ["c"]}
+
+
+def test_the_internet_blocks_of_a_bootstrap_merge_option_by_option(write):
+    write("t.hcl", 'bootstrap {\n  internet {\n    check = true\n    host = "a.example"\n  }\n}\n')
+    main = write(
+        "m.hcl",
+        'includes = ["t.hcl"]\nhostname = "x"\nbootstrap {\n  internet {\n    timeout = 9\n  }\n  booted = ["c"]\n}\n',
+    )
+
+    assert canonicalize(load_ct_config(main))["bootstrap"] == {
+        "initial": [],
+        "booted": ["c"],
+        "internet": {"check": True, "host": "a.example", "timeout": 9},
+    }

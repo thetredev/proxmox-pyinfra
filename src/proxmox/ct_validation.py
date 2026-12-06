@@ -195,7 +195,10 @@ _RULE_KEYS = (
     "icmp_type",
 )
 _GROUP_RULE_KEYS = ("type", "action", "iface", "enable", "comment")
-_BOOTSTRAP_KEYS = ("initial", "booted")
+_BOOTSTRAP_SCRIPT_KEYS = ("initial", "booted")
+_BOOTSTRAP_KEYS = (*_BOOTSTRAP_SCRIPT_KEYS, "internet")
+_INTERNET_KEYS = ("check", "host", "timeout")
+_MAX_INTERNET_TIMEOUT = 86400  # seconds
 _LXC_KEYS = ("cgroup2",)
 _CGROUP2_KEYS = ("devices_allow", "devices_deny")
 
@@ -235,6 +238,8 @@ _PVE_IFACE = re.compile(r"[A-Za-z][A-Za-z0-9_]{1,20}(?:[:.][0-9]+)?")
 _MAC_ADDRESS = re.compile(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}")
 _PATH_CHARS = re.compile(r"[^\s,\x00]+")
 _ENTRYPOINT = re.compile(r"[^\x00-\x08\x0a-\x1f\x7f]+")
+# A host name or address to ping: never something that looks like an option (``-f``).
+PING_HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,252}")
 _ENV_NAME = re.compile(r"[A-Za-z0-9_]+")
 _ENV_VALUE = re.compile(r"[^\x00-\x08\x0a-\x1f\x7f]*")
 _TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_+.-]*")
@@ -764,13 +769,23 @@ def _validate_bootstrap(data: Mapping[str, Any]) -> None:
     block = _single_block(data, "bootstrap", _BOOTSTRAP_KEYS)
     if block is None:
         return
-    for key in _BOOTSTRAP_KEYS:
+    for key in _BOOTSTRAP_SCRIPT_KEYS:
         if key in block:
             for position, script in enumerate(
                 _check_str_list("bootstrap", key, block[key], unique=False), start=1
             ):
                 if not script.strip():
                     raise ConfigError(f"bootstrap: {key} #{position} is empty")
+    internet = _single_block(block, "internet", _INTERNET_KEYS)
+    if internet is None:
+        return
+    where = "bootstrap.internet"
+    if "check" in internet:
+        _check_bool(where, "check", internet["check"])
+    if "host" in internet:
+        _check_pattern(where, "host", internet["host"], PING_HOST, "a host name or address")
+    if "timeout" in internet:
+        _check_int(where, "timeout", internet["timeout"], minimum=0, maximum=_MAX_INTERNET_TIMEOUT)
 
 
 def is_cgroup_device_rule(rule: Any) -> bool:

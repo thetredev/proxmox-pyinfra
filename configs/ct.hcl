@@ -626,13 +626,29 @@ network "net0" {
 ##            NOT booted; it is stopped, its volumes are mounted with `pct mount`, and it is
 ##            started again afterwards). For things that are easiest before the first boot.
 ##   booted   run inside the booted, running CT with `pct exec`, as soon as `pct exec` gets in
-##            (it is retried until then; the CT is not checked for an address or for internet).
+##            (it is retried until then; the CT is not checked for an address, and for internet
+##            only if the `internet` block below asks for it).
+##   internet { }  (optional block, for `booted` only) make the CT prove internet access first:
+##            check    true: the CT has to ping `host` (3 packets, from inside the CT, so it needs
+##                     `ping`) before the first `booted` script runs. Default: false (no check).
+##            host     what to ping. Default: google.com (`--ping` on the command line wins).
+##            timeout  seconds to keep trying, polling every 2 seconds; 0 looks once. Default: 300.
+##            If the CT is still offline then, you are asked whether to run the `booted` scripts
+##            anyway (default: no; `--yes` answers yes; without a terminal and without `--yes` the
+##            apply stops with an error). `--bootstrap-internet` / `--no-bootstrap-internet` on the
+##            command line override `check`. `initial` is not affected: it runs on the node,
+##            not in the CT's network.
 ## It runs as the last step of `proxmox ct <file> --apply` and only for a CT that this apply
 ## created (`--bootstrap` also runs it for an existing CT). If the block exists, the CT is
 ## running afterwards, whatever `boot` says. Needs the SSH login to the node (see `lxc` below) as
 ## root, and the package `systemd-container` (systemd-nspawn) on the node for `initial`.
 ## Not part of the CT's configuration: it is never compared with the node.
 # bootstrap {
+#   internet {
+#     check   = true
+#     host    = "google.com"
+#     timeout = 300
+#   }
 #   initial = [
 #     <<-EOT
 #     dnf -y install epel-release

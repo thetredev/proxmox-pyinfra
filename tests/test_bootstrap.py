@@ -5,7 +5,9 @@ from proxmoxer import ResourceException
 from proxmox.apply import ApplyError
 from proxmox.bootstrap import (
     ENTER_TIMEOUT,
+    InternetCheck,
     bootstrap_ct,
+    internet_check,
     mounted_root,
     nspawn_command,
     pct_exec_command,
@@ -282,3 +284,142 @@ def test_bootstrap_needs_the_ssh_login_to_the_node():
     with pytest.raises(ConfigError, match="set PROXMOX_SSH_PUBKEY"):
         bootstrap_ct(api, None, guest(), {"booted": ["a"]}, progress=print)
     assert api.requests == []
+
+
+# --- the internet check -------------------------------------------------------------------
+
+
+class PingShell(Shell):
+    """A Shell whose `ping` (run as `timeout 30 pct exec ... ping ...`) fails `failures` times first."""
+
+    def __init__(self, events, failures=0):
+        super().__init__(events)
+        self.ping_failures = failures
+        self.pings = 0
+
+    def run(self, command):
+        if command[0] != "timeout":
+            return super().run(command)
+        self.commands.append(command)
+        self.events.log.append("shell: ping")
+        self.pings += 1
+        if self.ping_failures > 0:
+            self.ping_failures -= 1
+            return "", "ping: connect: Network is unreachable\n", 2
+        return "", "", 0
+
+
+def run_with_internet(internet, *, failures=0, confirm=None, block=None):
+    events = Events()
+    _, api = node(events)
+    shell = PingShell(events, failures)
+    clock = Clock()
+    messages: list[str] = []
+    asked: list[str] = []
+
+    def confirm_offline(problem):
+        asked.append(problem)
+        return confirm
+
+    try:
+        bootstrap_ct(
+            api, shell, guest(), block or {"booted": ["echo hi"]}, progress=messages.append,
+            internet=internet, confirm_offline=confirm_offline if confirm is not None else None,
+            sleep=clock.sleep, monotonic=clock.monotonic,
+        )
+    finally:
+        run_with_internet.last = (events, shell, clock, messages, asked)
+    return run_with_internet.last
+
+
+def test_the_settings_default_to_no_check():
+    assert internet_check({}) == InternetCheck(check=False, host="google.com", timeout=300)
+    assert internet_check({"internet": {}}) == InternetCheck(False, "google.com", 300)
+
+
+def test_the_settings_come_from_the_block_and_the_command_line_wins():
+    block = {"internet": {"check": True, "host": "a.example", "timeout": 9}}
+    assert internet_check(block) == InternetCheck(True, "a.example", 9)
+    assert internet_check(block, check=False, host="b.example") == InternetCheck(False, "b.example", 9)
+    assert internet_check({}, check=True) == InternetCheck(True, "google.com", 300)
+
+
+@pytest.mark.parametrize(
+    ("internet", "message"),
+    [
+        ({"check": "yes"}, "check must be true or false"),
+        ({"host": "-f"}, "host must be a host name or address"),
+        ({"host": 3}, "host must be a host name or address"),
+        ({"timeout": -1}, "timeout must be a number of seconds"),
+        ({"timeout": True}, "timeout must be a number of seconds"),
+        ({"timeout": "5"}, "timeout must be a number of seconds"),
+    ],
+)
+def test_settings_from_an_edited_plan_are_checked_again(internet, message):
+    with pytest.raises(ConfigError, match=message):
+        internet_check({"internet": internet})
+
+
+def test_without_a_check_nothing_is_pinged():
+    _, shell, _, _, _ = run_with_internet(None)
+    assert not any(c[0] == "timeout" for c in shell.commands)
+    _, shell, _, _, _ = run_with_internet(InternetCheck(check=False))
+    assert not any(c[0] == "timeout" for c in shell.commands)
+
+
+def test_the_ct_has_to_ping_before_the_booted_scripts_run():
+    events, shell, _, messages, _ = run_with_internet(InternetCheck(True, "example.org", 60))
+
+    assert events.log[-3:] == ["shell: pct exec", "shell: ping", "shell: pct exec"]
+    ping = next(c for c in shell.commands if c[0] == "timeout")
+    assert ping[-4:] == ["ping", "-c", "3", "example.org"]
+    assert shell.commands[-1] == pct_exec_command(100, "echo hi")
+    assert "CT 100 - alma can reach example.org" in messages
+
+
+def test_the_ping_is_repeated_until_it_works():
+    _, shell, clock, messages, asked = run_with_internet(InternetCheck(True, "example.org", 60), failures=3)
+
+    assert shell.pings == 4
+    assert clock.sleeps == [2.0, 2.0, 2.0]
+    assert asked == []
+    reasons = [m for m in messages if m.startswith("Waiting for internet access")]
+    assert len(reasons) == 1  # the same reason is only said once
+    assert "ping example.org failed (ping: connect: Network is unreachable)" in reasons[0]
+    assert shell.commands[-1][-1] == "echo hi"
+
+
+def test_a_timeout_without_a_way_to_ask_is_an_error_and_no_script_runs():
+    with pytest.raises(ApplyError, match=r"CT 100 - alma has no internet access after 5 seconds: .*did not run"):
+        run_with_internet(InternetCheck(True, "example.org", 5), failures=10**6)
+    _, shell, clock, _, _ = run_with_internet.last
+    assert clock.now == 5  # the last wait is cut short by the deadline
+    assert not any(c[-1] == "echo hi" for c in shell.commands)
+
+
+def test_a_timeout_of_zero_looks_once():
+    with pytest.raises(ApplyError, match="after 0 seconds"):
+        run_with_internet(InternetCheck(True, "example.org", 0), failures=10**6)
+    _, shell, clock, _, _ = run_with_internet.last
+    assert shell.pings == 1 and clock.sleeps == []
+
+
+def test_the_user_can_run_the_scripts_without_internet():
+    _, shell, _, messages, asked = run_with_internet(InternetCheck(True, "example.org", 0), failures=10**6, confirm=True)
+
+    assert len(asked) == 1 and "no internet access yet: ping example.org failed" in asked[0]
+    assert "warning: running the booted scripts without internet access" in messages
+    assert shell.commands[-1][-1] == "echo hi"
+
+
+def test_the_user_can_say_no():
+    with pytest.raises(ApplyError, match="the booted scripts did not run"):
+        run_with_internet(InternetCheck(True, "example.org", 0), failures=10**6, confirm=False)
+    _, shell, _, _, asked = run_with_internet.last
+    assert len(asked) == 1
+    assert not any(c[-1] == "echo hi" for c in shell.commands)
+
+
+def test_no_booted_scripts_means_no_check():
+    _, shell, _, _, _ = run_with_internet(InternetCheck(True, "example.org", 0), failures=10**6, block={"initial": ["a"]})
+    assert shell.pings == 0

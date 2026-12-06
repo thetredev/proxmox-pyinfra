@@ -393,6 +393,12 @@ def test_the_full_config_uses_every_schema_option(isolated_cwd):
         ("bootstrap {\n  initial = [\"a\", \" \\n\"]\n}\n", "bootstrap: initial #2 is empty"),
         ("bootstrap {\n  later = [\"a\"]\n}\n", "unknown option"),
         ("bootstrap {\n}\nbootstrap {\n}\n", "only one bootstrap block is allowed"),
+        ("bootstrap {\n  internet {\n    check = \"yes\"\n  }\n}\n", "bootstrap.internet: check must be true or false"),
+        ("bootstrap {\n  internet {\n    host = \"-f\"\n  }\n}\n", "bootstrap.internet: host must be a host name or address"),
+        ("bootstrap {\n  internet {\n    host = 1\n  }\n}\n", "bootstrap.internet: host must be a string"),
+        ("bootstrap {\n  internet {\n    timeout = -1\n  }\n}\n", "bootstrap.internet: timeout must be an integer between 0 and 86400"),
+        ("bootstrap {\n  internet {\n    wait = 1\n  }\n}\n", "unknown option"),
+        ("bootstrap {\n  internet {\n  }\n  internet {\n  }\n}\n", "only one internet block is allowed"),
     ],
 )
 def test_bootstrap_block_is_validated(isolated_cwd, block, message):
@@ -404,3 +410,14 @@ def test_bootstrap_block_is_validated(isolated_cwd, block, message):
 def test_the_same_script_may_appear_twice(isolated_cwd):
     path = write_file(isolated_cwd, "b.hcl", 'hostname = "x"\nbootstrap {\n  booted = ["true", "true"]\n}\n')
     assert load_ct_config(path)["bootstrap"] == [{"booted": ["true", "true"]}]
+
+
+def test_the_internet_block_of_the_bootstrap_is_valid(isolated_cwd):
+    text = 'hostname = "x"\nbootstrap {\n  internet {\n    check = true\n    host = "example.org"\n    timeout = 60\n  }\n}\n'
+    path = write_file(isolated_cwd, "b.hcl", text)
+    assert load_ct_config(path)["bootstrap"] == [{"internet": [{"check": True, "host": "example.org", "timeout": 60}]}]
+
+
+def test_every_option_of_the_internet_block_is_optional(isolated_cwd):
+    path = write_file(isolated_cwd, "b.hcl", 'hostname = "x"\nbootstrap {\n  internet {\n    check = false\n  }\n}\n')
+    assert load_ct_config(path)["bootstrap"] == [{"internet": [{"check": False}]}]
