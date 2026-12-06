@@ -311,12 +311,12 @@ formats PVE versions use); the CT's configuration is not read. A CT without any 
 (besides `lo`) is ready as soon as it runs.
 
 An address does not mean internet access. Once an address is there, the CT has to pass
-`ping -c 3 google.com`, run inside the CT with `pct exec` on the node (so the CT needs `ping`, and
+`ping -c 3 google.com` (another host with `--ping <fqdn>`, example: `--ping google.de`), run inside the CT with `pct exec` on the node (so the CT needs `ping`, and
 the SSH login to the node of `PROXMOX_SSH_PUBKEY` must be configured, as for raw LXC options). A
 ping that fails or hangs (killed after 30 seconds) is not an error by itself: `configure` goes on
 waiting, within `--wait-timeout`, and the last reason is part of the timeout error. Without that
 SSH login the check is skipped, with a message. This applies to `proxmox ct <config> --apply
---configure <infra dir>` as well. It polls every 2 seconds for up to `--wait-timeout`
+--configure <infra dir> [--ping <fqdn>]` as well. It polls every 2 seconds for up to `--wait-timeout`
 seconds (default 300; `0` looks once). Reading the CT's interfaces needs the `VM.Audit` privilege.
 
 ### Inventory and SSH

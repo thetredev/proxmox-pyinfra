@@ -379,3 +379,21 @@ def test_a_stopped_ct_without_a_terminal_needs_yes(pve_env, infra, monkeypatch, 
 
     assert "start it first, or pass --yes to start it" in capsys.readouterr().err
     assert api.writes == [] and runs == []
+
+
+def test_the_ping_host_option(pve, runner, infra, monkeypatch, capsys):
+    shell = PingShell()
+    monkeypatch.setattr(cli, "create_shell", lambda config: shell)
+
+    assert cli.main(["ct", "configure", "--id", "100", "--ping", "example.org", str(infra)]) == 0
+
+    assert shell.commands[0][-1] == "example.org"
+    assert "CT 100 - alma can reach example.org" in capsys.readouterr().out
+    assert parse("dir").ping == "google.com"
+
+
+@pytest.mark.parametrize("value", ["-f", "", "a b", "x;y", "$(id)"])
+def test_the_ping_host_must_be_a_host_name(capsys, value):
+    with pytest.raises(SystemExit):
+        parse(f"--ping={value}", "dir")
+    assert "not a host name" in capsys.readouterr().err

@@ -100,7 +100,7 @@ def scripted(*values):
     return answer
 
 
-def wait(api, *, timeout: float = 10, guest: Guest = ALMA, clock: Clock | None = None, internet=None):
+def wait(api, *, timeout: float = 10, guest: Guest = ALMA, clock: Clock | None = None, internet=None, **options):
     clock = clock or Clock()
     messages: list[str] = []
     online = wait_until_online(
@@ -111,6 +111,7 @@ def wait(api, *, timeout: float = 10, guest: Guest = ALMA, clock: Clock | None =
         sleep=clock.sleep,
         monotonic=clock.monotonic,
         internet=internet,
+        **options,
     )
     return online, messages, clock
 
@@ -1358,3 +1359,22 @@ def test_an_explicit_address_is_the_only_one_tried(infra):
         ssh_probe=lambda address, port: probed.append(address) or False, node_login=LOGIN,
     )
     assert probed == ["ct.example.invalid"]
+
+
+def test_the_ping_host_is_configurable():
+    assert ping_command(ALMA, "example.org")[-1] == "example.org"
+    assert ping_command(ALMA)[-1] == INTERNET_HOST
+    assert "ping example.org failed" in check_internet(runs(1), ALMA, "example.org")
+    assert "ping example.org hung" in check_internet(runs(124), ALMA, "example.org")
+
+
+def test_the_wait_names_the_ping_host():
+    _, messages, _ = wait(FakeApi(online_responses()), internet=lambda guest: None, internet_host="example.org")
+    assert messages[0] == "CT 100 - alma can reach example.org"
+
+
+def test_configure_passes_the_ping_host_on(infra):
+    messages: list[str] = []
+    run_configure(infra, FakeApi(online_responses()), messages=messages, internet=lambda guest: None,
+                  internet_host="example.org")
+    assert "CT 100 - alma can reach example.org" in messages

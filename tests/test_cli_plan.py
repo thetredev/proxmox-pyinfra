@@ -1028,7 +1028,7 @@ def test_configure_boots_the_ct_and_then_configures_it(pve, infra_dir, tmp_path,
     out = capsys.readouterr().out
     assert boot_writes(api) == [BOOT_PATH]
     assert out.index("CT 100 - alma is running.") < out.index(f"Configuring CT 100 with {infra_dir.resolve()}")
-    assert configured == [{"infra": infra_dir.resolve(), "vmid": 100, "just_booted": True}]
+    assert configured == [{"infra": infra_dir.resolve(), "vmid": 100, "just_booted": True, "ping": "google.com"}]
 
 
 def test_configure_uses_the_id_of_a_ct_that_was_just_created(pve, tmp_path, infra_dir, configured, capsys):
@@ -1142,3 +1142,19 @@ def test_a_ct_that_was_just_booted_is_not_offered_to_be_started(pve, infra_dir, 
     assert boot_writes(api) == [BOOT_PATH]
     assert calls[0]["start"] is None
     assert "is stopped. Start it?" not in capsys.readouterr().out
+
+
+def test_apply_configure_passes_the_ping_host_on(pve, infra_dir, monkeypatch, capsys):
+    pve(alma_responses())
+    seen = []
+    monkeypatch.setattr(cli, "configure_ct", lambda *args, **kwargs: seen.append(kwargs) or 0)
+
+    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir), "--ping", "example.org"]) == 0
+    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir)]) == 0
+
+    assert [call["ping"] for call in seen] == ["example.org", "google.com"]
+
+
+def test_ping_needs_configure(capsys):
+    assert cli.main(["ct", CONFIG, "--apply", "--ping", "example.org"]) == 1
+    assert "--ping only works together with --configure" in capsys.readouterr().err

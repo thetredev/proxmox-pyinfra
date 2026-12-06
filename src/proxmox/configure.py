@@ -75,7 +75,7 @@ for name, value in names.items():
 print(count)
 """
 
-INTERNET_HOST = "google.com"
+INTERNET_HOST = "google.com"  # the default of --ping
 PING_COUNT = 3
 PING_TIMEOUT = 30  # seconds before a hanging ping (a DNS lookup that never answers) is killed
 EXIT_TIMED_OUT = 124  # the exit status of `timeout` when it had to kill the command
@@ -323,33 +323,35 @@ def _poll(reader: PveReader, guest: Guest) -> Online | str:
     return Online(current, entries, with_address)
 
 
-def ping_command(guest: Guest) -> list[str]:
+def ping_command(guest: Guest, host: str = INTERNET_HOST) -> list[str]:
     """``ping`` inside the CT (through ``pct exec`` on the node), killed if it hangs."""
     return [
         "timeout", str(PING_TIMEOUT),
         "pct", "exec", str(guest.vmid), "--",
-        "ping", "-c", str(PING_COUNT), INTERNET_HOST,
+        "ping", "-c", str(PING_COUNT), host,
     ]
 
 
-def check_internet(run: Callable[[list[str]], tuple[str, str, int]], guest: Guest) -> str | None:
+def check_internet(
+    run: Callable[[list[str]], tuple[str, str, int]], guest: Guest, host: str = INTERNET_HOST
+) -> str | None:
     """None if the CT can reach the internet, else why not.
 
     An address says nothing about that (no route, no DNS, a firewall, ...), so the CT pings
-    ``INTERNET_HOST`` three times. ``run`` runs a command on the node and returns
+    ``host`` three times. ``run`` runs a command on the node and returns
     ``(stdout, stderr, exit status)``; it raises ShellError if the node cannot be reached.
     """
     try:
-        stdout, stderr, status = run(ping_command(guest))
+        stdout, stderr, status = run(ping_command(guest, host))
     except ShellError as exc:
         return f"cannot check the internet access: {exc}"
     if status == 0:
         return None
     if status == EXIT_TIMED_OUT:
-        return f"no internet access yet: ping {INTERNET_HOST} hung for {PING_TIMEOUT} seconds"
+        return f"no internet access yet: ping {host} hung for {PING_TIMEOUT} seconds"
     lines = (stderr.strip() or stdout.strip()).splitlines()
     detail = lines[-1] if lines else f"exit status {status}"
-    return f"no internet access yet: ping {INTERNET_HOST} failed ({detail})"
+    return f"no internet access yet: ping {host} failed ({detail})"
 
 
 def _online_message(online: Online) -> str:
@@ -367,6 +369,7 @@ def wait_until_online(
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
     internet: Callable[[Guest], str | None] | None = None,
+    internet_host: str = INTERNET_HOST,
 ) -> Online:
     """Wait until the CT runs and has a usable address (or no network interface at all).
 
@@ -376,7 +379,7 @@ def wait_until_online(
     Never starts the CT. Raises PlanError on timeout, if the CT disappears, or if the API
     refuses to show its network.
 
-    ``internet`` (if given) runs once an address is there, for a CT with a network: it returns
+    ``internet`` (if given; ``internet_host`` is only named in the output) runs once an address is there, for a CT with a network: it returns
     None if the CT has internet access, else the reason, and the wait goes on until it does.
     """
     deadline = monotonic() + timeout if timeout > 0 else None  # 0: the clock is not needed
@@ -386,7 +389,7 @@ def wait_until_online(
         if isinstance(result, Online) and internet is not None and result.waited_for:
             problem = internet(result.guest)
             if problem is None:
-                progress(f"{_label(result.guest)} can reach {INTERNET_HOST}")
+                progress(f"{_label(result.guest)} can reach {internet_host}")
             else:
                 result = problem
         if isinstance(result, Online):
@@ -603,6 +606,7 @@ def configure(
     ssh_probe: Callable[[str, int], bool] | None = None,
     start: Callable[[Guest], None] | None = None,
     internet: Callable[[Guest], str | None] | None = None,
+    internet_host: str = INTERNET_HOST,
 ) -> int:
     """Find the CT, wait until it is online, then run pyinfra on ``infra``; pyinfra's exit status.
 
@@ -635,6 +639,7 @@ def configure(
         sleep=sleep,
         monotonic=monotonic,
         internet=internet,
+        internet_host=internet_host,
     )
     guest = online.guest
 

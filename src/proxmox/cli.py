@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -17,6 +18,7 @@ from proxmox.destroy import destroy_ct, referenced_disks, stop_ct
 from proxmox.config import ConfigError, PveConfig, SshConfig
 from proxmox.configure import (
     DEFAULT_WAIT_TIMEOUT,
+    INTERNET_HOST,
     VIA_AUTO,
     VIA_CHOICES,
     VIA_PCT,
@@ -150,6 +152,8 @@ def check_apply_extras(args: argparse.Namespace) -> None:
 
     Checking the directory now means a typo does not surface after the CT was already changed.
     """
+    if args.ping is not None and args.configure is None:
+        raise ConfigError("--ping only works together with --configure")
     if args.boot or args.configure is not None:
         if args.apply is None or args.json:
             raise ConfigError("--boot and --configure only work together with --apply")
@@ -193,7 +197,10 @@ def apply_and_report(
     if args.configure is None:
         return status
     print(f"\nConfiguring CT {vmid} with {args.configure} ...", flush=True)
-    return configure_ct(pve_config, client, infra=args.configure, vmid=vmid, just_booted=True)
+    return configure_ct(
+        pve_config, client, infra=args.configure, vmid=vmid, just_booted=True,
+        ping=args.ping or INTERNET_HOST,
+    )
 
 
 def apply_rounds(
@@ -361,6 +368,13 @@ def build_destroy_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def hostname_argument(text: str) -> str:
+    """An argparse ``type`` for a host name or address to ping (never something like ``-f``)."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", text):
+        raise argparse.ArgumentTypeError(f"not a host name: {text!r}")
+    return text
+
+
 def bounded_int(minimum: int, maximum: int | None = None) -> Callable[[str], int]:
     """An argparse ``type`` for an integer in ``minimum`` .. ``maximum`` (no upper bound: None)."""
 
@@ -399,6 +413,7 @@ def run_configure(args: argparse.Namespace) -> int:
         wait_timeout=args.wait_timeout,
         via=args.via,
         assume_yes=args.yes,
+        ping=args.ping,
     )
 
 
@@ -417,6 +432,7 @@ def configure_ct(
     via: str = VIA_AUTO,
     assume_yes: bool = False,
     just_booted: bool = False,
+    ping: str = INTERNET_HOST,
 ) -> int:
     """Run the configure routine (``proxmox ct configure``) with the given settings.
 
@@ -445,7 +461,8 @@ def configure_ct(
         via=via,
         node_login=NodeLogin(ssh.host, ssh.user, ssh.port) if ssh else None,
         start=None if just_booted else lambda guest: start_stopped_ct(client, guest, assume_yes),
-        internet=(lambda guest: check_internet(shell.run, guest)) if shell else None,
+        internet=(lambda guest: check_internet(shell.run, guest, ping)) if shell else None,
+        internet_host=ping,
     )
 
 
@@ -503,6 +520,16 @@ def build_configure_parser() -> argparse.ArgumentParser:
         default=DEFAULT_WAIT_TIMEOUT,
         metavar="SECONDS",
         help=f"how long to wait for the CT to be running and online (default: {DEFAULT_WAIT_TIMEOUT}; 0: look once)",
+    )
+    parser.add_argument(
+        "--ping",
+        type=hostname_argument,
+        default=INTERNET_HOST,
+        metavar="FQDN",
+        help=(
+            "the host the CT has to ping (3 times, from inside the CT) before it counts as online "
+            f"(default: {INTERNET_HOST})"
+        ),
     )
     parser.add_argument(
         "-y", "--yes", action="store_true", help="start the CT without asking if it is stopped"
@@ -578,6 +605,13 @@ def build_parser() -> argparse.ArgumentParser:
             "pyinfra, as `proxmox ct configure --id <ID> INFRA_DIR` does with its defaults "
             "(the ID is the one of the CT that was applied, also for a new CT)"
         ),
+    )
+    ct_parser.add_argument(
+        "--ping",
+        type=hostname_argument,
+        default=None,
+        metavar="FQDN",
+        help=f"with --configure: the host the CT has to ping to prove internet access (default: {INTERNET_HOST})",
     )
     ct_parser.add_argument(
         "--force", action="store_true", help="with --apply PLAN_FILE: apply even if the node has changed"
