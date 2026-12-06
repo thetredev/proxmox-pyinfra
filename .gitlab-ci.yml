@@ -8,3 +8,13 @@ test:
   script:
     - uv run pytest
   coverage: '/TOTAL.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
+  rules:
+    - if: $CI_COMMIT_BRANCH
+      changes:
+        paths:
+          - 'configs/*'
+          - 'src/proxmox/**/*'
+          - 'tests/**/*'
+          - 'pyproject.toml'
+          - 'uv.lock'
+          - '.gitlab-ci.yml'
