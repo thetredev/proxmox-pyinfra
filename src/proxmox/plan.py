@@ -15,6 +15,7 @@ from proxmox.plan_model import (
     ACTION_CREATE,
     ACTION_NONE,
     ACTION_UPDATE,
+    CHECK_UNCHECKED,
     OP_ADD,
     Change,
     Check,
@@ -67,11 +68,6 @@ def plan_desired(
     This is what applying a stored plan with ``--force`` uses: the plan stores the canonical
     configuration, so it can be planned again against the node as it is now.
     """
-    if manages_lxc(desired) and reader.shell is None:
-        raise PlanError(
-            "the configuration has an lxc block, which is written over SSH: set "
-            "PROXMOX_SSH_PUBKEY to the path of your public SSH key (see configs/ct.hcl)"
-        )
     guests = reader.guests()
     target = _find_target(desired, guests, confirm)
     created = (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -127,6 +123,11 @@ def _plan_create(
     desired: dict[str, Any], reader: PveReader, guests: list[Guest], common: dict[str, Any]
 ) -> Plan:
     _require_creatable(desired)
+    if reader.shell is None and any(rules for body in desired.get("lxc", {}).values() for rules in body.values()):
+        raise PlanError(
+            "the configuration sets raw LXC options, which are written over SSH: set "
+            "PROXMOX_SSH_PUBKEY to the path of your public SSH key (see configs/ct.hcl)"
+        )
     node = _choose_node(desired, reader.nodes())
     warnings = [
         f"a CT named {desired['hostname']!r} already exists (ID {guest.vmid}); the new one has "
@@ -160,10 +161,13 @@ def _plan_update(
             f"CT {target.vmid} is on node {target.node!r}, but the configuration says "
             f"{desired['node']!r}; moving a CT to another node is not part of the plan"
         )
-    current = reader.read_ct(
-        target, with_firewall="firewall" in desired, with_lxc=manages_lxc(desired)
-    )
-    changes = diff_config(desired, current.canonical, existing=True)
+    # Raw LXC options can only be compared over SSH; without a login they are left out.
+    compare_lxc = manages_lxc(desired) and reader.shell is not None
+    current = reader.read_ct(target, with_firewall="firewall" in desired, with_lxc=compare_lxc)
+    comparable = desired if compare_lxc or "lxc" not in desired else {
+        key: value for key, value in desired.items() if key != "lxc"
+    }
+    changes = diff_config(comparable, current.canonical, existing=True)
     _require_new_volumes(desired, changes)
     checks = run_checks(desired, current.canonical, changes, Probe(reader, target.node), create=False)
     checks += _ssh_checks(desired, reader)
@@ -226,9 +230,12 @@ def _require_new_volumes(desired: Mapping[str, Any], changes: list[Change]) -> N
 
 def _ssh_checks(desired: Mapping[str, Any], reader: PveReader) -> list[Check]:
     """Whether the node can be reached over SSH, if the configuration needs that."""
-    if manages_lxc(desired) and reader.shell is not None:
-        return [reader.shell.check()]
-    return []
+    if not manages_lxc(desired):
+        return []
+    if reader.shell is None:
+        detail = "not compared: raw LXC options are read over SSH, but PROXMOX_SSH_PUBKEY is not set"
+        return [Check("lxc", CHECK_UNCHECKED, detail)]
+    return [reader.shell.check()]
 
 
 def _ignored_warnings(desired: Mapping[str, Any]) -> list[str]:

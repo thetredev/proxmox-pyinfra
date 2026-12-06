@@ -376,19 +376,46 @@ def test_a_new_ct_plans_its_raw_options_without_reading_anything():
     assert shell.reads == [] and shell.writes == []
 
 
-@pytest.mark.parametrize("responses", [alma_responses, new_ct_responses])
-def test_raw_options_need_an_ssh_login(responses):
+def plan_without_ssh(responses, config=None):
     from proxmox.ct_state import PveReader
     from proxmox.plan import build_plan
 
-    with pytest.raises(PlanError, match="lxc block, which is written over SSH: set PROXMOX_SSH_PUBKEY"):
-        build_plan(
-            alma_config(),
-            PveReader(FakeApi(responses())),
-            config_path="x",
-            config_sha256="y",
-            confirm=lambda guest: True,
-        )
+    return build_plan(
+        alma_config() if config is None else config,
+        PveReader(FakeApi(responses)),
+        config_path="x",
+        config_sha256="y",
+        confirm=lambda guest: True,
+    )
+
+
+def test_a_new_ct_with_raw_options_needs_an_ssh_login():
+    with pytest.raises(PlanError, match="raw LXC options, which are written over SSH: set PROXMOX_SSH_PUBKEY"):
+        plan_without_ssh(new_ct_responses())
+
+
+def test_a_new_ct_with_only_empty_raw_options_needs_no_ssh_login():
+    block = "lxc {\n  cgroup2 {\n    devices_allow = []\n  }\n}\n"
+
+    plan = plan_without_ssh(new_ct_responses(), parse(ALMA_HCL + block))
+
+    assert [step.method for step in plan.steps] == ["POST"]
+
+
+def test_an_existing_ct_without_an_ssh_login_leaves_raw_options_uncompared():
+    plan = plan_without_ssh(alma_responses())
+
+    assert plan.action == ACTION_NONE and plan.ok
+    assert [c.path for c in plan.changes if c.path.startswith("lxc")] == []
+    assert "lxc" not in plan.prior
+    (check,) = [c for c in plan.checks if c.subject == "lxc"]
+    assert check.status == "unchecked" and "PROXMOX_SSH_PUBKEY is not set" in check.detail
+
+
+def test_other_changes_are_still_planned_without_an_ssh_login():
+    plan = plan_without_ssh(drifted_responses())
+
+    assert plan.has_changes and all(step.method != "SSH" for step in plan.steps)
 
 
 def test_an_lxc_block_without_options_needs_no_ssh_login():

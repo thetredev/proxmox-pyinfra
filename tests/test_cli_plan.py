@@ -460,11 +460,21 @@ def test_plan_shows_a_raw_option_change_and_that_it_needs_a_reboot(pve, capsys):
     assert "[ok] lxc: raw LXC options are written over SSH as root@pve" in out
 
 
-def test_plan_needs_the_ssh_login_for_raw_options(pve, monkeypatch, capsys):
+def test_plan_without_an_ssh_login_leaves_raw_options_out(pve, monkeypatch, capsys):
     pve(alma_responses())
     monkeypatch.setattr(cli, "create_shell", lambda config: None)
 
-    assert cli.main(["ct", CONFIG, "--yes"]) == 1
+    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+
+    out = capsys.readouterr().out
+    assert "[unchecked] lxc: not compared" in out and "Plan: no changes needed." in out
+
+
+def test_a_new_ct_with_raw_options_needs_the_ssh_login(pve, monkeypatch, capsys):
+    pve(new_ct_responses())
+    monkeypatch.setattr(cli, "create_shell", lambda config: None)
+
+    assert cli.main(["ct", CONFIG]) == 1
 
     assert "set PROXMOX_SSH_PUBKEY" in capsys.readouterr().err
 

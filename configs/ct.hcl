@@ -554,9 +554,10 @@ network "net0" {
 ##   PROXMOX_SSH_USER    optional, default root (writing the config needs root)
 ##   PROXMOX_SSH_PORT    optional, default 22
 ## The host is PROXMOX_HOST. Its SSH host key must already be in ~/.ssh/known_hosts (log in once
-## by hand); an unknown host is refused. Without PROXMOX_SSH_PUBKEY a config with an `lxc` block
-## cannot be planned. The plan checks the login. A running CT only picks up changed rules after a
-## reboot (the plan says so).
+## by hand); an unknown host is refused. PROXMOX_SSH_PUBKEY is optional: without it the `lxc`
+## block of an existing CT is not compared (the plan says "unchecked"); only creating a CT with
+## raw rules, or applying a change to them, needs it. A running CT only picks up changed rules
+## after a reboot (the plan says so).
 ##
 ## cgroup2 { }  - `lxc.cgroup2.devices.*` lines (single block)
 ##   devices_allow  list of device rules the container may use

@@ -28,7 +28,7 @@ cannot be set through the API, so it is read and written over SSH, with proxmoxe
 
 | Variable | Description |
 | --- | --- |
-| `PROXMOX_SSH_PUBKEY` | Path to your public SSH key file. The matching private key must be in your SSH agent. Required for a config with an `lxc` block. |
+| `PROXMOX_SSH_PUBKEY` | Path to your public SSH key file. The matching private key must be in your SSH agent. Optional: without it the `lxc` block of an existing CT is left out of the comparison (the plan shows `[unchecked] lxc`). Needed to create a CT with raw rules and to change them. |
 | `PROXMOX_SSH_USER` | SSH user, default `root`. |
 | `PROXMOX_SSH_PORT` | SSH port, default `22`. |
 
