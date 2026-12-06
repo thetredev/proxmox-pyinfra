@@ -7,8 +7,14 @@ test:
   image: astral/uv:python3.15-alpine3.23
   script:
     - uv run pytest
+  artifacts:
+    paths:
+      - coverage
+    name: ${CI_PROJECT_NAME}__${CI_JOB_NAME}__coverage
   coverage: '/TOTAL.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
   rules:
+    - if: $CI_COMMIT_TAG
+      when: always
     - if: $CI_COMMIT_BRANCH
       changes:
         paths:
@@ -18,3 +24,24 @@ test:
           - 'pyproject.toml'
           - 'uv.lock'
           - '.gitlab-ci.yml'
+
+# This will generate/download docs etc. in the future as well,
+# hence why we're collecting everything to deploy to pages here.
+pages:
+  stage: deploy
+  pages: true
+  needs:
+    - job: test
+      artifacts: true
+  script:
+    - mkdir -p public
+    - mv coverage public/coverage
+  artifacts:
+    paths:
+      - public
+    name: ${CI_PROJECT_NAME}__${CI_JOB_NAME}__pages
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: always
+    - if: $CI_COMMIT_BRANCH
+      when: never
