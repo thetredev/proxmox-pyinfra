@@ -8,7 +8,7 @@ from proxmox import cli
 from proxmox.apply import ApplyError
 from proxmox.config import ConfigError
 from proxmox.ct_state import Guest
-from proxmox.destroy import destroy_ct, destroy_params, referenced_disks
+from proxmox.destroy import destroy_ct, destroy_params, referenced_disks, stop_ct
 from proxmox.plan import PlanError
 
 UPID = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzdestroy:100:root@pam:"
@@ -270,14 +270,226 @@ def test_a_missing_config_file_is_an_error(pve, tmp_path, capsys):
     assert "cannot read config file" in capsys.readouterr().err
 
 
-def test_a_running_ct_is_refused_before_anything_is_asked(pve, config, capsys):
+# --- a running CT is stopped first -------------------------------------------------------
+
+RUNNING = Guest(100, "alma", "pve", "lxc", "running")
+SHUTDOWN = f"{CT}/status/shutdown"
+STOP = f"{CT}/status/stop"
+STOP_UPID = "UPID:pve:0001A2B4:00C0FFEF:6753A1B3:vzshutdown:100:root@pam:"
+
+
+def running_node(*, stops: bool = True, lag: int = 0):
+    """A running CT 100: a shutdown/stop task ends at once, but the CT takes ``lag`` more reads of
+    its state (``status/current``) to report "stopped"; a destroy removes it. ``stops=False``: never."""
     responses, _ = stopped_node()
     responses["cluster/resources"][0]["status"] = "running"
-    api = pve(responses)
+    responses[f"POST {CT}/status/shutdown"] = STOP_UPID
+    responses[f"POST {CT}/status/stop"] = STOP_UPID
+    responses[f"nodes/pve/tasks/{STOP_UPID}/status"] = {"status": "stopped", "exitstatus": "OK"}
+    state = {"stopping": False, "reads": 0}
 
-    assert cli.main(["ct", "destroy", config, "--yes"]) == 1
+    def current(**_):
+        if state["stopping"]:
+            state["reads"] += 1
+            if state["reads"] > lag:
+                if isinstance(responses["cluster/resources"], list):  # tests may replace it
+                    responses["cluster/resources"][0]["status"] = "stopped"
+                return {"status": "stopped"}
+        return {"status": "running"}
 
-    assert "is running; stop it first" in capsys.readouterr().err
+    responses[f"{CT}/status/current"] = current
+
+    def after_write(method, path, params):
+        if method == "POST" and stops:
+            state["stopping"] = True
+        if method == "DELETE":
+            responses["cluster/resources"] = []
+
+    api = FakeApi(responses, on_write=after_write)
+    api.state = state
+    return responses, api
+
+
+@pytest.mark.parametrize(("force", "path"), [(False, SHUTDOWN), (True, STOP)])
+def test_stop_ct_shuts_down_or_stops(force, path):
+    _, api = running_node()
+    messages: list[str] = []
+
+    guest = stop_ct(api, RUNNING, force=force, progress=messages.append, sleep=lambda s: None)
+
+    assert guest.status == "stopped"
+    assert api.writes == [("POST", path, {})]
+    assert messages[0] == ("Stopping" if force else "Shutting down") + " CT 100 - alma ..."
+    assert messages[-1] == "CT 100 - alma is stopped."
+
+
+def test_stop_ct_without_a_task_is_fine():
+    responses, api = running_node()
+    responses[f"POST {SHUTDOWN}"] = None
+    assert stop_ct(api, RUNNING, force=False, progress=print).status == "stopped"
+
+
+def test_stop_ct_waits_until_the_ct_reports_stopped():
+    _, api = running_node(lag=3)
+    sleeps: list[float] = []
+    clock = iter(range(1000))
+
+    guest = stop_ct(
+        api, RUNNING, force=False, progress=print, sleep=sleeps.append, monotonic=lambda: next(clock)
+    )
+
+    assert guest.status == "stopped"
+    assert len(sleeps) == 3  # three reads still said "running"
+    assert api.state["reads"] == 4
+
+
+def test_stop_ct_waits_for_the_cluster_resources_too():
+    responses, api = running_node()
+    listed = iter(["running", "running", "stopped"])
+    resources_now = responses["cluster/resources"]
+
+    def lagging(**_):
+        resources_now[0]["status"] = next(listed)
+        return resources_now
+
+    responses["cluster/resources"] = lagging
+    sleeps: list[float] = []
+
+    assert stop_ct(api, RUNNING, force=False, progress=print, sleep=sleeps.append).status == "stopped"
+    assert len(sleeps) == 2
+
+
+def test_stop_ct_gives_up_if_the_ct_never_reports_stopped():
+    _, api = running_node(stops=False)
+    clock = iter(range(0, 1000, 50))
+    sleeps: list[float] = []
+
+    with pytest.raises(ApplyError, match=r"still running 120 seconds after the shutdown task finished"):
+        stop_ct(api, RUNNING, force=False, progress=print, sleep=sleeps.append, monotonic=lambda: next(clock))
+
+    assert sleeps  # it did wait
+
+
+def test_stop_ct_gives_up_if_the_cluster_never_agrees():
+    responses, api = running_node()
+    responses["cluster/resources"] = lambda **_: [
+        {"type": "lxc", "vmid": 100, "name": "alma", "node": "pve", "status": "running"}
+    ]
+    clock = iter(range(0, 1000, 50))
+    with pytest.raises(ApplyError, match="the cluster still lists CT 100 as running"):
+        stop_ct(api, RUNNING, force=False, progress=print, sleep=lambda s: None, monotonic=lambda: next(clock))
+
+
+def test_stop_ct_reports_an_error_reading_the_state():
+    responses, api = running_node()
+    responses[f"{CT}/status/current"] = forbidden()
+    with pytest.raises(ApplyError, match="cannot read the state of CT 100"):
+        stop_ct(api, RUNNING, force=False, progress=print)
+
+
+def test_stop_ct_survives_a_ct_that_vanished_from_the_cluster():
+    responses, api = running_node()
+    responses["cluster/resources"] = lambda **_: []
+    assert stop_ct(api, RUNNING, force=False, progress=print).status == "stopped"
+
+
+def test_stop_ct_reads_an_empty_state_as_running():
+    responses, api = running_node(stops=False)
+    responses[f"{CT}/status/current"] = None
+    clock = iter(range(0, 1000, 50))
+    with pytest.raises(ApplyError, match="still running"):
+        stop_ct(api, RUNNING, force=False, progress=print, sleep=lambda s: None, monotonic=lambda: next(clock))
+
+
+def test_stop_ct_fails_if_the_task_fails():
+    responses, api = running_node()
+    responses[f"nodes/pve/tasks/{STOP_UPID}/status"] = {"status": "stopped", "exitstatus": "timeout"}
+    responses[f"nodes/pve/tasks/{STOP_UPID}/log"] = []
+    with pytest.raises(ApplyError, match="task failed"):
+        stop_ct(api, RUNNING, force=False, progress=print, sleep=lambda s: None)
+
+
+def test_stop_ct_reports_an_api_error():
+    responses, api = running_node()
+    responses[f"POST {STOP}"] = ResourceException(500, "Internal Server Error", "busy")
+    with pytest.raises(ApplyError, match="stop of CT 100 failed"):
+        stop_ct(api, RUNNING, force=True, progress=print)
+
+
+def test_stop_ct_never_touches_a_vm():
+    _, api = running_node()
+    with pytest.raises(ApplyError, match="virtual machine"):
+        stop_ct(api, Guest(100, "vm", "pve", "qemu", "running"), force=False, progress=print)
+    assert api.writes == []
+
+
+def ask(monkeypatch, *answers, tty=True):
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: tty))
+    given = iter(answers)
+    prompts: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or next(given))
+    return prompts
+
+
+@pytest.mark.parametrize(
+    ("answer", "stop_path"),
+    [("", SHUTDOWN), ("y", SHUTDOWN), ("Y", SHUTDOWN), ("yes", SHUTDOWN), ("stop", STOP), (" STOP ", STOP)],
+)
+def test_a_running_ct_is_stopped_as_answered_and_then_destroyed(pve, config, monkeypatch, capsys, answer, stop_path):
+    _, api = running_node()
+    monkeypatch.setattr(cli, "create_client", lambda config: api)
+    prompts = ask(monkeypatch, "y", "100", answer)  # CT meant, ID to confirm, how to stop
+
+    assert cli.main(["ct", "destroy", config]) == 0
+
+    assert [(m, path) for m, path, _ in api.writes] == [("POST", stop_path), ("DELETE", CT)]
+    assert "is running and has to be stopped first" in prompts[-1]
+    assert "[Y/stop/n]" in prompts[-1]
+    assert "CT 100 - alma is destroyed." in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("answer", ["n", "no", "s", "shutdown", "kill"])
+def test_any_other_answer_cancels(pve, config, monkeypatch, capsys, answer):
+    _, api = running_node()
+    monkeypatch.setattr(cli, "create_client", lambda config: api)
+    ask(monkeypatch, "y", "100", answer)
+
+    assert cli.main(["ct", "destroy", config]) == 1
+
+    assert "nothing was stopped or destroyed" in capsys.readouterr().err
+    assert api.writes == []
+
+
+def test_nothing_is_stopped_before_the_id_is_confirmed(pve, monkeypatch, config, capsys):
+    _, api = running_node()
+    monkeypatch.setattr(cli, "create_client", lambda config: api)
+    prompts = ask(monkeypatch, "y", "wrong")
+
+    assert cli.main(["ct", "destroy", config]) == 1
+
+    assert len(prompts) == 2 and api.writes == []
+
+
+def test_yes_shuts_a_running_ct_down(pve, monkeypatch, config, capsys):
+    _, api = running_node()
+    monkeypatch.setattr(cli, "create_client", lambda config: api)
+
+    assert cli.main(["ct", "destroy", config, "--yes"]) == 0
+
+    assert [(m, path) for m, path, _ in api.writes] == [("POST", SHUTDOWN), ("DELETE", CT)]
+
+
+def test_a_running_ct_without_a_terminal_needs_yes(pve, monkeypatch, tmp_path, config, capsys):
+    _, api = running_node()
+    monkeypatch.setattr(cli, "create_client", lambda config: api)
+    monkeypatch.setattr(cli.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    by_id = tmp_path / "id.hcl"
+    by_id.write_text("vmid = 100\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "confirm_destroy", lambda guest, assume_yes: True)
+
+    assert cli.main(["ct", "destroy", str(by_id)]) == 1
+
+    assert "cannot ask whether to stop the running CT here; pass --yes" in capsys.readouterr().err
     assert api.writes == []
 
 

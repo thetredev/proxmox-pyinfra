@@ -236,7 +236,9 @@ proxmox ct --apply <plan file>
 proxmox ct --apply <plan file> --force
 
 # Destroy the CT that `<config file>` describes (found by `vmid`, else `hostname`; only those are
-# read). Needs no plan file. The CT must be stopped. Its disks that its config references are always
+# read). Needs no plan file. A running CT is stopped first: after the ID is confirmed you are asked
+# whether to shut it down (`y` or Enter; `--yes` does this too) or stop it forcefully (type `stop`).
+# Its disks that its config references are always
 # destroyed, so the data is gone. Like the web UI's dialog you must type the CT's ID to confirm
 # (`--yes` skips that and the "is this the CT you mean?" question). `--prune` also purges the CT from
 # job configurations (backup, replication, HA) and destroys the unreferenced disks it owns.

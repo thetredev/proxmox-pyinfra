@@ -13,7 +13,7 @@ import requests
 from proxmoxer import AuthenticationError, ResourceException
 
 from proxmox.apply import ApplyError, apply_plan, start_ct
-from proxmox.destroy import destroy_ct, referenced_disks
+from proxmox.destroy import destroy_ct, referenced_disks, stop_ct
 from proxmox.config import ConfigError, PveConfig, SshConfig
 from proxmox.configure import (
     DEFAULT_WAIT_TIMEOUT,
@@ -251,6 +251,27 @@ def confirm_destroy(guest: Guest, assume_yes: bool) -> bool:
     return answer == str(guest.vmid)
 
 
+STOP_PROMPT = (
+    "CT {vmid} is running and has to be stopped first. Shut it down? "
+    "[Y/stop/n] (y or Enter: shut down; stop: stop it forcefully; anything else: cancel) "
+)
+
+
+def ask_how_to_stop(guest: Guest, assume_yes: bool) -> str | None:
+    """How to stop a running CT before destroying it: ``"shutdown"``, ``"stop"``, or None (cancel).
+
+    ``y`` and Enter shut it down; only the word ``stop`` stops it forcefully. ``--yes`` shuts down.
+    """
+    if assume_yes:
+        return "shutdown"
+    if not sys.stdin.isatty():
+        raise PlanError("cannot ask whether to stop the running CT here; pass --yes to shut it down")
+    answer = input(STOP_PROMPT.format(vmid=guest.vmid)).strip().lower()
+    if answer in ("", "y", "yes"):
+        return "shutdown"
+    return "stop" if answer == "stop" else None
+
+
 def run_destroy(args: argparse.Namespace) -> int:
     """Destroy the CT that a configuration file describes (it only needs ``vmid`` or ``hostname``)."""
     if not args.config_file.exists():
@@ -281,6 +302,12 @@ def run_destroy(args: argparse.Namespace) -> int:
     if not confirm_destroy(guest, args.yes):
         print("Not confirmed; nothing was destroyed.", file=sys.stderr)
         return 1
+    if guest.status == "running":
+        how = ask_how_to_stop(guest, args.yes)
+        if how is None:
+            print("The CT is running; nothing was stopped or destroyed.", file=sys.stderr)
+            return 1
+        guest = stop_ct(client, guest, force=how == "stop", progress=print)
     destroy_ct(client, guest, prune=args.prune, progress=print)
     return 0
 
