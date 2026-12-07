@@ -6,6 +6,10 @@ Think of [Terraform](https://developer.hashicorp.com/terraform), but specific to
 
 This code is *fully* written by Claude (Haiku 5.5, Sonnet 5.5, Opus 5.5). If you don't like it, don't use it.
 
+## Wiki and Code Architecture
+
+See DeepWiki: https://deepwiki.com/thetredev/proxmox-pyinfra
+
 ## CT and VM definitions via HCL2
 
 See [tests/ct/minimal.hcl](tests/ct/minimal.hcl) for a minimal example.
