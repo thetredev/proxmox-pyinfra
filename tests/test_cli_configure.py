@@ -1,23 +1,23 @@
+import sys
 from pathlib import Path
 
 import pytest
-from fake_pve import FakeApi
 
-from proxmox import cli, configure
+from fake_pve import FakeApi
+from proxmox import cli, configure, workflow
+from proxmox.cli import commands, parser
 from proxmox.configure import DEFAULT_WAIT_TIMEOUT, NodeLogin
 
 CT = "nodes/pve/lxc/100"
 RUNNING = {
-    "cluster/resources": [
-        {"type": "lxc", "vmid": 100, "name": "alma", "node": "pve", "status": "running"}
-    ],
+    "cluster/resources": [{"type": "lxc", "vmid": 100, "name": "alma", "node": "pve", "status": "running"}],
     f"{CT}/config": {"hostname": "alma", "net0": "name=eth0,bridge=vmbr0,ip=dhcp,type=veth"},
     f"{CT}/interfaces": [{"name": "eth0", "inet": "192.0.2.10/24"}],
 }
 
 
 def parse(*arguments: str):
-    return cli.parse_configure_arguments(list(arguments))
+    return parser.parse_configure_arguments(list(arguments))
 
 
 # --- the parser -------------------------------------------------------------------------
@@ -31,16 +31,29 @@ def test_defaults():
     assert args.wait_timeout == 300
     assert args.pyinfra_args == []
     assert args.via == "auto" and args.yes is False
-    assert args.handler is cli.run_configure
+    assert args.run == "configure"
 
 
 def test_all_options():
     args = parse(
-        "--hostname", "alma", "--address", "2001:db8::1", "--ssh-user", "admin",
-        "--ssh-port", "2222", "--wait-timeout", "0", "dir",
+        "--hostname",
+        "alma",
+        "--address",
+        "2001:db8::1",
+        "--ssh-user",
+        "admin",
+        "--ssh-port",
+        "2222",
+        "--wait-timeout",
+        "0",
+        "dir",
     )
     assert (args.hostname, args.address, args.ssh_user, args.ssh_port, args.wait_timeout) == (
-        "alma", "2001:db8::1", "admin", 2222, 0
+        "alma",
+        "2001:db8::1",
+        "admin",
+        2222,
+        0,
     )
 
 
@@ -74,7 +87,7 @@ def test_invalid_arguments(capsys, arguments, message):
 
 def test_everything_after_the_first_double_dash_goes_to_pyinfra(monkeypatch):
     seen: list[list[str]] = []
-    original = cli.build_configure_parser
+    original = parser.build_configure_parser
 
     def recording_parser():
         parser = original()
@@ -82,7 +95,7 @@ def test_everything_after_the_first_double_dash_goes_to_pyinfra(monkeypatch):
         parser.parse_args = lambda arguments: seen.append(list(arguments)) or parse_args(arguments)
         return parser
 
-    monkeypatch.setattr(cli, "build_configure_parser", recording_parser)
+    monkeypatch.setattr(parser, "build_configure_parser", recording_parser)
 
     args = parse("--id", "100", "dir", "--", "--dry", "-vv", "--limit", "x")
 
@@ -109,7 +122,7 @@ def infra(tmp_path: Path) -> Path:
 @pytest.fixture
 def pve(monkeypatch, pve_env):
     api = FakeApi(RUNNING)
-    monkeypatch.setattr(cli, "create_client", lambda config: api)
+    monkeypatch.setattr(commands, "create_client", lambda config: api)
     return api
 
 
@@ -125,9 +138,9 @@ def runner(monkeypatch):
     run.calls = calls
     original = configure.configure
     monkeypatch.setattr(
-        cli, "configure", lambda **kwargs: original(
-            **kwargs, runner=run, probe=no_inventory, ssh_probe=lambda address, port: True
-        ),
+        workflow,
+        "configure",
+        lambda **kwargs: original(**kwargs, runner=run, probe=no_inventory, ssh_probe=lambda address, port: True),
     )
     return run
 
@@ -138,7 +151,7 @@ def no_inventory(argv, **kwargs):
 
 def test_ct_configure_reaches_run_configure(monkeypatch):
     seen = []
-    monkeypatch.setattr(cli, "run_configure", lambda args: seen.append(args) or 0)
+    monkeypatch.setattr(commands, "run_configure", lambda args, reporter: seen.append(args) or 0)
     assert cli.main(["ct", "configure", "--id", "100", "dir", "--", "--dry"]) == 0
     assert seen[0].pyinfra_args == ["--dry"]
 
@@ -152,22 +165,25 @@ def test_pyinfra_exit_status_is_returned(pve, runner, infra, status, capsys):
     assert argv[-2:] == ["--dry", "-vv"]
     assert cwd == infra.resolve()
     assert "PROXMOX_TOKEN_VALUE" not in env
-    out = capsys.readouterr().out
+    out = capsys.readouterr().err
     assert "CT 100 - alma is running and online (eth0 192.0.2.10)" in out
     assert "Configuring CT 100 - alma on node pve via 192.0.2.10" in out
     assert pve.writes == []
 
 
-def test_errors_are_printed_with_their_location(pve, runner, tmp_path, capsys):
+def test_errors_are_printed_with_their_location_with_debug(pve, runner, tmp_path, capsys):
     assert cli.main(["ct", "configure", "--id", "100", str(tmp_path / "missing")]) == 1
     err = capsys.readouterr().err
     assert f"error: {tmp_path / 'missing'} is not a directory" in err
-    assert "configure.py:" in err
+    assert "configure.py:" not in err  # where it was raised is for developers: --debug
+
+    assert cli.main(["--debug", "ct", "configure", "--id", "100", str(tmp_path / "missing")]) == 1
+    assert "configure.py:" in capsys.readouterr().err
     assert runner.calls == []
 
 
 def test_plan_errors_are_printed(pve, runner, infra, capsys):
-    assert cli.main(["ct", "configure", "--id", "999", str(infra)]) == 1
+    assert cli.main(["ct", "configure", "--debug", "--id", "999", str(infra)]) == 1
     err = capsys.readouterr().err
     assert "error: CT 999 does not exist" in err
     assert "  at " in err
@@ -187,20 +203,18 @@ class PingShell:
 
 def test_the_ct_pings_the_internet_from_inside_through_the_node(pve, runner, infra, monkeypatch, capsys):
     shell = PingShell()
-    monkeypatch.setattr(cli, "create_shell", lambda config: shell)
+    monkeypatch.setattr(commands, "create_shell", lambda config: shell)
 
     assert cli.main(["ct", "configure", "--hostname", "alma", str(infra)]) == 0
 
-    assert shell.commands == [
-        ["timeout", "30", "pct", "exec", "100", "--", "ping", "-c", "3", "google.com"]
-    ]
-    out = capsys.readouterr().out
+    assert shell.commands == [["timeout", "30", "pct", "exec", "100", "--", "ping", "-c", "3", "google.com"]]
+    out = capsys.readouterr().err
     assert "CT 100 - alma can reach google.com" in out
     assert "Not checking internet access" not in out
 
 
 def test_a_failing_ping_keeps_configure_waiting(pve, runner, infra, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "create_shell", lambda config: PingShell(status=1))
+    monkeypatch.setattr(commands, "create_shell", lambda config: PingShell(status=1))
 
     assert cli.main(["ct", "configure", "--hostname", "alma", "--wait-timeout", "0", str(infra)]) == 1
 
@@ -209,18 +223,16 @@ def test_a_failing_ping_keeps_configure_waiting(pve, runner, infra, monkeypatch,
 
 
 def test_without_an_ssh_login_the_internet_is_not_checked(pve, runner, infra, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "create_shell", lambda config: None)
+    monkeypatch.setattr(commands, "create_shell", lambda config: None)
 
     assert cli.main(["ct", "configure", "--hostname", "alma", str(infra)]) == 0
 
-    assert "Not checking internet access from the CT: no SSH login to the node" in capsys.readouterr().out
+    assert "Not checking internet access from the CT: no SSH login to the node" in capsys.readouterr().err
 
 
 def test_run_configure_uses_the_real_configure_function(pve, infra, monkeypatch):
     calls = []
-    monkeypatch.setattr(
-        cli, "configure", lambda **kwargs: calls.append(kwargs) or 5
-    )
+    monkeypatch.setattr(workflow, "configure", lambda **kwargs: calls.append(kwargs) or 5)
     assert cli.main(["ct", "configure", "--id", "100", "--address", "h", str(infra)]) == 5
     kwargs = calls[0]
     assert kwargs["vmid"] == 100 and kwargs["address"] == "h" and kwargs["extra"] == []
@@ -242,9 +254,7 @@ def test_a_config_file_named_configure_still_plans(monkeypatch, capsys):
 
 
 def test_the_ct_help_mentions_configure():
-    assert "proxmox ct configure" in cli.build_parser()._subparsers._group_actions[0].choices[
-        "ct"
-    ].description
+    assert "proxmox ct configure" in parser.build_parser()._subparsers._group_actions[0].choices["ct"].description
 
 
 # --- --via and the node login (pct exec) -------------------------------------------------
@@ -265,7 +275,7 @@ def test_address_has_no_meaning_with_pct(pve, infra, capsys):
 
 def recorded_configure(monkeypatch):
     calls = []
-    monkeypatch.setattr(cli, "configure", lambda **kwargs: calls.append(kwargs) or 0)
+    monkeypatch.setattr(workflow, "configure", lambda **kwargs: calls.append(kwargs) or 0)
     return calls
 
 
@@ -293,7 +303,8 @@ def test_without_ssh_settings_there_is_no_node_login(pve, infra, monkeypatch):
 def test_pct_fallback_without_ssh_settings_is_an_error(pve, infra, monkeypatch, capsys):
     original = configure.configure
     monkeypatch.setattr(
-        cli, "configure",
+        workflow,
+        "configure",
         lambda **kwargs: original(**kwargs, probe=no_inventory, ssh_probe=lambda a, p: False),
     )
     assert cli.main(["ct", "configure", "--id", "100", str(infra)]) == 1
@@ -305,9 +316,10 @@ def test_pct_fallback_without_ssh_settings_is_an_error(pve, infra, monkeypatch, 
 
 
 def stopped_ct(responses_extra=None):
-    responses = {**RUNNING, "cluster/resources": [
-        {"type": "lxc", "vmid": 100, "name": "alma", "node": "pve", "status": "stopped"}
-    ]}
+    responses = {
+        **RUNNING,
+        "cluster/resources": [{"type": "lxc", "vmid": 100, "name": "alma", "node": "pve", "status": "stopped"}],
+    }
     responses["POST nodes/pve/lxc/100/status/start"] = None
 
     def started(method, path, params):
@@ -317,13 +329,16 @@ def stopped_ct(responses_extra=None):
 
 
 def use_api(monkeypatch, api, runner_calls):
-    monkeypatch.setattr(cli, "create_client", lambda config: api)
+    monkeypatch.setattr(commands, "create_client", lambda config: api)
     original = configure.configure
     monkeypatch.setattr(
-        cli, "configure",
+        workflow,
+        "configure",
         lambda **kwargs: original(
-            **kwargs, runner=lambda argv, cwd, env: runner_calls.append(argv) or 0,
-            probe=no_inventory, ssh_probe=lambda address, port: True,
+            **kwargs,
+            runner=lambda argv, cwd, env: runner_calls.append(argv) or 0,
+            probe=no_inventory,
+            ssh_probe=lambda address, port: True,
         ),
     )
 
@@ -333,13 +348,14 @@ def test_a_stopped_ct_is_started_when_the_user_agrees(pve_env, infra, monkeypatc
     _, api = stopped_ct()
     runs = []
     use_api(monkeypatch, api, runs)
-    monkeypatch.setattr(cli.sys, "stdin", type("T", (), {"isatty": lambda self: True})())
+    monkeypatch.setattr(sys, "stdin", type("T", (), {"isatty": lambda self: True})())
     prompts = []
     monkeypatch.setattr("builtins.input", lambda prompt="": prompts.append(prompt) or answer)
 
     assert cli.main(["ct", "configure", "--id", "100", str(infra)]) == 0
 
-    assert prompts == ["CT 100 - alma is stopped. Start it? [Y/n] "]
+    assert len(prompts) == 1
+    assert "CT 100 - alma is stopped. Start it? [Y/n] " in capsys.readouterr().err
     assert [path for _, path, _ in api.writes] == ["nodes/pve/lxc/100/status/start"]
     assert len(runs) == 1
 
@@ -352,7 +368,7 @@ def test_a_stopped_ct_is_started_with_yes(pve_env, infra, monkeypatch, capsys):
     assert cli.main(["ct", "configure", "--id", "100", "--yes", str(infra)]) == 0
 
     assert len(api.writes) == 1 and len(runs) == 1
-    assert "Booting CT 100 - alma ..." in capsys.readouterr().out
+    assert "Booting CT 100 - alma ..." in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("answer", ["n", "no", "later"])
@@ -360,7 +376,7 @@ def test_a_declined_start_is_an_error(pve_env, infra, monkeypatch, capsys, answe
     _, api = stopped_ct()
     runs = []
     use_api(monkeypatch, api, runs)
-    monkeypatch.setattr(cli.sys, "stdin", type("T", (), {"isatty": lambda self: True})())
+    monkeypatch.setattr(sys, "stdin", type("T", (), {"isatty": lambda self: True})())
     monkeypatch.setattr("builtins.input", lambda prompt="": answer)
 
     assert cli.main(["ct", "configure", "--id", "100", str(infra)]) == 1
@@ -373,7 +389,7 @@ def test_a_stopped_ct_without_a_terminal_needs_yes(pve_env, infra, monkeypatch, 
     _, api = stopped_ct()
     runs = []
     use_api(monkeypatch, api, runs)
-    monkeypatch.setattr(cli.sys, "stdin", type("T", (), {"isatty": lambda self: False})())
+    monkeypatch.setattr(sys, "stdin", type("T", (), {"isatty": lambda self: False})())
 
     assert cli.main(["ct", "configure", "--id", "100", str(infra)]) == 1
 
@@ -383,12 +399,12 @@ def test_a_stopped_ct_without_a_terminal_needs_yes(pve_env, infra, monkeypatch, 
 
 def test_the_ping_host_option(pve, runner, infra, monkeypatch, capsys):
     shell = PingShell()
-    monkeypatch.setattr(cli, "create_shell", lambda config: shell)
+    monkeypatch.setattr(commands, "create_shell", lambda config: shell)
 
     assert cli.main(["ct", "configure", "--id", "100", "--ping", "example.org", str(infra)]) == 0
 
     assert shell.commands[0][-1] == "example.org"
-    assert "CT 100 - alma can reach example.org" in capsys.readouterr().out
+    assert "CT 100 - alma can reach example.org" in capsys.readouterr().err
     assert parse("dir").ping == "google.com"
 
 

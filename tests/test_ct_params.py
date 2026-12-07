@@ -2,9 +2,9 @@ import copy
 from typing import Any
 
 import pytest
+
 from fake_pve import ALMA_CONFIG, ALMA_RULES
 from hcl_helpers import FULL_CT, canon, parse
-
 from proxmox.ct_model import (
     SCALAR_KEYS,
     Slots,
@@ -88,18 +88,14 @@ def test_device_string():
 def test_volume_string_for_a_new_volume_converts_the_size_to_gib():
     body = {"storage": "ct", "size": "512M", "mount_options": ["discard", "noatime"], "backup": True}
 
-    assert volume_string(body, mount_path="/srv") == (
-        "ct:0.5,backup=1,mountoptions=discard;noatime,mp=/srv"
-    )
+    assert volume_string(body, mount_path="/srv") == ("ct:0.5,backup=1,mountoptions=discard;noatime,mp=/srv")
     assert volume_string({"storage": "ct", "size": "8G"}) == "ct:8"
 
 
 def test_volume_string_for_an_existing_volume_keeps_its_size():
     body = {"volume": "ct:subvol-100-disk-1", "size": "1G", "read_only": True, "acl": False}
 
-    assert volume_string(body, mount_path="/srv") == (
-        "ct:subvol-100-disk-1,acl=0,ro=1,mp=/srv,size=1G"
-    )
+    assert volume_string(body, mount_path="/srv") == ("ct:subvol-100-disk-1,acl=0,ro=1,mp=/srv,size=1G")
     assert volume_string({"volume": "/srv/media"}) == "/srv/media"
 
 
@@ -140,9 +136,7 @@ def test_create_steps_of_the_alma_config():
 
     assert (first.method, first.path) == ("POST", "nodes/pve/lxc")
     assert (devices.method, devices.path) == ("SSH", "nodes/pve/lxc/205/raw")
-    assert devices.params == {
-        "devices": ["/dev/net/tun", "/dev/fuse,deny-write=0,gid=100,mode=0660,uid=100"]
-    }
+    assert devices.params == {"devices": ["/dev/net/tun", "/dev/fuse,deny-write=0,gid=100,mode=0660,uid=100"]}
     assert devices.description == "set the devices (/dev/net/tun, /dev/fuse)"
     assert (raw.method, raw.path) == ("SSH", "nodes/pve/lxc/205/raw")
     assert first.params["vmid"] == 205
@@ -314,9 +308,7 @@ def test_update_cpu_and_memory_send_only_what_changed():
 def test_update_features_and_startup_are_merged_with_the_current_values():
     api = {**ALMA_CONFIG, "features": "keyctl=1,nesting=1", "startup": "order=1,up=5"}
 
-    params = config_step(
-        steps_for("features {\n  fuse = true\n}\nstartup {\n  down = 9\n}\n", api)
-    ).params
+    params = config_step(steps_for("features {\n  fuse = true\n}\nstartup {\n  down = 9\n}\n", api)).params
 
     assert params["features"] == "fuse=1,keyctl=1,nesting=1"
     assert params["startup"] == "order=1,up=5,down=9"
@@ -336,8 +328,7 @@ def test_update_dns_set_change_and_remove():
 def test_update_rootfs_options_are_merged_into_the_current_volume():
     params = config_step(
         steps_for(
-            'rootfs {\n  storage = "ct"\n  size = "8G"\n  acl = true\n'
-            '  mount_options = ["noatime"]\n}\n',
+            'rootfs {\n  storage = "ct"\n  size = "8G"\n  acl = true\n  mount_options = ["noatime"]\n}\n',
             base=NO_ROOTFS,
         )
     ).params
@@ -347,8 +338,7 @@ def test_update_rootfs_options_are_merged_into_the_current_volume():
 
 def test_update_growing_a_disk_is_a_resize():
     steps = steps_for(
-        'rootfs {\n  storage = "ct"\n  size = "16G"\n}\n'
-        'mount_point "/srv" {\n  storage = "ct"\n  size = "2G"\n}\n',
+        'rootfs {\n  storage = "ct"\n  size = "16G"\n}\nmount_point "/srv" {\n  storage = "ct"\n  size = "2G"\n}\n',
         base=NO_ROOTFS,
     )
 
@@ -365,8 +355,7 @@ def test_update_mount_point_option_change_keeps_the_volume_and_path():
     ).params
 
     assert params["mp0"] == (
-        "ct:subvol-100-disk-1,backup=0,mountoptions=discard;lazytime;noatime;nosuid,"
-        "mp=/srv,size=1G"
+        "ct:subvol-100-disk-1,backup=0,mountoptions=discard;lazytime;noatime;nosuid,mp=/srv,size=1G"
     )
 
 
@@ -397,10 +386,7 @@ def test_update_removed_mount_point_frees_its_slot_for_a_new_one():
 
 def test_update_devices_are_written_over_ssh_as_all_configured_devices():
     api = {**ALMA_CONFIG, "dev1": "/dev/fuse"}
-    extra = (
-        'device "/dev/net/tun" {\n  mode = "0660"\n}\n'
-        'device "/dev/dri/card0" {\n  gid = 5\n}\n'
-    )
+    extra = 'device "/dev/net/tun" {\n  mode = "0660"\n}\ndevice "/dev/dri/card0" {\n  gid = 5\n}\n'
 
     steps = steps_for(extra, api)
 
@@ -436,8 +422,7 @@ def test_update_networks_are_merged_added_and_removed():
     params = config_step(steps_for(extra)).params
 
     assert params["net0"] == (  # the live MAC address and type are kept
-        "name=eth0,bridge=vmbr2,firewall=1,gw6=2001:db8::2,hwaddr=BC:24:11:BB:F1:46,"
-        "ip6=2001:db8::10/64,type=veth"
+        "name=eth0,bridge=vmbr2,firewall=1,gw6=2001:db8::2,hwaddr=BC:24:11:BB:F1:46,ip6=2001:db8::10/64,type=veth"
     )
     assert params["net2"] == "name=eth2,bridge=vmbr0,ip=192.0.2.5/24"
     assert params["delete"] == "net1"
@@ -465,7 +450,7 @@ def fw(extra: str, current: dict[str, Any]) -> list[Step]:
 
 
 def test_firewall_option_steps_only_send_changed_options():
-    steps = fw("  enable = false\n  radv = false\n  policy_in = \"DROP\"\n", firewall_current())
+    steps = fw('  enable = false\n  radv = false\n  policy_in = "DROP"\n', firewall_current())
 
     assert [(s.method, s.path, s.params) for s in steps] == [
         ("PUT", "nodes/pve/lxc/100/firewall/options", {"enable": 0, "policy_in": "DROP"})
@@ -496,15 +481,11 @@ def test_firewall_rules_update_in_place_append_and_delete():
 def test_firewall_rules_are_appended():
     current = firewall_current(rules=firewall_current()["rules"][:1])
     new = '  rule {\n    type = "out"\n    action = "DROP"\n  }\n'
-    first = (
-        '  rule {\n    type = "in"\n    action = "ACCEPT"\n    iface = "net1"\n    proto = "ipv6-icmp"\n  }\n'
-    )
+    first = '  rule {\n    type = "in"\n    action = "ACCEPT"\n    iface = "net1"\n    proto = "ipv6-icmp"\n  }\n'
 
     steps = fw(first + new, current)
 
-    assert [(s.method, s.path.removeprefix("nodes/pve/lxc/100/firewall/")) for s in steps] == [
-        ("POST", "rules")
-    ]
+    assert [(s.method, s.path.removeprefix("nodes/pve/lxc/100/firewall/")) for s in steps] == [("POST", "rules")]
     assert steps[0].description == "add rule #1"
 
 
@@ -630,9 +611,7 @@ def raw_steps_for(extra: str, current_lxc=LXC_CURRENT):
 
 
 def test_a_new_ct_gets_its_raw_options_right_after_it_is_created():
-    desired = canon(
-        'lxc {\n  cgroup2 {\n    devices_allow = ["c 10:200 rwm"]\n    devices_deny = []\n  }\n}\n'
-    )
+    desired = canon('lxc {\n  cgroup2 {\n    devices_allow = ["c 10:200 rwm"]\n    devices_deny = []\n  }\n}\n')
 
     create, raw = create_steps("pve", None, desired)
 
@@ -666,7 +645,9 @@ def test_changed_raw_options_are_one_ssh_step_after_the_config_update():
 
 
 def test_only_the_raw_options_that_changed_are_written():
-    steps = raw_steps_for('lxc {\n  cgroup2 {\n    devices_allow = ["c 1:3 rw"]\n    devices_deny = ["b *:* m"]\n  }\n}\n')
+    steps = raw_steps_for(
+        'lxc {\n  cgroup2 {\n    devices_allow = ["c 1:3 rw"]\n    devices_deny = ["b *:* m"]\n  }\n}\n'
+    )
 
     (step,) = steps
     assert step.params == {RAW_ALLOW: ["c 1:3 rw"]}
@@ -699,7 +680,13 @@ def test_a_network_without_ip6_is_sent_without_it():
 
 
 def test_options_without_a_default_are_deleted():
-    api = {**ALMA_CONFIG, "cpuunits": 2048, "startup": "order=1", "searchdomain": "a.example", "nameserver": "192.0.2.1"}
+    api = {
+        **ALMA_CONFIG,
+        "cpuunits": 2048,
+        "startup": "order=1",
+        "searchdomain": "a.example",
+        "nameserver": "192.0.2.1",
+    }
 
     params = config_step(reset_steps("cpu {\n}\nstartup {\n}\ndns {\n}\n", api)).params
 
@@ -731,7 +718,12 @@ def test_features_with_nothing_left_are_deleted():
 
 
 def test_firewall_options_that_are_reset_are_deleted_or_sent_as_defaults():
-    firewall = {"options": {"enable": True, "policy_in": "DROP", "log_level_in": "info"}, "rules": [], "aliases": {}, "ipsets": {}}
+    firewall = {
+        "options": {"enable": True, "policy_in": "DROP", "log_level_in": "info"},
+        "rules": [],
+        "aliases": {},
+        "ipsets": {},
+    }
 
     steps = reset_steps("firewall {\n}\n", firewall=firewall)
 

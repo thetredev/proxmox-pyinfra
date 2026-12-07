@@ -1,13 +1,15 @@
 import copy
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
 from proxmox import cli
 from proxmox.config import ConfigError
-from proxmox.ct import config_digest, load_ct_config, load_with_includes, merge_configs
+from proxmox.ct import config_digest, load_ct_config, load_ct_config_with_digest, load_with_includes, merge_configs
 from proxmox.ct_model import canonicalize
+from proxmox.workflow import _changed_since
 
 TEMPLATE = """\
 ostype        = "centos"
@@ -124,7 +126,9 @@ def test_lists_and_maps_are_replaced_not_merged(write):
 
 def test_single_blocks_are_merged_key_by_key(write):
     write("t.hcl", TEMPLATE)
-    main = write("m.hcl", 'includes = ["t.hcl"]\nhostname = "x"\ncpu {\n  cores = 4\n  limit = 2\n}\nmemory {\n  swap = 0\n}\n')
+    main = write(
+        "m.hcl", 'includes = ["t.hcl"]\nhostname = "x"\ncpu {\n  cores = 4\n  limit = 2\n}\nmemory {\n  swap = 0\n}\n'
+    )
 
     config = load_ct_config(main)
 
@@ -221,8 +225,13 @@ def test_the_same_file_included_twice_is_not_a_loop(write):
     assert [file.name for file in files] == ["base.hcl", "a.hcl", "b.hcl", "m.hcl"]  # each once
 
 
-@pytest.mark.parametrize("files", [{"m.hcl": 'includes = ["m.hcl"]\n'}, {
-    "m.hcl": 'includes = ["a.hcl"]\n', "a.hcl": 'includes = ["b.hcl"]\n', "b.hcl": 'includes = ["a.hcl"]\n'}])
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"m.hcl": 'includes = ["m.hcl"]\n'},
+        {"m.hcl": 'includes = ["a.hcl"]\n', "a.hcl": 'includes = ["b.hcl"]\n', "b.hcl": 'includes = ["a.hcl"]\n'},
+    ],
+)
 def test_an_include_loop_is_an_error(write, files):
     paths = [write(name, text) for name, text in files.items()]
     with pytest.raises(ConfigError, match=r"include loop: .*m\.hcl|include loop: .*a\.hcl -> .*b\.hcl -> .*a\.hcl"):
@@ -265,11 +274,10 @@ def test_unknown_options_in_an_included_file_are_rejected(write):
 
 
 def test_malformed_merges_are_left_to_validation(write):
-    write("t.hcl", "cpu {\n  cores = 1\n}\nnetwork \"net0\" {\n  name = \"eth0\"\n  bridge = \"vmbr0\"\n}\n")
+    write("t.hcl", 'cpu {\n  cores = 1\n}\nnetwork "net0" {\n  name = "eth0"\n  bridge = "vmbr0"\n}\n')
     main = write(
         "m.hcl",
-        'includes = ["t.hcl"]\nhostname = "x"\n'
-        "cpu {\n  cores = 2\n}\ncpu {\n  cores = 3\n}\n",
+        'includes = ["t.hcl"]\nhostname = "x"\ncpu {\n  cores = 2\n}\ncpu {\n  cores = 3\n}\n',
     )
     with pytest.raises(ConfigError, match="only one cpu block is allowed"):
         load_ct_config(main)
@@ -326,13 +334,17 @@ def test_json_prints_the_merged_config(write, capsys):
 def test_a_plan_made_from_included_files_notices_a_changed_include(write, tmp_path):
     included = write("t.hcl", 'ostype = "centos"\n')
     main = write("m.hcl", 'includes = ["t.hcl"]\nhostname = "x"\n')
-    digest = cli._digest_or_none(main)
-    assert digest == config_digest(main)
+    digest = config_digest(main)
+    assert _changed_since(main, digest) is None
 
+    included.write_text('ostype = "debian"\n', encoding="utf-8")
+    assert _changed_since(main, digest) == "it (or a file it includes) changed"
     included.write_text("hostname = = 1\n", encoding="utf-8")  # now unreadable, hence "changed"
-    assert cli._digest_or_none(main) is None
+    assert _changed_since(main, digest).startswith("it cannot be read: invalid HCL2 in")
     included.unlink()
-    assert cli._digest_or_none(main) is None
+    assert _changed_since(main, digest).startswith("it cannot be read: cannot read config file")
+    main.unlink()
+    assert _changed_since(main, digest) == "it is gone"
 
 
 def test_a_label_whose_body_is_not_a_block_is_left_to_validation():
@@ -364,3 +376,23 @@ def test_the_internet_blocks_of_a_bootstrap_merge_option_by_option(write):
         "booted": ["c"],
         "internet": {"check": True, "host": "a.example", "timeout": 9},
     }
+
+
+def test_the_timeout_of_the_scripts_is_canonical(write):
+    main = write("m.hcl", 'hostname = "x"\nbootstrap {\n  timeout = 60\n}\n')
+
+    assert canonicalize(load_ct_config(main))["bootstrap"] == {"initial": [], "booted": [], "timeout": 60}
+
+
+def test_the_config_and_its_digest_come_from_one_read_of_every_file(write, monkeypatch):
+    write("t.hcl", 'ostype = "centos"\n')
+    main = write("m.hcl", 'includes = ["t.hcl"]\nhostname = "x"\n')
+    reads: list[str] = []
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: reads.append(self.name) or real(self))
+
+    config, digest = load_ct_config_with_digest(main)
+
+    assert config == {"hostname": "x", "ostype": "centos"}
+    assert sorted(reads) == ["m.hcl", "t.hcl"]  # each file once
+    assert digest == config_digest(main)

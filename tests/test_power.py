@@ -1,11 +1,15 @@
 import pytest
-from fake_pve import FakeApi, alma_responses, forbidden
 from proxmoxer import ResourceException
 
+from fake_pve import FakeApi, alma_responses, forbidden
 from proxmox import cli
 from proxmox.apply import ApplyError
+from proxmox.cli import commands
 from proxmox.ct_state import Guest
-from proxmox.power import power_ct
+from proxmox.power import power_ct, start_ct
+from proxmox.tasks import Timing
+
+NO_SLEEP = Timing(sleep=lambda seconds: None)
 
 CT = "nodes/pve/lxc/100"
 UPID = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzstart:100:root@pam:"
@@ -46,7 +50,7 @@ def node(status="running", *, lag=0):
 
 def run(api, action, current, **options):
     messages: list[str] = []
-    power_ct(api, current, action, progress=messages.append, sleep=lambda s: None, **options)
+    power_ct(api, current, action, progress=messages.append, timing=NO_SLEEP, **options)
     return messages
 
 
@@ -86,15 +90,19 @@ def test_restart_gives_up_if_the_ct_does_not_run_again():
     responses[f"{CT}/status/current"] = {"status": "stopped"}
     clock = iter(range(0, 10000, 50))
     with pytest.raises(ApplyError, match="is stopped 120 seconds after the restart task finished"):
-        power_ct(api, guest(), "restart", progress=print, sleep=lambda s: None, monotonic=lambda: next(clock))
+        power_ct(
+            api, guest(), "restart", progress=print, timing=Timing(sleep=lambda s: None, monotonic=lambda: next(clock))
+        )
 
 
 def test_restart_reports_an_empty_state():
     responses, api = node("running")
     responses[f"{CT}/status/current"] = None
     clock = iter(range(0, 10000, 50))
-    with pytest.raises(ApplyError, match="is not running 120 seconds"):
-        power_ct(api, guest(), "restart", progress=print, sleep=lambda s: None, monotonic=lambda: next(clock))
+    with pytest.raises(ApplyError, match="is unknown 120 seconds"):
+        power_ct(
+            api, guest(), "restart", progress=print, timing=Timing(sleep=lambda s: None, monotonic=lambda: next(clock))
+        )
 
 
 def test_restart_reports_api_errors():
@@ -134,14 +142,94 @@ def test_an_unknown_action():
         run(FakeApi({}), "pause", guest())
 
 
+# --- start_ct (also used by apply and bootstrap) ---------------------------------------------
+
+
+START = "nodes/pve/lxc/100/status/start"
+START_UPID = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzstart:100:root@pam:"
+
+
+def stopped_ct_node():
+    responses = alma_responses()
+    responses["cluster/resources"][0]["status"] = "stopped"
+    responses[f"POST {START}"] = START_UPID
+    responses[f"nodes/pve/tasks/{START_UPID}/status"] = {"status": "stopped", "exitstatus": "OK"}
+    return responses, FakeApi(responses)
+
+
+def boot(api, vmid=100):
+    messages: list[str] = []
+    return start_ct(api, "pve", vmid, progress=messages.append, timing=NO_SLEEP), messages
+
+
+def test_a_stopped_ct_is_booted_and_the_task_awaited():
+    responses, api = stopped_ct_node()
+    states = iter([{"status": "running"}, {"status": "stopped", "exitstatus": "OK"}])
+    responses[f"nodes/pve/tasks/{START_UPID}/status"] = lambda **_: next(states)
+
+    started, messages = boot(api)
+
+    assert started is True
+    assert api.writes == [("POST", START, {})]
+    assert messages == ["Booting CT 100 - alma ...", "CT 100 - alma is running."]
+
+
+def test_a_ct_that_runs_is_left_alone():
+    api = FakeApi(alma_responses())
+
+    started, messages = boot(api)
+
+    assert started is False and api.writes == []
+    assert messages == ["CT 100 - alma is already running."]
+
+
+def test_booting_without_a_task_is_fine():
+    responses, api = stopped_ct_node()
+    responses[f"POST {START}"] = None
+
+    assert boot(api)[0] is True
+
+
+@pytest.mark.parametrize("vmid", [999, 100])
+def test_a_ct_that_does_not_exist_cannot_be_booted(vmid):
+    responses, api = stopped_ct_node()
+    if vmid == 100:
+        responses["cluster/resources"][0]["type"] = "qemu"
+
+    with pytest.raises(ApplyError, match=f"cannot boot CT {vmid}: it does not exist"):
+        boot(api, vmid)
+
+    assert api.writes == []
+
+
+def test_a_refused_boot_is_an_error():
+    responses, api = stopped_ct_node()
+    responses[f"POST {START}"] = ResourceException(500, "Internal Server Error", "startup for container '100' failed")
+
+    with pytest.raises(ApplyError, match="booting CT 100 failed: 500 Internal Server Error"):
+        boot(api)
+
+
+def test_a_failed_boot_task_is_an_error():
+    responses, api = stopped_ct_node()
+    responses[f"nodes/pve/tasks/{START_UPID}/status"] = {
+        "status": "stopped",
+        "exitstatus": "command 'lxc-start' failed",
+    }
+    responses[f"nodes/pve/tasks/{START_UPID}/log"] = []
+
+    with pytest.raises(ApplyError, match="task failed"):
+        boot(api)
+
+
 # --- the commands -------------------------------------------------------------------------
 
 
 @pytest.fixture
 def pve(monkeypatch, pve_env):
     def use(responses_and_api):
-        responses, api = responses_and_api
-        monkeypatch.setattr(cli, "create_client", lambda config: api)
+        _responses, api = responses_and_api
+        monkeypatch.setattr(commands, "create_client", lambda config: api)
         return api
 
     return use
@@ -162,7 +250,7 @@ def test_the_commands(pve, capsys, command, status, path, expected):
     assert cli.main(["ct", command, "100"]) == 0
 
     assert [p for _, p, _ in api.writes] == [f"{CT}/status/{path}"]
-    assert expected in capsys.readouterr().out
+    assert expected in capsys.readouterr().err
 
 
 def test_an_unknown_ct_is_an_error(pve, capsys):

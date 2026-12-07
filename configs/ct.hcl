@@ -115,8 +115,19 @@ ostemplate = "local:vztmpl/almalinux-9-default_20240911_amd64.tar.xz"
 
 ## password (string, at least 5 characters)
 ##   Root password set inside the container. It is written here in plain text, so do not commit
-##   a file that contains it; prefer ssh_public_keys.
+##   a file that contains it; prefer ssh_public_keys, or one of the two options below. It is also
+##   part of a stored plan file (which is readable by its owner only); the plan output and --json
+##   show it as (sensitive) (`--json --show-sensitive` prints it).
 # password = "change-me-now"
+##
+## password_env (string, the name of an environment variable) / password_file (string, a path)
+##   The root password, read when the plan is APPLIED: from that variable (of the environment or
+##   the .env file), or from that file (an absolute path or ~/...; one trailing newline is dropped).
+##   The plan, also a stored one, only holds the name or the path, never the password. If the
+##   variable is unset or empty, or the file cannot be read, nothing is applied. Set at most one of
+##   password, password_env and password_file. Examples (not enabled: only one may be set):
+##     password_env  = "CT_ROOT_PASSWORD"
+##     password_file = "~/.secrets/ct-root-password"
 
 ## ssh_public_keys (list of strings)
 ##   Public keys added to root's authorized_keys. One key per entry, on a single line, in
@@ -588,7 +599,9 @@ network "net0" {
 ## read or write them, so this tool edits the file over SSH (`/etc/pve/nodes/<node>/lxc/<id>.conf`).
 ## Only the options listed here are managed; every other line of the file is left as it is.
 ## A managed option is replaced as a whole: once it is in the file here, its lines in the CT
-## config become exactly these rules (an empty list removes them).
+## config become exactly these rules (an empty list removes them). The file is changed under
+## Proxmox's own lock, only if nobody changed it since it was read, and replaced as a whole (a new
+## file is written next to it and renamed into place), so a failure never leaves half a file.
 ##
 ## Needs an SSH login to the node, set in the environment or in `.env`:
 ##   PROXMOX_SSH_PUBKEY  path to your PUBLIC key file, e.g. ~/.ssh/id_ed25519.pub. The matching
@@ -621,13 +634,18 @@ network "net0" {
 ## =============================================================================================
 ## A cloud-init-like first setup that needs no network access to the CT, no SSH server in it and
 ## no state. Both lists hold shell scripts (a heredoc is one script); each runs with `sh -e`, so
-## the first failing command ends it and the apply stops with an error.
+## the first failing command ends it and the apply stops with an error. A script is sent to `sh`
+## on its standard input (never as a command-line argument, which every user of the node could
+## read with `ps`); a command in it that reads standard input gets end-of-file. Its output is shown
+## line by line while it runs.
 ##   initial  run on the PVE host in the CT's root file system with `systemd-nspawn` (the CT is
 ##            NOT booted; it is stopped, its volumes are mounted with `pct mount`, and it is
 ##            started again afterwards). For things that are easiest before the first boot.
 ##   booted   run inside the booted, running CT with `pct exec`, as soon as `pct exec` gets in
 ##            (it is retried until then; the CT is not checked for an address, and for internet
 ##            only if the `internet` block below asks for it).
+##   timeout  seconds each script may run (1 - 86400); a script that runs longer stops the apply
+##            with an error (it may go on running on the node). Default: 1800.
 ##   internet { }  (optional block, for `booted` only) make the CT prove internet access first:
 ##            check    true: the CT has to ping `host` (3 packets, from inside the CT, so it needs
 ##                     `ping`) before the first `booted` script runs. Default: false (no check).
@@ -642,8 +660,12 @@ network "net0" {
 ## created (`--bootstrap` also runs it for an existing CT). If the block exists, the CT is
 ## running afterwards, whatever `boot` says. Needs the SSH login to the node (see `lxc` below) as
 ## root, and the package `systemd-container` (systemd-nspawn) on the node for `initial`.
-## Not part of the CT's configuration: it is never compared with the node.
+## Not part of the CT's configuration: it is never compared with the node. The plan lists every
+## script with its first line and SHA-256; they are listed again right before they run.
+## An unprivileged CT's ID range for systemd-nspawn comes from its lxc.idmap lines if it has them
+## (one contiguous range for users and groups from 0), else it is 100000:65536.
 # bootstrap {
+#   timeout = 1800
 #   internet {
 #     check   = true
 #     host    = "google.com"

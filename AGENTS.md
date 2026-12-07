@@ -8,18 +8,20 @@ Guidance for AI coding agents working in this repository. `CLAUDE.md` only conta
 
 - **`proxmox ct <file.hcl>`**: reads an HCL2 container (CT) definition, compares it with the live CT through the PVE API, prints a plan (always a dry run), and with `--apply` / `--store` applies or stores it.
 - **`proxmox ct destroy|start|shutdown|stop|restart`**: destroy a CT, or power commands for a CT.
-- **`bootstrap { }` block**: shell scripts that run once for a newly created CT (on the node with `systemd-nspawn`, then inside the booted CT with `pct exec`), with an optional `internet { }` check before the `booted` scripts.
+- **`bootstrap { }` block**: shell scripts that run once for a newly created CT (on the node with `systemd-nspawn`, then inside the booted CT with `pct exec`), with an optional `internet { }` check before the `booted` scripts and a per-script `timeout`.
 - **`proxmox ct configure`**: configures the *inside* of a CT by running pyinfra as a subprocess.
 - **`proxmox version`**: prints the PVE version.
+- Every command takes `-v`/`--verbose`, `-q`/`--quiet`, `--debug` and `--log-file PATH`.
 
-Libraries: [proxmoxer](https://github.com/proxmoxer/proxmoxer) (PVE API, plus its `ssh_paramiko` session), [pyinfra](https://github.com/pyinfra-dev/pyinfra) (inside-CT configuration), `python-hcl2` (parsing), `msgpack` (plan files), `paramiko`, `python-dotenv`, `requests`.
+Libraries: [proxmoxer](https://github.com/proxmoxer/proxmoxer) (PVE API, plus its `ssh_paramiko` session class as the base of our SSH login), [pyinfra](https://github.com/pyinfra-dev/pyinfra) (inside-CT configuration), `python-hcl2` (parsing), `msgpack` (plan files), `paramiko`, `python-dotenv`, `requests`.
 
-The project is no longer a stub: `pyproject.toml` has the hatchling build backend, the `proxmox = "proxmox.cli:main"` script, the `pyinfra.connectors` entry point `pve_lxc`, pytest and coverage settings. Read `README.md` (user documentation) and `configs/ct.hcl` (the full, commented list of every HCL option) before changing behaviour. `PLAN.md`, if present, is an unimplemented review/proposal, not a description of the code.
+`pyproject.toml` has the hatchling build backend, the `proxmox = "proxmox.cli:main"` script, the `pyinfra.connectors` entry point `pve_lxc`, and the pytest, coverage, ruff and ty settings. Read `README.md` (user documentation) and `configs/ct.hcl` (the full, commented list of every HCL option) before changing behaviour. `PLAN.md`, if present, is a review/proposal document; check the code, not the plan, for what exists.
 
 ## Mandatory rules
 
 - **Tests are required.** Every function or member implementation and every behavioral change must come with corresponding `pytest` test case(s). Do not consider a change done until its tests exist and pass.
-- **Coverage must stay at or above 80%** (total, across the project). This is the hard floor, enforced by `fail_under` in `pyproject.toml`. The suite is currently at **100% line and branch coverage**: keep it there, and do not leave a new branch untested.
+- **Coverage must stay at or above 80%** (total, across the project). That is the hard floor of this file. The gate in `pyproject.toml` (`[tool.coverage.report] fail_under`) is set to **98** so that a drop is noticed, and the suite is at **100% line and branch coverage**: keep it there, and do not leave a new branch untested.
+- **Lint, format and types must pass**: `uv run ruff check`, `uv run ruff format --check`, `uv run ty check` (CI runs all three in the `lint` job).
 - **Use `uv`** for all dependency and Python management. Assume `uv` is installed on the host. Do not use bare `pip`, `python -m venv`, or `poetry`.
 - **Use `.venv`** as the only working Python environment. Do not create other virtualenvs in the repo.
 - **Use uv's own CPython** `cpython-3.15.2-linux-x86_64-gnu` for `.venv`, not the system interpreter. `requires-python` is `>=3.15`.
@@ -39,20 +41,24 @@ uv sync
 Run tools through `uv` so they resolve against `.venv`:
 
 ```bash
-uv run pytest                              # already adds --cov, --cov-report=term-missing, the HTML report and --cov-fail-under=80 (see addopts)
+uv run pytest                              # adds --cov, the terminal and HTML (coverage/) reports; the gate is fail_under
 uv run pytest tests/test_bootstrap.py -q   # one file
 uv run pytest -q --no-cov -x               # quick run while iterating (then do a full run with coverage before finishing)
+uv run ruff check                          # lint (rules: E,F,W,I,B,UP,SIM,RUF,PL,S,T20; see [tool.ruff.lint])
+uv run ruff format                         # format (line length 120); CI runs ruff format --check
+uv run ty check                            # types; src/ only (the test fakes are duck-typed)
 ```
 
-When adding dependencies, use `uv add <pkg>` for runtime dependencies and `uv add --dev <pkg>` for development tools (e.g. `pytest`, `pytest-cov`). Commit the updated `pyproject.toml` and `uv.lock` together. No linter, formatter or type checker is configured yet; do not assume ruff, mypy or pyright results exist.
+When adding dependencies, use `uv add <pkg>` for runtime dependencies and `uv add --dev <pkg>` for development tools. Commit the updated `pyproject.toml` and `uv.lock` together. `ty` is pinned exactly (`ty==1.2.0`): a new version can add diagnostics, so upgrade it on purpose. All tool configuration lives in `pyproject.toml`, not in separate files.
 
 ## Architecture
 
 Data flow of `proxmox ct <file> --apply`:
 
 ```
-HCL file(s)
-  → ct.load_ct_config          parse (python-hcl2), `includes` merge (_BLOCKS), then validate
+cli.main                       global options, logging (report.configure_logging), dispatch
+  → cli.commands.run_ct        Settings.from_env (once), connect(): API client + SSH shell, ApplyOptions
+  → ct.load_ct_config_with_digest   parse (python-hcl2) every file once, `includes` merge (_BLOCKS), validate, digest
   → ct_validation              schema checks; unknown options are rejected
   → ct_model.canonicalize      "canonical form": plain dicts/lists with normalised values (desired state)
   → plan.build_plan            reads the node through ct_state.PveReader (GET only):
@@ -61,107 +67,120 @@ HCL file(s)
         ct_model.diff_config                           → list[Change]
         ct_checks.run_checks                           → list[Check] (ok / failed / unchecked)
         ct_params.create_steps / update_steps          → list[Step] (API calls as data)
-  → plan_render / planfile     print, or store as a binary plan file
-  → apply.apply_plan           _verified_plan (drift check, --force re-plans) → _validate_steps → run steps
-                               → wait for Proxmox tasks → re-plan to confirm nothing is left
-  → cli.apply_rounds           a second plan/apply round if something is left
-  → bootstrap.bootstrap_ct     only for a CT this apply created (or --bootstrap)
-  → apply.start_ct             boot, if `boot`/--boot/--configure
-  → configure.configure        pyinfra subprocess (--configure)
+  → plan_render / planfile     print, or store as a signed binary plan file
+  → workflow.apply_and_report
+      → apply.apply_plan       _verified_plan (drift check, --force re-plans) → node must exist
+                               → _validate_steps (ct_params.step_problem) → _resolve_secrets → run steps
+                               → tasks: wait for Proxmox tasks → re-plan to confirm nothing is left
+      → workflow.apply_rounds  a second plan/apply round if something is left
+      → workflow.run_bootstrap only for a CT this apply created (or --bootstrap)
+      → power.start_ct         boot, if `boot`/--boot/--configure
+      → workflow.configure_ct  configure.configure: pyinfra subprocess (--configure)
 ```
 
 | Module | Owns |
 | --- | --- |
-| `cli.py` | argparse, prompts, orchestration (`run_ct`, `apply_and_report`, `apply_rounds`, `apply_again`, `run_bootstrap`, `run_destroy`, `run_power`, `run_configure`), error printing |
-| `config.py` | `PveConfig` / `SshConfig` from environment and `.env` |
-| `pve.py` | creates the proxmoxer client |
-| `ssh.py` | `NodeShell`: commands on the node over SSH (agent key, known_hosts only) |
+| `cli/__init__.py` | the entry point `main` (re-exported from `cli/main.py`) |
+| `cli/main.py` | global options, logging setup, running the command, error printing, exit codes (0, 1, 2 internal, 130 interrupted), `error_locations` |
+| `cli/parser.py` | argparse parsers, the by-hand pre-dispatch of `ct destroy/start/.../configure`, `split_global_options`, `ApplyMode`, `VMID_ARG` |
+| `cli/commands.py` | one function per command (`run_ct`, `run_apply_stored`, `run_destroy`, `run_power`, `run_configure`, `print_version`); the only place that reads `Settings` and creates the client (`create_client`) and shell (`create_shell`); `COMMANDS` maps a parser's `run` to a function name |
+| `cli/prompts.py` | every question (`confirmer`, `offline_confirmer`, `confirm_destroy`, `ask_how_to_stop`, `confirm_start`), asked on stderr |
+| `workflow.py` | what follows a plan: `apply_and_report`, `apply_rounds`, `apply_again`, `run_bootstrap`, `configure_ct`; `ApplyOptions` and `Connection` (settings, client, shell) instead of `argparse.Namespace` |
+| `config.py` | `Settings` (PVE login + lazily the SSH login), `PveConfig` / `SshConfig`, `load_environment` (values with their origin) |
+| `report.py` | `Reporter` (progress on stderr, quiet/verbose), `configure_logging`, `sanitize`/`terminal_line` (terminal escapes), `redact`/`hide_secrets`/`is_sensitive` |
+| `pve.py` | creates the proxmoxer client wrapped in `LoggedApi` (debug log of every call); the `Api`/`Resource` protocols |
+| `ssh.py` | `NodeShell` / `PublicKeySession`: commands on the node over SSH (agent key, known_hosts only), each in its own channel with stdin, a timeout and streamed output; `WRITE_SCRIPT`, `STDIN_SCRIPT` |
+| `tasks.py` | `ApplyError`, `Timing`, `run_task`, `wait_for_task` (adaptive polling), `wait_until`, `require_ct` |
 | `ct.py` | HCL loading and include merging, config digest |
-| `ct_validation.py` | option schema and value rules (largest module) |
-| `ct_model.py` | canonical form, defaults/reset tables, diff, reboot notes |
-| `ct_params.py` | turns changes into API parameters (`Step`s) |
+| `ct_validation.py` | option schema and value rules (largest module); `ALIAS_REFERENCE`, `PASSWORD_KEYS`, `MIN_VMID`/`MAX_VMID` |
+| `ct_model.py` | canonical form, the option tables (`SCALAR_OPTIONS`, `BLOCK_OPTIONS`, `VOLUME_OPTIONS`, `ITEM_OPTIONS`, `FIREWALL_OPTIONS`) from which the defaults and reset tables are derived, diff, reboot notes |
+| `ct_params.py` | turns changes into API parameters (`Step`s); `step_problem` (what a step may contain) |
 | `ct_checks.py` | read-only checks against the node (template, storage, bridge, ...) |
-| `ct_raw.py` | raw `lxc.*` and `devN` lines of the CT config file (written over SSH) |
-| `ct_state.py` | `PveReader` (read-only API access), `Guest`, `CurrentCt` |
-| `plan.py`, `plan_model.py`, `plan_render.py`, `planfile.py` | plan building, data classes, text rendering, binary file format |
-| `apply.py` | applying a plan, task waiting, `start_ct` |
-| `destroy.py`, `power.py` | destroy / stop, power commands |
-| `bootstrap.py` | `bootstrap` block, including the optional internet check |
+| `ct_raw.py` | raw `lxc.*` and `devN` lines of the CT config file (written over SSH); `id_map`, `DISK_KEY` |
+| `ct_state.py` | `PveReader` (read-only API access, `find_guest`, `ct_current`), `Guest`, `GuestKind`, `CurrentCt`, `does_not_exist` |
+| `plan.py`, `plan_model.py`, `plan_render.py`, `planfile.py` | plan building; data classes, enums and `parse_change_path`; text rendering (incl. bootstrap scripts); the signed binary file format and its key |
+| `apply.py` | applying a plan (`ApplyInterrupted` on Ctrl-C), step validation, secret resolution |
+| `destroy.py`, `power.py` | destroying a CT; `start_ct`, `stop_ct`, `power_ct` |
+| `bootstrap.py` | `bootstrap` block, including the optional internet check and the ID map |
 | `configure.py` | `proxmox ct configure`: which CT, how to reach it, waiting until online, running pyinfra |
 | `pyinfra_connector.py` | the `@pve_lxc/<node>/<vmid>` pyinfra connector (`pct exec` over SSH) |
 | `pve_firewall_data.py` | generated name tables for the PVE firewall |
 
 ### Terms
 
-- **CT**: an LXC container. VMs (`qemu`) are listed by the API but are never managed; code refuses them.
+- **CT**: an LXC container. VMs (`qemu`) are listed by the API but are never managed; code refuses them (`tasks.require_ct`, `Guest.is_ct`).
 - **Canonical form**: the shared dict representation of both the HCL config and the live CT, so they can be compared. Lists are sorted where order does not matter.
-- **desired / prior / wanted**: `desired` is the canonical configuration, `prior` the live state when the plan was made, `wanted` is `desired` completed with resets for what the file leaves out (existing CTs only).
-- **Step**: one API call (`POST`/`PUT`/`DELETE`), or `METHOD_SSH` (edit of raw config lines) or `METHOD_DESTROY` (destroy a removed mount point's disk).
-- **`prior_digest`** is this tool's hash of the live state (drift detection); **`api_digest`** is Proxmox's own config digest (optimistic lock sent with the config update). Do not confuse them.
-- **Check statuses**: `ok`, `failed` (blocks apply), `unchecked` (could not be verified, always reported, never silently treated as fine).
+- **desired / prior / wanted / config**: `desired` is the canonical configuration, `prior` the live state when the plan was made, `wanted` is `desired` completed with resets for what the file leaves out (existing CTs only). `Plan.config` is the validated configuration `desired` was made from (stored, and re-checked when a plan file is loaded).
+- **Step**: one API call (`POST`/`PUT`/`DELETE`), or `Method.SSH` (edit of raw config lines) or `Method.DESTROY` (destroy a removed mount point's disk). A create step's `password` may be a secret reference `{"env": NAME}` / `{"file": PATH}`, resolved at apply time.
+- **`prior_digest`** is this tool's hash of the live state (drift detection); **`api_digest`** is Proxmox's own config digest (optimistic lock sent with the config update). Do not confuse them with the plan file's SHA-256 (damage) and HMAC (signature).
+- **Check statuses**: `ok`, `failed` (blocks apply), `unchecked` (could not be verified, always reported, never silently treated as fine; e.g. a firewall the token cannot read).
 
 ## Invariants: do not break these
 
-- **Planning never changes the node.** `PveReader` only issues `GET`. Writes happen only in `apply`, `destroy`, `power`, `bootstrap`.
-- **A plan file is untrusted, executable data.** `apply._validate_steps` restricts methods and paths; raw-option and destroy steps are validated separately. Anything new that can be read from a plan and executed (a new step type, a script, a host that ends up in a command) must be validated at apply time. Example: `bootstrap.internet_check` re-validates the `internet` settings of a stored plan because the host becomes an argument of `ping`.
-- **The set of managed things is "the whole truth" for existing CTs.** Whatever the HCL file leaves out is reset to the Proxmox default or removed (`complete_with_defaults`, the `_RESET_*` tables). See README "What the configuration removes". Changes here are behavioural and need README/`configs/ct.hcl` updates.
+- **Planning never changes the node.** `PveReader` only issues `GET`. Writes happen only in `apply`, `destroy`, `power`, `bootstrap` (through `tasks.run_task` or the SSH shell).
+- **A plan file is untrusted, executable data.** It is signed (`planfile`: HMAC-SHA256 with the key in `plan_key_path()`, created on the first `--store`, mode 0600; `--trust-plan` skips only the signature). On load, `planfile.check_plan` re-validates the stored `config`, requires `canonicalize(config) == desired`, a valid node name and secret references the config names. At apply, the node must be in `reader.nodes()`, and `apply._validate_steps` restricts methods, paths and parameters (`ct_params.step_problem`; raw-option and destroy steps separately). Anything new that can be read from a plan and executed (a new step type or parameter, a script, a host that ends up in a command) must be validated at load or apply time. Example: `bootstrap.internet_check` and `script_timeout` re-check the bootstrap settings. A changed plan format bumps `PLAN_VERSION` (now 2).
+- **The set of managed things is "the whole truth" for existing CTs.** Whatever the HCL file leaves out is reset to the Proxmox default or removed (`complete_with_defaults`, the option tables in `ct_model`). See README "What the configuration removes". Changes here are behavioural and need README/`configs/ct.hcl` updates.
 - **Never import `pyinfra` or `pyinfra_cli` in the CLI process.** pyinfra monkey-patches sockets and threads with gevent. `configure.py` runs it as a subprocess; `pyinfra_connector.py` is loaded by pyinfra only and must stay free of proxmoxer/requests and of other `proxmox` modules. The `inventories/host.py` probe also runs in a separate `python -I` process.
-- **Wait loops take injectable `sleep` and `monotonic`.** Tests must never sleep for real. Copy the existing pattern (`wait_for_task`, `wait_until_online`, `_require_internet`).
-- **SSH is strict.** `RejectPolicy` + system known_hosts, login through the SSH agent key matching `PROXMOX_SSH_PUBKEY` (the *public* key file); no private key is read from disk. Raw option and device writes use a lock and a content-digest check on the node.
-- **Secrets stay out of output and credentials stay out of the repo.** Passwords are shown as `(sensitive)` via `plan_render.shown`. `configure.clean_env` strips the PVE API credentials from pyinfra's environment. Note that plan files can contain a root password, so they are written with mode 0600; and `--json` currently prints the configuration as is.
-- **Error handling.** User-facing failures are `ConfigError`, `ApplyError` (and `StateChangedError`), `PlanError`, `PlanFileError`, `ShellError`, plus proxmoxer/requests errors; `cli.main` prints them as `error: ...` and returns 1. Raise one of these with an actionable, full-sentence message instead of letting a raw exception escape. Prompts follow one pattern: ask on a terminal, `--yes` answers yes, no terminal and no `--yes` is an error (see `confirmer`, `confirm_destroy`, `ask_how_to_stop`, `offline_confirmer`).
-- **Output conventions.** There is no `logging` usage: library code reports through a `progress` callback (the CLI passes `print`); the CLI prints results. With `--store -` stdout carries the binary plan, so all messages go to stderr; keep that special case working when adding output to `run_ct`.
+- **Wait loops take a `tasks.Timing`** (clock, pause, timeouts); `NodeShell`'s session takes `sleep`/`monotonic`. Tests must never sleep for real: the autouse fixture `no_real_sleep` replaces `time.sleep` (the defaults look it up when called) and fails a test that asks for more than 30 s in total. Copy the existing pattern (`wait_until`, `wait_for_task`, `wait_until_online`, `_require_internet`).
+- **SSH is strict.** `RejectPolicy` + system known_hosts, login through the SSH agent key matching `PROXMOX_SSH_PUBKEY` (the *public* key file); no private key is read from disk. Data a command needs (scripts, config file content) goes on **stdin**, never in argv (`ps`, `MAX_ARG_STRLEN`); every command has a timeout. Raw option and device writes take Proxmox's lock, check a content digest, and replace the file atomically (temp file + `mv`).
+- **Secrets stay out of output and credentials stay out of the repo.** Values of sensitive keys (`password`, anything with `token` or `secret`) are shown as `(sensitive)` (`plan_render.shown`, `report.hide_secrets`, `report.redact` in logs and error messages, `--json` unless `--show-sensitive`). `password_env`/`password_file` keep the password out of plans. `configure.clean_env` strips the PVE API credentials from pyinfra's environment. Plan files are written with mode 0600.
+- **Text from the node cannot drive the terminal.** `report.sanitize` shows control characters as `\xNN` in rendered plans, task logs, script output and error messages; colours are added after sanitising.
+- **Configuration precedence.** `.env` wins over the environment, but `PROXMOX_HOST` and `PROXMOX_TOKEN_VALUE` must come from the same source (`config._require_same_origin`).
+- **Error handling.** User-facing failures are `ConfigError`, `ApplyError` (and `StateChangedError`, `ApplyInterrupted`), `PlanError`, `PlanFileError`, `ShellError`, plus proxmoxer/requests errors; `cli.main` prints them as `error: ...` and returns 1 (`ApplyInterrupted` and Ctrl-C: 130). Anything else is `internal error: ...` with exit 2 (`--debug` re-raises it). Where an error was raised is only shown with `--debug`. Raise one of the user-facing errors with an actionable, full-sentence message instead of letting a raw exception escape. Prompts follow one pattern (`cli/prompts.py`): ask on a terminal (question on stderr), `--yes` answers yes, no terminal and no `--yes` is an error.
+- **Output conventions.** Standard output carries only a command's result: the rendered plan (plan mode), `--json`, the version, the binary plan of `--store -`. Everything else goes to standard error: library code reports progress through a `progress` callback (the CLI passes a `report.Reporter`), warnings and debug detail through `logging` (`logging.getLogger(__name__)` under `proxmox`, set up by `report.configure_logging`). Library code never calls `print` (ruff `T20` enforces it outside `cli/`; `Reporter.info` is the one exception).
 
 ## Adding or changing a CT option
 
-The option schema is currently spread over several modules. For a new HCL option, check each of these and add tests in the matching test file:
+The option schema is still spread over several modules. For a new HCL option, check each of these and add tests in the matching test file:
 
 1. `ct_validation.py`: allowed keys and value rules (`_TOP_LEVEL_KEYS` or the block's key tuple).
 2. `ct.py`: `_BLOCKS` if it is a block (how includes merge it: `single`, `labelled`, `repeated`; nested blocks go in the inner dict, e.g. `bootstrap` → `internet`).
-3. `ct_model.py`: `canonicalize`, the `*_DEFAULTS` and `_RESET_*` tables, `config_from_api` (reading it back), `diff_config`, `_REBOOT_OPTIONS`.
-4. `ct_params.py`: API parameter mapping for create and update.
+3. `ct_model.py`: `canonicalize`; the option tables (`SCALAR_OPTIONS`, `BLOCK_OPTIONS`, `VOLUME_OPTIONS`, `ITEM_OPTIONS`, `FIREWALL_OPTIONS`: default, and reset value or `NEVER`); `config_from_api` (reading it back); `diff_config`; `_REBOOT_OPTIONS`.
+4. `ct_params.py`: API parameter mapping for create and update, and `_STEP_SHAPES` / `_CONFIG_KEYS` if it adds an API parameter (otherwise a stored plan with it is refused).
 5. `ct_checks.py`: a check, if the value refers to something on the node.
 6. `configs/ct.hcl` and `README.md`.
 
-`tests/schema_helpers.py` (`assert_uses_every_schema_option`) and `tests/test_ct.py::test_the_full_config_uses_every_schema_option` keep `FULL_CT` exhaustive: a new option must appear in it. Options of this tool that are not part of the CT (`boot`, `bootstrap`) are never compared with the node.
+`tests/schema_helpers.py` (`assert_uses_every_schema_option`) and `tests/test_ct.py::test_the_full_config_uses_every_schema_option` keep `FULL_CT` (`tests/ct/snippet.hcl`) exhaustive, including `bootstrap` and `internet`: a new option must appear in it (`password`, `password_env`, `password_file` are alternatives: exactly one is used). `tests/test_ct_model.py` compares the model's option tables with the validation key tuples. Options of this tool that are not part of the CT (`boot`, `bootstrap`) are never compared with the node.
 
 ## Python conventions
 
 These are recommended defaults; follow the existing code when it differs.
 
 - Target the Python version pinned in `.venv` (3.15.2). Use modern syntax, e.g. `X | None` instead of `Optional[X]`.
-- Add type hints to all public functions, methods, and class members. The code uses `Any` for the proxmoxer client (`api: Any`); keep that style until a `Protocol` is introduced.
-- Keep modules small and focused. The CLI entry point is `cli.py:main`; keep the logic it calls in importable modules so it can be tested without invoking the CLI. `cli.py` dispatches `ct destroy`, `ct start|shutdown|stop|restart` and `ct configure` by hand before argparse, because `ct` takes a positional config file; keep that when adding subcommands.
-- Prefer explicit, descriptive names over abbreviations. Use `snake_case` for functions and variables, `PascalCase` for classes, `UPPER_SNAKE_CASE` for constants. Status/kind values are plain string constants (`ACTION_*`, `OP_*`, `CHECK_*`, `METHOD_*`, `VIA_*`), not enums.
+- Add type hints to all public functions, methods, and class members. The API client is typed as `pve.Api` (a `Protocol`: called with a path, returns a `Resource` with `get`/`post`/`put`/`delete`); `ty check` must pass.
+- Keep modules small and focused. The CLI entry point is `proxmox.cli:main`; keep the logic it calls in importable modules (`workflow`, the library modules) so it can be tested without invoking the CLI, and pass settings and options as values (`Settings`, `ApplyOptions`), not `argparse.Namespace`. `cli/parser.py` dispatches `ct destroy`, `ct start|shutdown|stop|restart` and `ct configure` by hand before argparse, because `ct` takes a positional config file; keep that when adding subcommands, and add `_add_global_options` to a new parser.
+- Prefer explicit, descriptive names over abbreviations. Use `snake_case` for functions and variables, `PascalCase` for classes, `UPPER_SNAKE_CASE` for constants. Kinds and statuses are `enum.StrEnum`s (`plan_model.Action`, `Op`, `CheckStatus`, `Method`; `ct_state.GuestKind`; `power.PowerAction`; `configure.Via`; `cli.parser.ApplyMode`); the older `ACTION_*`, `OP_*`, `CHECK_*`, `METHOD_*`, `VIA_*`, `KIND_*` names are aliases of their members. Data fields that come from plan files or the API stay `str` (members compare equal to their strings).
 - Handle errors explicitly. Raise specific exceptions with actionable messages; do not swallow exceptions silently.
 - Do not use mutable default arguments or global mutable state.
 - Keep imports at module top level; avoid `import *`.
-- Many lines are longer than 100 characters; there is no enforced limit. Match the surrounding code and do not reformat unrelated lines.
+- Line length is 120 (ruff format). Do not reformat unrelated code by hand; run `uv run ruff format`.
 
 ## Testing conventions
 
-- Tests live under `tests/`. Files are named `test_*.py` and mostly follow the module they cover (`test_ssh.py`, `test_bootstrap.py`, ...), with larger areas split by topic (`test_cli_plan.py`, `test_cli_configure.py`, `test_ct_include.py`, `test_ct_reference.py`). Put a new test next to the existing tests for that area.
-- Write tests so they run without a live PVE node or network access. `tests/conftest.py` enforces this with autouse fixtures: every test runs in an empty temp directory (no real `.env`), the real proxmoxer client and any socket connection raise `AssertionError`.
-  - Reuse the helpers: `tests/fake_pve.py` (`FakeApi`, `FakeShell`, `alma_responses`, `forbidden`, ...), `plan_samples.py`, `samples.py`, `hcl_helpers.py`, `schema_helpers.py`, and the `pve` fixture in `test_cli_plan.py`, instead of writing new fakes. Sample HCL files are in `tests/ct/`.
+- Tests live under `tests/`. Files are named `test_*.py` and mostly follow the module they cover (`test_ssh.py`, `test_bootstrap.py`, `test_report.py`, ...), with larger areas split by topic (`test_cli.py` for global options and exit codes, `test_cli_plan.py`, `test_cli_configure.py`, `test_ct_include.py`, `test_ct_reference.py`). `stop_ct` is tested in `test_destroy.py`, `start_ct` in `test_power.py`. Put a new test next to the existing tests for that area.
+- Write tests so they run without a live PVE node or network access. `tests/conftest.py` enforces this with autouse fixtures: every test runs in an empty temp directory (no real `.env`; `XDG_CONFIG_HOME` points into it, so the plan key is the test's own), the real proxmoxer client and any socket connection raise `AssertionError`, `time.sleep` never sleeps (`no_real_sleep`), and the `proxmox` logger is reset after each test (`reset_logging`), so `caplog` sees warnings.
+  - Reuse the helpers: `tests/fake_pve.py` (`FakeApi`, which also answers `status/current` from its `cluster/resources` unless a test scripts it; `FakeShell`, `alma_responses`, `forbidden`, ...), `plan_samples.py`, `samples.py`, `hcl_helpers.py`, `schema_helpers.py`, and the `pve` fixture in `test_cli_plan.py`, instead of writing new fakes. Sample HCL files are in `tests/ct/`.
+  - Patch points for CLI tests: `proxmox.cli.commands.create_client` / `create_shell` (and the command functions there, looked up by name), `proxmox.workflow.configure` / `configure_ct` / `apply_plan`, `proxmox.report.use_color`. Pass `tasks.Timing(sleep=..., monotonic=...)` to anything that waits.
   - Mock or stub pyinfra: the CLI test suite replaces the runner; the connector is tested with fakes.
   - Use `tmp_path` and `monkeypatch` for filesystem and environment interaction.
 - Cover both success and failure paths, including invalid input and API error responses.
-- Keep tests deterministic: no reliance on wall-clock time (pass fake `sleep`/`monotonic`, see `Clock` in `test_bootstrap.py`), random values without fixed seeds, or test ordering.
-- Interactive prompts are tested by monkeypatching `sys.stdin.isatty` and `builtins.input`.
+- Keep tests deterministic: no reliance on wall-clock time (pass a fake clock, see `Clock` in `test_bootstrap.py`), random values without fixed seeds, or test ordering.
+- Interactive prompts are tested by monkeypatching `sys.stdin.isatty` and `builtins.input`; the question itself is printed to stderr (check `capsys`), `input()` gets no prompt argument.
+- Progress, warnings and questions are on stderr: assert on `capsys.readouterr().err`; only results (plan, JSON, version, binary plan) are on `.out`.
 
 ## pyinfra / PVE specifics
 
-- This tool does not define pyinfra operations itself; it runs the user's `deploy.py` (see README "Configuring the inside of a CT with pyinfra"). Where operations or example deploys are written, they should be **idempotent**: running the same deploy twice must produce no further changes. Check for existing state before changing it, and test that behavior where practical. Likewise, the apply must be convergent: after it, planning again should show no changes (`apply_plan` verifies this and `cli.apply_rounds` runs one more round if needed).
+- This tool does not define pyinfra operations itself; it runs the user's `deploy.py` (see README "Configuring the inside of a CT with pyinfra"). Where operations or example deploys are written, they should be **idempotent**: running the same deploy twice must produce no further changes. Check for existing state before changing it, and test that behavior where practical. Likewise, the apply must be convergent: after it, planning again should show no changes (`apply_plan` verifies this and `workflow.apply_rounds` runs one more round if needed).
 - Prefer pyinfra's built-in operations over raw shell commands. When a shell command is unavoidable, make it idempotent (guards, `creates=`, or equivalent).
 - Changes to a real PVE node are side effects. Do not run deploys or operations against a live host unless the user asks for it.
-- Never commit credentials, API tokens, host secrets, or real IP/hostnames for private infrastructure. Read them from environment variables or local, git-ignored config. The API login comes from `PROXMOX_HOST`, `PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`, optional `PROXMOX_VERIFY_SSL`; SSH from `PROXMOX_SSH_PUBKEY`, `PROXMOX_SSH_USER`, `PROXMOX_SSH_PORT`. These are read from the environment and a `.env` in the working directory (**the file wins**). `.env` and `/testing` (personal files) are git-ignored; do not read or print their contents.
+- Never commit credentials, API tokens, host secrets, plan keys or real IP/hostnames for private infrastructure. Read them from environment variables or local, git-ignored config. The API login comes from `PROXMOX_HOST`, `PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`, optional `PROXMOX_VERIFY_SSL` and `PROXMOX_CA_BUNDLE`; SSH from `PROXMOX_SSH_PUBKEY`, `PROXMOX_SSH_USER`, `PROXMOX_SSH_PORT`. These are read from the environment and a `.env` in the working directory (**the file wins**, but host and token must come from the same source; a `.env` readable by others is warned about). `.env` and `/testing` (personal files) are git-ignored; do not read or print their contents.
 - Never run anything against a real PVE API yourself. Never even ask the user to do so. Only suggest when printing prompt result summaries if appropriate.
-- Commands that work offline and are safe to run: `proxmox ct <file> --json` (parses and validates only) and the test suite.
+- Commands that work offline and are safe to run: `proxmox ct <file> --json` (parses and validates only), `--help`, and the test suite.
 
 ## Repository hygiene
 
-- **Never commit, amend, tag, or push anything yourself.** Leave changes in the working tree and let the user review and commit them. Only create a commit or push when the user explicitly asks for that specific action.
-- Do not commit `.venv/`, caches (`__pycache__/`, `.pytest_cache/`, `.coverage`), or build artifacts. These and `coverage/` are git-ignored; keep them so.
+- **Never commit, amend, tag, or push anything yourself.** Leave changes in the working tree and let the user review and commit them. Only create a commit or push when the user explicitly asks for that specific action. Do not stage files either.
+- Do not commit `.venv/`, caches (`__pycache__/`, `.pytest_cache/`, `.ruff_cache/`, `.coverage`), or build artifacts. These and `coverage/` (the HTML report) are git-ignored; keep them so.
 - Keep changes minimal and scoped to the task. Do not reformat unrelated files.
-- CI (`.gitlab-ci.yml`) runs `uv run pytest` on the `astral/uv` Python 3.15 image and publishes the coverage report to GitLab Pages for tags. A change that needs a new tool in CI must also update `pyproject.toml`/`uv.lock`.
-- Before reporting a task as complete, run the full test suite with coverage (`uv run pytest`) and report the actual result, including any failures.
+- CI (`.gitlab-ci.yml`) runs two jobs on the `astral/uv` Python 3.15 image: `lint` (`ruff check`, `ruff format --check`, `ty check`) and `test` (`uv run pytest`). For tags, the `pages` job publishes the HTML coverage report (only HTML: the coverage data file is `.coverage`, outside `coverage/`). A change that needs a new tool in CI must also update `pyproject.toml`/`uv.lock`.
+- Before reporting a task as complete, run the full test suite with coverage (`uv run pytest`) and the three lint commands, and report the actual result, including any failures.

@@ -1,33 +1,33 @@
 import os
 import socket
 import subprocess
-import threading
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from fake_pve import FakeApi, forbidden
 from proxmoxer import ResourceException
 
+from fake_pve import FakeApi, forbidden
 from proxmox.config import ConfigError
 from proxmox.configure import (
     DATA_FLAG,
     DEFAULT_WAIT_TIMEOUT,
     DEPLOY_FILE,
+    INTERNET_HOST,
     INVENTORY_FILE,
     INVENTORY_PROBE,
+    PING_TIMEOUT,
     STRIPPED_ENV,
     VIA_PCT,
-    INTERNET_HOST,
-    PING_TIMEOUT,
     WAIT_INTERVAL,
     NodeLogin,
     Online,
     Target,
     build_argv,
-    check_infra_dir,
     candidate_addresses,
+    check_infra_dir,
     check_internet,
     choose_connection,
     clean_env,
@@ -38,21 +38,23 @@ from proxmox.configure import (
     identity_from_hcl,
     inventory_has_hosts,
     inventory_name,
+    network_interfaces,
     pct_inventory_name,
-    ping_command,
     pick_address,
+    ping_command,
     run_pyinfra,
     ssh_responds,
     wait_until_online,
-    network_interfaces,
 )
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import PlanError
 from proxmox.ssh import ShellError
+from proxmox.tasks import Timing
 
 CT = "nodes/pve/lxc/100"
 CONFIG = f"{CT}/config"
 INTERFACES = f"{CT}/interfaces"
+STATE = f"{CT}/status/current"
 ALMA = Guest(vmid=100, name="alma", node="pve", kind="lxc", status="running")
 LO = {"name": "lo", "inet": "127.0.0.1/8", "inet6": "::1/128"}
 ETH0 = {"name": "eth0", "hwaddr": "bc:24:11:00:00:01", "inet": "192.0.2.10/24"}
@@ -108,8 +110,7 @@ def wait(api, *, timeout: float = 10, guest: Guest = ALMA, clock: Clock | None =
         guest,
         timeout=timeout,
         progress=messages.append,
-        sleep=clock.sleep,
-        monotonic=clock.monotonic,
+        timing=Timing(sleep=clock.sleep, monotonic=clock.monotonic),
         internet=internet,
         **options,
     )
@@ -166,7 +167,7 @@ def test_check_infra_dir_needs_a_deploy_file(infra):
 def test_check_infra_dir_needs_deploy_to_be_a_file(infra):
     (infra / DEPLOY_FILE).unlink()
     (infra / DEPLOY_FILE).mkdir()
-    with pytest.raises(ConfigError, match="no deploy.py in"):
+    with pytest.raises(ConfigError, match=r"no deploy.py in"):
         check_infra_dir(infra)
 
 
@@ -253,7 +254,7 @@ def test_find_ct_checks_the_node(tmp_path):
 
 
 def test_find_ct_node_mismatch_without_a_path():
-    with pytest.raises(PlanError, match="but ct.hcl says 'pve'"):
+    with pytest.raises(PlanError, match=r"but ct.hcl says 'pve'"):
         find_ct(reader(), vmid=103, hostname=None, node="pve")
 
 
@@ -353,7 +354,7 @@ def test_an_online_ct_does_not_wait():
 def test_the_ct_config_is_never_read():
     api = FakeApi(online_responses())
     wait(api)
-    assert requested(api) == ["cluster/resources", INTERFACES]
+    assert requested(api) == [STATE, INTERFACES]  # the CT's own state: not the whole cluster
     assert CONFIG not in requested(api)
 
 
@@ -433,6 +434,33 @@ def test_an_api_error_on_the_interfaces_is_retried():
     assert clock.sleeps == [WAIT_INTERVAL]
 
 
+@pytest.mark.parametrize("status", [401, 403, 501])
+def test_a_refused_state_read_is_fatal_at_once(status):
+    responses = online_responses()
+    responses[STATE] = ResourceException(status, "No", "permission check failed")
+    clock = Clock()
+    with pytest.raises(PlanError, match=r"^cannot read the state of CT 100: .*\(needs VM.Audit\)$"):
+        wait(FakeApi(responses), clock=clock)
+    assert clock.sleeps == []
+
+
+def test_a_state_that_cannot_be_read_for_now_is_waited_for():
+    responses = online_responses()
+    answers = iter([ResourceException(500, "Internal Server Error", "node busy"), {"status": "running"}])
+
+    def state(**_):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    responses[STATE] = state
+    online, messages, clock = wait(FakeApi(responses))
+    assert online.guest.status == "running"
+    assert messages[0] == "Waiting for CT 100 - alma: 500 Internal Server Error: node busy"
+    assert clock.sleeps == [2.0]
+
+
 @pytest.mark.parametrize(
     "error",
     [
@@ -475,7 +503,7 @@ def test_timeout_zero_looks_exactly_once():
     with pytest.raises(PlanError, match="after 0 seconds: CT is stopped"):
         wait(api, timeout=0, clock=clock)
 
-    assert requested(api) == ["cluster/resources"]
+    assert requested(api) == [STATE]
     assert clock.sleeps == []
     assert clock.reads == 0
 
@@ -539,7 +567,7 @@ def test_a_crashing_probe_is_an_error(infra):
 
 def test_a_crashing_probe_without_stderr(infra):
     write_inventory(infra, "")
-    with pytest.raises(ConfigError, match="exit status 2$"):
+    with pytest.raises(ConfigError, match=r"exit status 2$"):
         inventory_has_hosts(infra, run=Probe(returncode=2, stdout="", stderr=""))
 
 
@@ -560,7 +588,7 @@ def test_unexpected_probe_output_is_an_error(infra):
         ("hosts = []\n", False),
         ("hosts = [1, 2, None]\n", False),
         ("", False),
-        ('from helper import HOSTS\nhosts = HOSTS\n', True),
+        ("from helper import HOSTS\nhosts = HOSTS\n", True),
     ],
 )
 def test_the_real_probe(infra, text, expected):
@@ -594,52 +622,89 @@ def test_inventory_name(name, expected):
 # --- the pyinfra command ----------------------------------------------------------------
 
 PVE_DATA = [
-    DATA_FLAG, "pve_vmid=100", DATA_FLAG, "pve_node=pve",
-    DATA_FLAG, "pve_hostname=alma",
+    DATA_FLAG,
+    "pve_vmid=100",
+    DATA_FLAG,
+    "pve_node=pve",
+    DATA_FLAG,
+    "pve_hostname=alma",
 ]
 
 
 def test_argv_with_the_user_inventory(infra):
     argv = build_argv(
-        infra=infra, target=Target(ALMA, None), user_inventory=True, ssh_user="root",
-        ssh_port=22, extra=[],
+        infra=infra,
+        target=Target(ALMA, None),
+        user_inventory=True,
+        ssh_user="root",
+        ssh_port=22,
+        extra=[],
     )
     assert argv == [
-        sys.executable, "-m", "pyinfra", "inventories/host.py", "deploy.py",
-        *PVE_DATA, DATA_FLAG, "pve_address=",
+        sys.executable,
+        "-m",
+        "pyinfra",
+        "inventories/host.py",
+        "deploy.py",
+        *PVE_DATA,
+        DATA_FLAG,
+        "pve_address=",
     ]
     assert not any(arg.startswith("ssh_") for arg in argv)
 
 
 def test_argv_with_the_generated_inventory(infra):
     argv = build_argv(
-        infra=infra, target=Target(ALMA, "2001:db8::10"), user_inventory=False, ssh_user="admin",
-        ssh_port=2222, extra=["--dry", "-vv"],
+        infra=infra,
+        target=Target(ALMA, "2001:db8::10"),
+        user_inventory=False,
+        ssh_user="admin",
+        ssh_port=2222,
+        extra=["--dry", "-vv"],
     )
     assert argv == [
-        sys.executable, "-m", "pyinfra", "alma", "deploy.py",
-        *PVE_DATA, DATA_FLAG, "pve_address=2001:db8::10",
-        DATA_FLAG, "ssh_hostname=2001:db8::10", DATA_FLAG, "ssh_user=admin",
-        DATA_FLAG, "ssh_port=2222",
-        "--dry", "-vv",
+        sys.executable,
+        "-m",
+        "pyinfra",
+        "alma",
+        "deploy.py",
+        *PVE_DATA,
+        DATA_FLAG,
+        "pve_address=2001:db8::10",
+        DATA_FLAG,
+        "ssh_hostname=2001:db8::10",
+        DATA_FLAG,
+        "ssh_user=admin",
+        DATA_FLAG,
+        "ssh_port=2222",
+        "--dry",
+        "-vv",
     ]
 
 
 @pytest.mark.parametrize("extra", [[], ["--"], ["--limit", "web", "--", "-x"], ("-y",)])
 def test_extras_are_appended_last_unchanged(infra, extra):
     argv = build_argv(
-        infra=infra, target=Target(ALMA, "192.0.2.10"), user_inventory=False, ssh_user="root",
-        ssh_port=22, extra=extra,
+        infra=infra,
+        target=Target(ALMA, "192.0.2.10"),
+        user_inventory=False,
+        ssh_user="root",
+        ssh_port=22,
+        extra=extra,
     )
-    assert argv[len(argv) - len(extra):] == list(extra)
+    assert argv[len(argv) - len(extra) :] == list(extra)
     assert argv[len(argv) - len(extra) - 1] == "ssh_port=22"
 
 
 def test_argv_uses_ct_id_for_unusable_hostnames(infra):
     guest = Guest(vmid=100, name="a@b", node="pve", kind="lxc", status="running")
     argv = build_argv(
-        infra=infra, target=Target(guest, "192.0.2.10"), user_inventory=False, ssh_user="root",
-        ssh_port=22, extra=[],
+        infra=infra,
+        target=Target(guest, "192.0.2.10"),
+        user_inventory=False,
+        ssh_user="root",
+        ssh_port=22,
+        extra=[],
     )
     assert argv[3] == "ct-100"
     assert "pve_hostname=a@b" in argv
@@ -648,8 +713,12 @@ def test_argv_uses_ct_id_for_unusable_hostnames(infra):
 def test_the_generated_inventory_needs_an_address(infra):
     with pytest.raises(ValueError):
         build_argv(
-            infra=infra, target=Target(ALMA, None), user_inventory=False, ssh_user="root",
-            ssh_port=22, extra=[],
+            infra=infra,
+            target=Target(ALMA, None),
+            user_inventory=False,
+            ssh_user="root",
+            ssh_port=22,
+            extra=[],
         )
 
 
@@ -660,13 +729,28 @@ def test_clean_env_strips_the_api_credentials():
 
     assert clean_env(environ) == {"PATH": "/bin", "PROXMOX_HOST": "pve", "PROXMOX_SSH_USER": "root"}
     assert environ == before
-    assert set(STRIPPED_ENV) == {"PROXMOX_TOKEN_VALUE", "PROXMOX_TOKEN_NAME", "PROXMOX_USER"}
+    assert set(STRIPPED_ENV) == {"PROXMOX_TOKEN_VALUE", "PROXMOX_TOKEN_NAME", "PROXMOX_USER", "PROXMOX_CA_BUNDLE"}
+
+
+def test_clean_env_strips_anything_named_like_a_pve_token_and_keeps_the_rest():
+    environ = {
+        "PROXMOX_TOKEN_OTHER": "x",
+        "proxmox_token_value": "x",
+        "STAGING_TOKEN_VALUE": "x",
+        "MY_APP_PASSWORD": "kept: the deploy may need it",
+        "PATH": "/bin",
+    }
+    assert clean_env(environ) == {"MY_APP_PASSWORD": "kept: the deploy may need it", "PATH": "/bin"}
 
 
 def test_run_pyinfra_runs_the_command(tmp_path):
     status = run_pyinfra(
-        [sys.executable, "-c", "import os, sys; sys.exit(0 if os.environ['X'] == 'y' and "
-         "os.getcwd() == sys.argv[1] else 5)", str(tmp_path)],
+        [
+            sys.executable,
+            "-c",
+            "import os, sys; sys.exit(0 if os.environ['X'] == 'y' and os.getcwd() == sys.argv[1] else 5)",
+            str(tmp_path),
+        ],
         tmp_path,
         {"X": "y", "PATH": os.environ.get("PATH", "")},
     )
@@ -699,8 +783,14 @@ def ssh_silent(address, port):
 
 def run_configure(infra, api, *, runner=None, probe=None, clock=None, messages=None, **options):
     arguments = {
-        "vmid": 100, "hostname": None, "address": None, "ssh_user": "root", "ssh_port": 22,
-        "extra": [], "wait_timeout": DEFAULT_WAIT_TIMEOUT, "ssh_probe": ssh_answers,
+        "vmid": 100,
+        "hostname": None,
+        "address": None,
+        "ssh_user": "root",
+        "ssh_port": 22,
+        "extra": [],
+        "wait_timeout": DEFAULT_WAIT_TIMEOUT,
+        "ssh_probe": ssh_answers,
     } | options
     clock = clock or Clock()
     return configure(
@@ -709,8 +799,7 @@ def run_configure(infra, api, *, runner=None, probe=None, clock=None, messages=N
         progress=(messages if messages is not None else []).append,
         runner=runner if runner is not None else Runner(),
         probe=probe if probe is not None else Probe(stdout="0\n"),
-        sleep=clock.sleep,
-        monotonic=clock.monotonic,
+        timing=Timing(sleep=clock.sleep, monotonic=clock.monotonic),
         **arguments,
     )
 
@@ -726,7 +815,7 @@ def test_configure_runs_pyinfra_with_the_generated_inventory(infra, monkeypatch)
     status = run_configure(infra, api, runner=runner, messages=messages, extra=["--dry"])
 
     assert status == 3
-    (argv, cwd, env), = runner.calls
+    ((argv, cwd, env),) = runner.calls
     assert argv[3:5] == ["alma", "deploy.py"]
     assert "ssh_hostname=192.0.2.10" in argv
     assert argv[-1] == "--dry"
@@ -749,8 +838,14 @@ def test_configure_with_the_user_inventory(infra):
     runner = Runner()
     messages: list[str] = []
 
-    run_configure(infra, FakeApi(online_responses()), runner=runner, probe=Probe(stdout="1\n"),
-                  messages=messages, address="10.0.0.1")
+    run_configure(
+        infra,
+        FakeApi(online_responses()),
+        runner=runner,
+        probe=Probe(stdout="1\n"),
+        messages=messages,
+        address="10.0.0.1",
+    )
 
     argv = runner.calls[0][0]
     assert argv[3] == "inventories/host.py"
@@ -775,8 +870,14 @@ def test_configure_always_waits_first(infra, variant):
     probe = Probe(stdout="1\n" if variant == "user inventory" else "0\n")
 
     with pytest.raises(PlanError, match="is not running and online after 4 seconds"):
-        run_configure(infra, FakeApi(responses), runner=runner, probe=probe, wait_timeout=4,
-                      address="10.0.0.1" if variant == "address" else None)
+        run_configure(
+            infra,
+            FakeApi(responses),
+            runner=runner,
+            probe=probe,
+            wait_timeout=4,
+            address="10.0.0.1" if variant == "address" else None,
+        )
 
     assert runner.calls == []
     assert probe.calls == []
@@ -800,15 +901,14 @@ def test_configure_without_a_network_needs_an_address(infra):
     with pytest.raises(PlanError) as error:
         run_configure(infra, api, runner=runner, via="ssh")
     assert str(error.value) == (
-        "CT 100 has no network interface, so there is no address to connect to "
-        "(use --address or an inventory file)"
+        "CT 100 has no network interface, so there is no address to connect to (use --address or an inventory file)"
     )
     assert runner.calls == []
 
 
 def test_configure_reports_that_pyinfra_cannot_run(infra):
     runner = Runner(error=FileNotFoundError(2, "No such file or directory"))
-    with pytest.raises(ConfigError, match="^cannot run pyinfra: .*No such file or directory"):
+    with pytest.raises(ConfigError, match=r"^cannot run pyinfra: .*No such file or directory"):
         run_configure(infra, FakeApi(online_responses()), runner=runner)
 
 
@@ -843,7 +943,7 @@ def test_configure_needs_an_identity(infra):
 
 def test_configure_checks_the_node_of_the_ct_file(infra):
     (infra / "ct.hcl").write_text('vmid = 100\nnode = "pve2"\n', encoding="utf-8")
-    with pytest.raises(PlanError, match="CT 100 is on node 'pve', but .*ct.hcl says 'pve2'"):
+    with pytest.raises(PlanError, match=r"CT 100 is on node 'pve', but .*ct.hcl says 'pve2'"):
         run_configure(infra, FakeApi(online_responses()), vmid=None)
 
 
@@ -858,9 +958,17 @@ def test_configure_reads_a_real_inventory(infra):
     write_inventory(infra, 'hosts = ["@local"]\n')
     runner = Runner()
     configure(
-        infra=infra, reader=PveReader(FakeApi(online_responses())), vmid=100, hostname=None,
-        address=None, ssh_user="root", ssh_port=22, extra=[], wait_timeout=0,
-        progress=lambda message: None, runner=runner,
+        infra=infra,
+        reader=PveReader(FakeApi(online_responses())),
+        vmid=100,
+        hostname=None,
+        address=None,
+        ssh_user="root",
+        ssh_port=22,
+        extra=[],
+        wait_timeout=0,
+        progress=lambda message: None,
+        runner=runner,
     )
     assert runner.calls[0][0][3] == "inventories/host.py"
 
@@ -869,9 +977,7 @@ def test_configure_reads_a_real_inventory(infra):
 
 
 def _pyinfra_available() -> bool:
-    result = subprocess.run(
-        [sys.executable, "-c", "import pyinfra"], capture_output=True, check=False
-    )
+    result = subprocess.run([sys.executable, "-c", "import pyinfra"], capture_output=True, check=False)
     return result.returncode == 0
 
 
@@ -889,8 +995,12 @@ def test_the_real_pyinfra_receives_the_data(infra, tmp_path):
     )
     write_inventory(infra, 'hosts = ["@local"]\n')
     argv = build_argv(
-        infra=infra, target=Target(ALMA, None), user_inventory=True, ssh_user="root",
-        ssh_port=22, extra=["--yes"],
+        infra=infra,
+        target=Target(ALMA, None),
+        user_inventory=True,
+        ssh_user="root",
+        ssh_port=22,
+        extra=["--yes"],
     )
 
     status = run_pyinfra(argv, infra, clean_env(os.environ))
@@ -1012,8 +1122,13 @@ def choose(via, address="192.0.2.10", *, probe=ssh_answers, login=LOGIN, port=22
         return probe(address, port)
 
     target = choose_connection(
-        ALMA, via=via, addresses=[address] if isinstance(address, str) else (address or []),
-        ssh_port=port, node_login=login, progress=messages.append, ssh_probe=ssh_probe,
+        ALMA,
+        via=via,
+        addresses=[address] if isinstance(address, str) else (address or []),
+        ssh_port=port,
+        node_login=login,
+        progress=messages.append,
+        ssh_probe=ssh_probe,
     )
     return target, messages, probed
 
@@ -1057,7 +1172,7 @@ def test_forced_pct_does_not_probe():
 
 @pytest.mark.parametrize("via", ["pct", "auto"])
 def test_pct_needs_a_node_login(via):
-    with pytest.raises(ConfigError, match="pct exec needs an SSH login .* PROXMOX_SSH_PUBKEY"):
+    with pytest.raises(ConfigError, match=r"pct exec needs an SSH login .* PROXMOX_SSH_PUBKEY"):
         choose(via, probe=ssh_silent, login=None)
 
 
@@ -1069,7 +1184,11 @@ def test_an_unknown_connection_is_a_programming_error():
 def test_choose_connection_probes_with_ssh_responds_by_default():
     with pytest.raises(AssertionError, match="network connection"):  # the guard of conftest
         choose_connection(
-            ALMA, via="auto", addresses=["192.0.2.10"], ssh_port=22, node_login=LOGIN,
+            ALMA,
+            via="auto",
+            addresses=["192.0.2.10"],
+            ssh_port=22,
+            node_login=LOGIN,
             progress=print,
         )
 
@@ -1078,21 +1197,35 @@ def test_describe_connection():
     assert describe_connection(Target(ALMA, "192.0.2.10")) == "192.0.2.10"
     assert describe_connection(Target(ALMA, None)) == "inventories/host.py"
     login = NodeLogin("2001:db8::1", "admin", 2222)
-    assert describe_connection(Target(ALMA, None, VIA_PCT, login)) == (
-        "pct exec through admin@[2001:db8::1]:2222"
-    )
+    assert describe_connection(Target(ALMA, None, VIA_PCT, login)) == ("pct exec through admin@[2001:db8::1]:2222")
 
 
 def test_argv_with_pct_exec(infra):
     argv = build_argv(
-        infra=infra, target=Target(ALMA, None, VIA_PCT, NodeLogin("pve.example.invalid", "root", 2200)),
-        user_inventory=False, ssh_user="ignored", ssh_port=22, extra=["--dry"],
+        infra=infra,
+        target=Target(ALMA, None, VIA_PCT, NodeLogin("pve.example.invalid", "root", 2200)),
+        user_inventory=False,
+        ssh_user="ignored",
+        ssh_port=22,
+        extra=["--dry"],
     )
     assert argv == [
-        sys.executable, "-m", "pyinfra", "@pve_lxc/pve/100", "deploy.py",
-        *PVE_DATA, DATA_FLAG, "pve_address=",
-        DATA_FLAG, "ssh_hostname=pve.example.invalid", DATA_FLAG, "ssh_user=root",
-        DATA_FLAG, "ssh_port=2200", DATA_FLAG, "ssh_strict_host_key_checking=yes",
+        sys.executable,
+        "-m",
+        "pyinfra",
+        "@pve_lxc/pve/100",
+        "deploy.py",
+        *PVE_DATA,
+        DATA_FLAG,
+        "pve_address=",
+        DATA_FLAG,
+        "ssh_hostname=pve.example.invalid",
+        DATA_FLAG,
+        "ssh_user=root",
+        DATA_FLAG,
+        "ssh_port=2200",
+        DATA_FLAG,
+        "ssh_strict_host_key_checking=yes",
         "--dry",
     ]
 
@@ -1100,8 +1233,12 @@ def test_argv_with_pct_exec(infra):
 def test_argv_with_pct_exec_needs_a_login(infra):
     with pytest.raises(ValueError):
         build_argv(
-            infra=infra, target=Target(ALMA, None, VIA_PCT), user_inventory=False,
-            ssh_user="root", ssh_port=22, extra=[],
+            infra=infra,
+            target=Target(ALMA, None, VIA_PCT),
+            user_inventory=False,
+            ssh_user="root",
+            ssh_port=22,
+            extra=[],
         )
 
 
@@ -1110,8 +1247,12 @@ def test_configure_falls_back_to_pct_exec(infra):
     messages: list[str] = []
 
     status = run_configure(
-        infra, FakeApi(online_responses()), runner=runner, messages=messages,
-        ssh_probe=ssh_silent, node_login=LOGIN,
+        infra,
+        FakeApi(online_responses()),
+        runner=runner,
+        messages=messages,
+        ssh_probe=ssh_silent,
+        node_login=LOGIN,
     )
 
     assert status == 0
@@ -1136,7 +1277,10 @@ def test_configure_uses_pct_exec_for_a_ct_without_network(infra):
 def test_configure_probes_an_explicit_address(infra):
     probed = []
     run_configure(
-        infra, FakeApi(online_responses()), address="ct.example.invalid", ssh_port=2222,
+        infra,
+        FakeApi(online_responses()),
+        address="ct.example.invalid",
+        ssh_port=2222,
         ssh_probe=lambda address, port: probed.append((address, port)) or True,
     )
     assert probed == [("ct.example.invalid", 2222)]
@@ -1149,17 +1293,24 @@ def test_configure_never_probes_with_the_user_inventory(infra):
         raise AssertionError("the user's inventory is used as is")
 
     runner = Runner()
-    run_configure(infra, FakeApi(online_responses()), runner=runner, probe=Probe(stdout="1\n"),
-                  ssh_probe=no_probe, via="pct")
+    run_configure(
+        infra, FakeApi(online_responses()), runner=runner, probe=Probe(stdout="1\n"), ssh_probe=no_probe, via="pct"
+    )
     assert runner.calls[0][0][3] == "inventories/host.py"
 
 
 def test_the_cli_process_never_imports_pyinfra():
     result = subprocess.run(
-        [sys.executable, "-I", "-c",
-         "import sys, proxmox.cli, proxmox.configure; "
-         "print(sorted({m.split('.')[0] for m in sys.modules} & {'pyinfra', 'pyinfra_cli', 'gevent'}))"],
-        capture_output=True, text=True, check=True,
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            "import sys, proxmox.cli, proxmox.configure; "
+            "print(sorted({m.split('.')[0] for m in sys.modules} & {'pyinfra', 'pyinfra_cli', 'gevent'}))",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
     )
     assert result.stdout.strip() == "[]"
 
@@ -1203,7 +1354,16 @@ def test_a_declined_start_stops_everything(infra):
 
 def test_the_ping_command():
     assert ping_command(ALMA) == [
-        "timeout", str(PING_TIMEOUT), "pct", "exec", "100", "--", "ping", "-c", "3", INTERNET_HOST,
+        "timeout",
+        str(PING_TIMEOUT),
+        "pct",
+        "exec",
+        "100",
+        "--",
+        "ping",
+        "-c",
+        "3",
+        INTERNET_HOST,
     ]
     assert INTERNET_HOST == "google.com"
 
@@ -1222,13 +1382,16 @@ def runs(status=0, stdout="", stderr="", error=None):
     [
         (runs(0), None),
         (runs(124), "no internet access yet: ping google.com hung for 30 seconds"),
-        (runs(2, stderr="ping: google.com: Temporary failure in name resolution\n"),
-         "no internet access yet: ping google.com failed (ping: google.com: Temporary failure in name resolution)"),
-        (runs(1, stdout="3 packets transmitted, 0 received\n"),
-         "no internet access yet: ping google.com failed (3 packets transmitted, 0 received)"),
+        (
+            runs(2, stderr="ping: google.com: Temporary failure in name resolution\n"),
+            "no internet access yet: ping google.com failed (ping: google.com: Temporary failure in name resolution)",
+        ),
+        (
+            runs(1, stdout="3 packets transmitted, 0 received\n"),
+            "no internet access yet: ping google.com failed (3 packets transmitted, 0 received)",
+        ),
         (runs(255), "no internet access yet: ping google.com failed (exit status 255)"),
-        (runs(error=ShellError("SSH to root@pve failed")),
-         "cannot check the internet access: SSH to root@pve failed"),
+        (runs(error=ShellError("SSH to root@pve failed")), "cannot check the internet access: SSH to root@pve failed"),
     ],
 )
 def test_check_internet(run, expected):
@@ -1253,7 +1416,7 @@ def test_the_wait_goes_on_until_the_ping_works():
 
 
 def test_a_ping_that_never_works_times_out_with_its_reason():
-    with pytest.raises(PlanError, match="after 4 seconds: no internet access yet: ping google.com failed"):
+    with pytest.raises(PlanError, match=r"after 4 seconds: no internet access yet: ping google.com failed"):
         wait(
             FakeApi(online_responses()),
             timeout=4,
@@ -1278,8 +1441,9 @@ def test_configure_waits_for_the_internet_before_pyinfra(infra):
     problems = iter(["no internet access yet: ping google.com hung for 30 seconds", None])
     messages: list[str] = []
 
-    run_configure(infra, FakeApi(online_responses()), runner=runner, messages=messages,
-                  internet=lambda guest: next(problems))
+    run_configure(
+        infra, FakeApi(online_responses()), runner=runner, messages=messages, internet=lambda guest: next(problems)
+    )
 
     assert len(runner.calls) == 1
     assert messages[0].startswith("Waiting for CT 100 - alma: no internet access yet")
@@ -1288,8 +1452,13 @@ def test_configure_waits_for_the_internet_before_pyinfra(infra):
 def test_configure_does_not_run_pyinfra_without_internet(infra):
     runner = Runner()
     with pytest.raises(PlanError, match="no internet access yet"):
-        run_configure(infra, FakeApi(online_responses()), runner=runner, wait_timeout=0,
-                      internet=lambda guest: "no internet access yet: x")
+        run_configure(
+            infra,
+            FakeApi(online_responses()),
+            runner=runner,
+            wait_timeout=0,
+            internet=lambda guest: "no internet access yet: x",
+        )
     assert runner.calls == []
 
 
@@ -1301,9 +1470,7 @@ ETH1_V6 = {"name": "eth1", "inet6": "2001:db8:1::10/64", "inet": "169.254.1.1/16
 
 def test_candidate_addresses_cover_all_interfaces_in_order():
     interfaces = [LO, ETH1_V6, ETH0_BOTH]
-    assert candidate_addresses(interfaces, ["eth0", "eth1"]) == [
-        "192.0.2.10", "2001:db8::10", "2001:db8:1::10"
-    ]
+    assert candidate_addresses(interfaces, ["eth0", "eth1"]) == ["192.0.2.10", "2001:db8::10", "2001:db8:1::10"]
     assert candidate_addresses(interfaces, ["eth1"]) == ["2001:db8:1::10"]
     assert candidate_addresses(interfaces, []) == []
     assert candidate_addresses([ETH0_BOTH, ETH0_BOTH], ["eth0", "eth0"]) == ["192.0.2.10", "2001:db8::10"]
@@ -1312,7 +1479,8 @@ def test_candidate_addresses_cover_all_interfaces_in_order():
 def test_the_next_address_is_tried_when_ssh_does_not_answer_on_the_first():
     answering = {"2001:db8:1::10"}
     target, messages, probed = choose(
-        "auto", ["2001:db8::10", "2001:db8:1::10", "192.0.2.5"],
+        "auto",
+        ["2001:db8::10", "2001:db8:1::10", "192.0.2.5"],
         probe=lambda address, port: address in answering,
     )
 
@@ -1355,8 +1523,12 @@ def test_configure_connects_to_the_second_interface_if_the_first_has_no_sshd(inf
 def test_an_explicit_address_is_the_only_one_tried(infra):
     probed = []
     run_configure(
-        infra, FakeApi(online_responses()), runner=Runner(), address="ct.example.invalid",
-        ssh_probe=lambda address, port: probed.append(address) or False, node_login=LOGIN,
+        infra,
+        FakeApi(online_responses()),
+        runner=Runner(),
+        address="ct.example.invalid",
+        ssh_probe=lambda address, port: probed.append(address) or False,
+        node_login=LOGIN,
     )
     assert probed == ["ct.example.invalid"]
 
@@ -1375,6 +1547,7 @@ def test_the_wait_names_the_ping_host():
 
 def test_configure_passes_the_ping_host_on(infra):
     messages: list[str] = []
-    run_configure(infra, FakeApi(online_responses()), messages=messages, internet=lambda guest: None,
-                  internet_host="example.org")
+    run_configure(
+        infra, FakeApi(online_responses()), messages=messages, internet=lambda guest: None, internet_host="example.org"
+    )
     assert "CT 100 - alma can reach example.org" in messages

@@ -1,4 +1,6 @@
+import logging
 import socket
+import time
 from pathlib import Path
 from typing import Any
 
@@ -9,9 +11,42 @@ from proxmox import pve
 
 @pytest.fixture(autouse=True)
 def isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Run every test in an empty directory so no real ``.env`` is picked up."""
+    """Run every test in an empty directory so no real ``.env`` is picked up.
+
+    The plan key (``~/.config/proxmox/plan.key``) goes to a directory of the test as well.
+    """
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
     return tmp_path
+
+
+@pytest.fixture(autouse=True)
+def no_real_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Tests never sleep: ``time.sleep`` returns at once (the code looks it up when it sleeps).
+
+    A test that asks for more than 30 seconds in total is stuck in a wait loop with the real
+    clock: it fails instead of running until the loop's timeout. Tests that wait pass a ``Timing``.
+    """
+    asked: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        asked.append(seconds)
+        if sum(asked) > 30:
+            raise AssertionError(f"a test waited {sum(asked):g} seconds with the real clock; pass a Timing")
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    return asked
+
+
+@pytest.fixture(autouse=True)
+def reset_logging():
+    """``cli.main`` sets up the ``proxmox`` logger; give every test a fresh one (caplog sees it)."""
+    yield
+    logger = logging.getLogger("proxmox")
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+    logger.setLevel(logging.NOTSET)
+    logger.propagate = True
 
 
 @pytest.fixture(autouse=True)
@@ -19,7 +54,7 @@ def forbid_real_pve(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make it impossible for a test to talk to a real Proxmox API.
 
     Tests that need a client use ``fake_proxmox_api`` (which replaces this guard) or patch
-    ``proxmox.cli.create_client`` with a fake.
+    ``proxmox.cli.commands.create_client`` with a fake.
     """
 
     def refuse(*args: Any, **kwargs: Any) -> None:
@@ -51,6 +86,7 @@ class FakeVersionEndpoint:
             raise self._error
         return self._response
 
+
 class FakeEndpoint:
     def __init__(self, response: Any, error: Exception | None = None):
         self._response = response
@@ -65,7 +101,7 @@ class FakeEndpoint:
 class FakeProxmoxAPI:
     """Stand-in for ``proxmoxer.ProxmoxAPI`` that never touches the network."""
 
-    instances: list["FakeProxmoxAPI"] = []
+    instances: list[FakeProxmoxAPI] = []
     responses: dict[str, Any] = {}
     error: Exception | None = None
 
@@ -121,7 +157,7 @@ def fake_proxmox_api(monkeypatch: pytest.MonkeyPatch) -> type[FakeProxmoxAPI]:
                 "content": "vztmpl",
                 "format": "tgz",
             },
-        ]
+        ],
     }
     FakeProxmoxAPI.error = None
     monkeypatch.setattr(pve, "ProxmoxAPI", FakeProxmoxAPI)

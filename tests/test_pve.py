@@ -1,8 +1,9 @@
 import pytest
 from proxmoxer import ResourceException
 
+from fake_pve import FakeApi
 from proxmox.config import PveConfig
-from proxmox.pve import create_client, get_version
+from proxmox.pve import LoggedApi, create_client, get_version
 
 
 def make_config(verify_ssl: bool = True) -> PveConfig:
@@ -18,9 +19,10 @@ def make_config(verify_ssl: bool = True) -> PveConfig:
 def test_create_client_passes_token_credentials(fake_proxmox_api):
     client = create_client(make_config(verify_ssl=False))
 
-    assert client is fake_proxmox_api.instances[0]
-    assert client.host == "pve.example.invalid"
-    assert client.kwargs == {
+    real = fake_proxmox_api.instances[0]
+    assert isinstance(client, LoggedApi) and client._client is real
+    assert client.host == "pve.example.invalid"  # attributes of the real client are passed through
+    assert real.kwargs == {
         "user": "root@pam",
         "token_name": "proxmox-cli",
         "token_value": "secret",
@@ -28,10 +30,36 @@ def test_create_client_passes_token_credentials(fake_proxmox_api):
     }
 
 
+def test_create_client_verifies_with_the_ca_bundle(fake_proxmox_api, tmp_path):
+    config = PveConfig(host="h", user="u", token_name="t", token_value="v", ca_bundle=tmp_path / "ca.pem")
+
+    create_client(config)
+
+    assert fake_proxmox_api.instances[0].kwargs["verify_ssl"] == str(tmp_path / "ca.pem")
+
+
+def test_every_api_call_is_logged_without_secrets(caplog):
+    caplog.set_level("DEBUG", logger="proxmox")
+    api = LoggedApi(FakeApi({"nodes": [{"node": "pve"}], "POST nodes/pve/lxc": "UPID:x"}))
+
+    assert api("nodes").get() == [{"node": "pve"}]
+    assert api("nodes/pve/lxc").post(vmid=100, password="hunter22") == "UPID:x"
+    api("nodes/pve/lxc/100/config").put(cores=1)
+    api("nodes/pve/lxc/100").delete()
+    with pytest.raises(ResourceException):
+        api("missing").get()
+
+    assert "api GET nodes {}" in caplog.text
+    assert "api POST nodes/pve/lxc {'vmid': 100, 'password': '(sensitive)'}" in caplog.text
+    assert "api PUT nodes/pve/lxc/100/config {'cores': 1}" in caplog.text
+    assert "api DELETE nodes/pve/lxc/100 {}" in caplog.text
+    assert "api GET missing {} failed after" in caplog.text
+    assert "hunter22" not in caplog.text
+
+
 def test_get_version_returns_version_string(fake_proxmox_api):
     client = create_client(make_config())
 
-    print(get_version(client))
     assert get_version(client) == "8.2.4"
 
 

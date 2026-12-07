@@ -1,17 +1,19 @@
+import time
 from dataclasses import replace
 from typing import Any
 
 import pytest
 import requests
+from proxmoxer import ResourceException
+
 from fake_pve import ALMA_CONF, FakeApi, FakeShell, alma_responses, alma_shell, forbidden
 from hcl_helpers import parse
 from plan_samples import alma_config, build, drifted_responses, new_ct_responses
-from proxmoxer import ResourceException
-
-from proxmox.apply import ApplyError, StateChangedError, apply_plan
+from proxmox.apply import ApplyError, ApplyInterrupted, StateChangedError, apply_plan
 from proxmox.plan import PlanError
 from proxmox.plan_model import Check, Step, state_digest
 from proxmox.ssh import ShellError
+from proxmox.tasks import Timing
 
 UPID = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzcreate:101:root@pam:"
 STATUS = f"nodes/pve/tasks/{UPID}/status"
@@ -21,18 +23,21 @@ ALMA_HCL = (
 )
 
 
-def run(plan, api, *, force=False, confirm=lambda guest: True, **options):
+def run(
+    plan, api, *, force=False, confirm=lambda guest: True, task_timeout=1800.0, monotonic=time.monotonic, **options
+):
     """Apply a plan without sleeping; returns the result, the messages and the sleeps."""
     messages: list[str] = []
     sleeps: list[float] = []
     options.setdefault("shell", alma_shell())
+    timing = Timing(task_timeout=task_timeout, sleep=sleeps.append, monotonic=monotonic)
     result = apply_plan(
         plan,
         api,
         force=force,
         confirm=confirm,
         progress=messages.append,
-        sleep=sleeps.append,
+        timing=timing,
         **options,
     )
     return result, messages, sleeps
@@ -191,7 +196,9 @@ def test_added_and_removed_things_are_described():
     with pytest.raises(StateChangedError) as raised:
         run(drifted_plan(), FakeApi(responses))
 
-    assert any(line.startswith("mount_point[/srv]: was {") and line.endswith("now (unset)") for line in raised.value.lines)
+    assert any(
+        line.startswith("mount_point[/srv]: was {") and line.endswith("now (unset)") for line in raised.value.lines
+    )
     assert any(line.startswith("network[net3]: was (unset) when planned, now {") for line in raised.value.lines)
 
 
@@ -222,9 +229,7 @@ def test_a_ct_that_disappeared_is_a_change_and_force_creates_it_again():
 
 def test_an_id_that_now_belongs_to_a_virtual_machine_is_never_forced():
     responses = drifted_responses()
-    responses["cluster/resources"] = [
-        {"type": "qemu", "vmid": 100, "name": "database", "node": "pve"}
-    ]
+    responses["cluster/resources"] = [{"type": "qemu", "vmid": 100, "name": "database", "node": "pve"}]
 
     for force in (False, True):
         with pytest.raises(ApplyError, match="ID 100 now belongs to a virtual machine"):
@@ -269,15 +274,15 @@ def creation_node(vmid: int = 101) -> tuple[dict[str, Any], FakeApi]:
 
 def test_a_new_ct_gets_a_free_id_and_the_task_is_awaited():
     plan = build(new_ct_responses())[0]
-    responses, api = creation_node()
+    _responses, api = creation_node()
 
-    result, messages, sleeps = run(plan, api, poll_interval=3.0)
+    result, messages, sleeps = run(plan, api)
 
     create, *firewall = api.writes  # the raw LXC options are not an API call
     assert create[:2] == ("POST", "nodes/pve/lxc")
     assert create[2]["vmid"] == 101 and isinstance(create[2]["vmid"], int)
     assert all(path.startswith("nodes/pve/lxc/101/firewall") for _, path, _ in firewall)
-    assert sleeps == [3.0]  # the task was still running once
+    assert sleeps == [0.25]  # the task was still running once; the first look comes early
     assert result.vmid == 101 and result.remaining == []
     assert "Applying 10 step(s) to CT 101 on node pve:" in messages[1]
 
@@ -336,9 +341,7 @@ def test_a_hostname_that_appeared_since_the_plan_is_a_change():
     with pytest.raises(StateChangedError) as raised:
         run(plan, api)
 
-    assert raised.value.lines == [
-        "CT 100 - alma now exists (the plan assumed no CT is named 'alma')"
-    ]
+    assert raised.value.lines == ["CT 100 - alma now exists (the plan assumed no CT is named 'alma')"]
     assert api.writes == []
 
 
@@ -473,9 +476,9 @@ def test_every_http_method_is_used_for_its_step():
     plan = replace(
         plan,
         steps=[
-            Step("DELETE", "nodes/pve/lxc/100/firewall/rules/3", {"x": 1}, "delete"),
-            Step("POST", "nodes/pve/lxc/100/firewall/rules", {"y": 2}, "post"),
-            Step("PUT", "nodes/pve/lxc/100/config", {"z": 3}, "put"),
+            Step("DELETE", "nodes/pve/lxc/100/firewall/rules/3", {}, "delete"),
+            Step("POST", "nodes/pve/lxc/100/firewall/rules", {"type": "in", "action": "ACCEPT"}, "post"),
+            Step("PUT", "nodes/pve/lxc/100/config", {"cores": 3}, "put"),
         ],
     )
     api = converging(drifted_responses(), alma_responses)
@@ -483,9 +486,9 @@ def test_every_http_method_is_used_for_its_step():
     run(plan, api)
 
     assert api.writes == [
-        ("DELETE", "nodes/pve/lxc/100/firewall/rules/3", {"x": 1}),
-        ("POST", "nodes/pve/lxc/100/firewall/rules", {"y": 2}),
-        ("PUT", "nodes/pve/lxc/100/config", {"z": 3}),
+        ("DELETE", "nodes/pve/lxc/100/firewall/rules/3", {}),
+        ("POST", "nodes/pve/lxc/100/firewall/rules", {"type": "in", "action": "ACCEPT"}),
+        ("PUT", "nodes/pve/lxc/100/config", {"cores": 3}),
     ]
 
 
@@ -513,9 +516,72 @@ def test_steps_outside_the_ct_are_refused_before_anything_runs(method, path):
     )
     api = FakeApi(drifted_responses())
 
-    with pytest.raises(ApplyError, match="refusing step with an unexpected API path"):
+    with pytest.raises(ApplyError, match=r"refusing step 'evil': unexpected API path"):
         run(plan, api)
 
+    assert api.writes == []
+
+
+@pytest.mark.parametrize(
+    ("step", "problem"),
+    [
+        (Step("PUT", "nodes/pve/lxc/100/config", {"lxc.apparmor.profile": "unconfined"}, "x"), "unexpected parameter"),
+        (
+            Step("PUT", "nodes/pve/lxc/100/config", {"delete": "hostname,lxc.idmap"}, "x"),
+            "unexpected option 'lxc.idmap'",
+        ),
+        (Step("PUT", "nodes/pve/lxc/100/config", {"delete": "digest"}, "x"), "unexpected option 'digest'"),
+        (Step("PUT", "nodes/pve/lxc/100/config", {"cores": [1]}, "x"), "parameter .* must be text or a number"),
+        (Step("PUT", "nodes/pve/lxc/100/config", {"protection": True}, "x"), "parameter .* must be text or a number"),
+        (Step("PUT", "nodes/pve/lxc/100/config", {"password": {"env": "X"}}, "x"), "unexpected parameter"),
+        (Step("PUT", "nodes/pve/lxc/100/resize", {"disk": "unused0", "size": "9G"}, "x"), "unexpected disk"),
+        (Step("POST", "nodes/pve/lxc/100/firewall/options", {}, "x"), "unexpected API path"),
+        (Step("PUT", "nodes/pve/lxc/100/firewall/aliases/a", {"name": "b"}, "x"), "unexpected parameter"),
+    ],
+)
+def test_steps_with_unknown_parameters_are_refused_before_anything_runs(step, problem):
+    plan = replace(drifted_plan(), steps=[Step("PUT", "nodes/pve/lxc/100/config", {"memory": 1}, "ok"), step])
+    api = FakeApi(drifted_responses())
+
+    with pytest.raises(ApplyError, match=f"refusing step 'x': {problem}"):
+        run(plan, api)
+
+    assert api.writes == []
+
+
+def test_every_kind_of_step_the_tool_makes_is_accepted():
+    steps = [
+        Step(
+            "PUT", "nodes/pve/lxc/100/config", {"mp1": "ct:5,mp=/x", "delete": "net1,unused0,cores", "digest": "d"}, "a"
+        ),
+        Step("PUT", "nodes/pve/lxc/100/resize", {"disk": "mp0", "size": "2G"}, "b"),
+        Step("PUT", "nodes/pve/lxc/100/firewall/options", {"enable": 1, "delete": "policy_in"}, "c"),
+        Step("PUT", "nodes/pve/lxc/100/firewall/rules/0", {"type": "in", "delete": "dport"}, "d"),
+        Step("POST", "nodes/pve/lxc/100/firewall/aliases", {"name": "a", "cidr": "10.0.0.1", "comment": ""}, "e"),
+        Step("DELETE", "nodes/pve/lxc/100/firewall/ipset/lan", {"force": 1}, "f"),
+        Step("POST", "nodes/pve/lxc/100/firewall/ipset/lan", {"cidr": "10.0.0.0/8", "nomatch": 0}, "g"),
+        Step("PUT", "nodes/pve/lxc/100/firewall/ipset/lan/10.0.0.0/8", {"nomatch": 1, "comment": ""}, "h"),
+        Step("DELETE", "nodes/pve/lxc/100/firewall/ipset/lan/10.0.0.1", {}, "i"),
+    ]
+    plan = replace(drifted_plan(), steps=steps)
+    api = converging(drifted_responses(), alma_responses)
+
+    run(plan, api)
+
+    assert len(api.writes) == len(steps)
+
+
+def test_a_plan_for_a_node_the_cluster_does_not_have_is_refused():
+    plan = build(new_ct_responses())[0]
+    plan = replace(
+        plan,
+        node="ghost",
+        steps=[replace(step, path=step.path.replace("nodes/pve/", "nodes/ghost/")) for step in plan.steps],
+    )
+    _responses, api = creation_node()
+
+    with pytest.raises(ApplyError, match=r"the plan is for node 'ghost', which is not a node of this cluster \(pve\)"):
+        run(plan, api)
     assert api.writes == []
 
 
@@ -597,9 +663,7 @@ def test_a_raw_option_that_changed_since_the_plan_stops_the_apply():
     with pytest.raises(StateChangedError) as raised:
         run(plan, FakeApi(alma_responses()), shell=shell)
 
-    assert raised.value.lines == [
-        "lxc.cgroup2.devices_allow: was [\"c 226:128 rw\"] when planned, now [\"c 1:3 rw\"]"
-    ]
+    assert raised.value.lines == ['lxc.cgroup2.devices_allow: was ["c 226:128 rw"] when planned, now ["c 1:3 rw"]']
     assert shell.writes == []
 
 
@@ -616,7 +680,7 @@ def test_force_plans_the_raw_options_again():
 
 def test_a_new_ct_gets_its_raw_options_written_after_it_is_created():
     plan = build(new_ct_responses())[0]
-    responses, api = creation_node()
+    _responses, api = creation_node()
     shell = alma_shell()
 
     result, _, _ = run(plan, api, shell=shell)
@@ -744,7 +808,7 @@ def test_devices_must_be_device_entries():
     for entry in ("/etc/passwd", "/dev/../etc/passwd", "/dev/x;rm -rf /", "/dev/x,uid=a", "/dev/x\nlxc.x: 1", 5):
         bad = replace(plan, steps=[Step("SSH", "nodes/pve/lxc/100/raw", {"devices": [entry]}, "evil")])
 
-        with pytest.raises(ApplyError, match="refusing step: devices must be a list of /dev/... entries"):
+        with pytest.raises(ApplyError, match=r"refusing step: devices must be a list of /dev/... entries"):
             run(bad, FakeApi(alma_responses()), shell=shell)
 
     assert shell.writes == []
@@ -792,6 +856,17 @@ def test_the_disk_of_a_removed_mount_point_is_destroyed_by_name():
     ]
     assert any(f"destroy the disk {DISK} of the removed mount point /srv" in message for message in messages)
     assert "unused0" not in responses[CONFIG_PATH] and result.remaining == []
+
+
+def test_a_destroy_that_runs_as_a_task_is_waited_for():
+    plan = removal_plan()
+    responses, api = detaching_node()
+    responses[f"PUT {CONFIG_PATH}"] = lambda **params: UPID if params.get("delete") == "unused0" else None
+    responses[STATUS] = {"status": "stopped", "exitstatus": "OK"}
+
+    run(plan, api)
+
+    assert ("GET", STATUS, {}) in api.requests
 
 
 def test_the_disk_stays_unused_without_the_request_to_destroy_it():
@@ -895,7 +970,7 @@ def test_the_config_of_the_ct_cannot_be_read_before_destroying():
 )
 def test_only_a_disk_of_this_ct_can_be_destroyed(path, params):
     plan = replace(removal_plan(), steps=[Step("DESTROY", path, params, "evil")])
-    responses, api = detaching_node()
+    _responses, api = detaching_node()
 
     with pytest.raises(ApplyError, match="refusing to destroy"):
         run(plan, api)
@@ -930,80 +1005,102 @@ def test_the_destroy_call_works_without_a_config_digest():
     assert api.writes[-1][2] == {"delete": "unused0"}
 
 
-# --- boot ------------------------------------------------------------------------------
+# --- interrupts and the record of what was done ------------------------------------------------
 
 
-from proxmox.apply import start_ct  # noqa: E402
+def test_ctrl_c_during_a_step_says_how_far_the_apply_got():
+    plan = build(new_ct_responses())[0]
+    _responses, api = creation_node()
+    calls = iter([None, KeyboardInterrupt()])
 
-START = "nodes/pve/lxc/100/status/start"
-START_UPID = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzstart:100:root@pam:"
+    def interrupt_the_second_write(method, path, params):
+        error = next(calls, None)
+        if error is not None:
+            raise error
 
+    api.on_write = interrupt_the_second_write
 
-def stopped_ct_node():
-    responses = alma_responses()
-    responses["cluster/resources"][0]["status"] = "stopped"
-    responses[f"POST {START}"] = START_UPID
-    responses[f"nodes/pve/tasks/{START_UPID}/status"] = {"status": "stopped", "exitstatus": "OK"}
-    return responses, FakeApi(responses)
+    with pytest.raises(ApplyInterrupted) as caught:
+        run(plan, api)
 
-
-def boot(api, vmid=100):
-    messages: list[str] = []
-    return start_ct(api, "pve", vmid, progress=messages.append, sleep=lambda s: None), messages
-
-
-def test_a_stopped_ct_is_booted_and_the_task_awaited():
-    responses, api = stopped_ct_node()
-    states = iter([{"status": "running"}, {"status": "stopped", "exitstatus": "OK"}])
-    responses[f"nodes/pve/tasks/{START_UPID}/status"] = lambda **_: next(states)
-
-    started, messages = boot(api)
-
-    assert started is True
-    assert api.writes == [("POST", START, {})]
-    assert messages == ["Booting CT 100 - alma ...", "CT 100 - alma is running."]
+    message = str(caught.value)  # steps 2 and 3 go over SSH: the second API call is step 4
+    assert message.startswith("interrupted during step 4/10 (set the firewall options), which may or may not")
+    assert "3 earlier step(s) were applied and are not rolled back" in message
+    assert isinstance(caught.value, ApplyError)
 
 
-def test_a_ct_that_runs_is_left_alone():
-    api = FakeApi(alma_responses())
+def test_every_step_is_logged_for_debugging_without_secrets(caplog):
+    caplog.set_level("DEBUG", logger="proxmox")
+    plan = build(new_ct_responses(), parse(ALMA_HCL + 'password = "hunter2"\n'))[0]
+    _responses, api = creation_node()
 
-    started, messages = boot(api)
+    run(plan, api)
 
-    assert started is False and api.writes == []
-    assert messages == ["CT 100 - alma is already running."]
-
-
-def test_booting_without_a_task_is_fine():
-    responses, api = stopped_ct_node()
-    responses[f"POST {START}"] = None
-
-    assert boot(api)[0] is True
+    assert "POST nodes/pve/lxc {" in caplog.text
+    assert "'password': '(sensitive)'" in caplog.text
+    assert "hunter2" not in caplog.text
 
 
-@pytest.mark.parametrize("vmid", [999, 100])
-def test_a_ct_that_does_not_exist_cannot_be_booted(vmid):
-    responses, api = stopped_ct_node()
-    if vmid == 100:
-        responses["cluster/resources"][0]["type"] = "qemu"
+# --- secrets that are only read when the plan is applied --------------------------------------
 
-    with pytest.raises(ApplyError, match=f"cannot boot CT {vmid}: it does not exist"):
-        boot(api, vmid)
 
+def secret_plan(line: str):
+    return build(new_ct_responses(), parse(ALMA_HCL + line))[0]
+
+
+def test_password_env_is_read_when_the_plan_is_applied(monkeypatch):
+    plan = secret_plan('password_env = "CT_ROOT_PW"\n')
+    assert plan.steps[0].params["password"] == {"env": "CT_ROOT_PW"}  # the plan only names it
+    monkeypatch.setenv("CT_ROOT_PW", "s3cret-from-env")
+    _responses, api = creation_node()
+
+    run(plan, api)
+
+    assert api.writes[0][2]["password"] == "s3cret-from-env"
+
+
+def test_password_env_may_come_from_the_env_file(monkeypatch, isolated_cwd):
+    monkeypatch.delenv("CT_ROOT_PW", raising=False)
+    (isolated_cwd / ".env").write_text("CT_ROOT_PW=from-the-file\n")
+    _responses, api = creation_node()
+
+    run(secret_plan('password_env = "CT_ROOT_PW"\n'), api)
+
+    assert api.writes[0][2]["password"] == "from-the-file"
+
+
+def test_a_missing_password_variable_stops_before_anything_is_written(monkeypatch):
+    monkeypatch.setenv("CT_ROOT_PW", "")
+    _responses, api = creation_node()
+
+    with pytest.raises(
+        ApplyError, match=r"the environment variable CT_ROOT_PW .* is not set or empty; nothing was applied"
+    ):
+        run(secret_plan('password_env = "CT_ROOT_PW"\n'), api)
     assert api.writes == []
 
 
-def test_a_refused_boot_is_an_error():
-    responses, api = stopped_ct_node()
-    responses[f"POST {START}"] = ResourceException(500, "Internal Server Error", "startup for container '100' failed")
+def test_password_file_is_read_when_the_plan_is_applied(tmp_path):
+    secret = tmp_path / "pw"
+    secret.write_text("s3cret-from-file\n")
+    _responses, api = creation_node()
 
-    with pytest.raises(ApplyError, match="booting CT 100 failed: 500 Internal Server Error"):
-        boot(api)
+    run(secret_plan(f'password_file = "{secret}"\n'), api)
+
+    assert api.writes[0][2]["password"] == "s3cret-from-file"
 
 
-def test_a_failed_boot_task_is_an_error():
-    responses, api = stopped_ct_node()
-    responses[f"nodes/pve/tasks/{START_UPID}/status"] = {"status": "stopped", "exitstatus": "command 'lxc-start' failed"}
-    responses[f"nodes/pve/tasks/{START_UPID}/log"] = []
+@pytest.mark.parametrize(
+    ("content", "message"), [(None, "cannot read"), ("", "is empty"), (b"\xff\xfe", "cannot read")]
+)
+def test_a_password_file_that_cannot_be_used_stops_before_anything_is_written(tmp_path, content, message):
+    secret = tmp_path / "pw"
+    if isinstance(content, str):
+        secret.write_text(content)
+    elif isinstance(content, bytes):
+        secret.write_bytes(content)
+    _responses, api = creation_node()
 
-    with pytest.raises(ApplyError, match="task failed"):
-        boot(api)
+    with pytest.raises(ApplyError, match=f"password: .*{message}.*nothing was applied"):
+        run(secret_plan(f'password_file = "{secret}"\n'), api)
+    assert api.writes == []

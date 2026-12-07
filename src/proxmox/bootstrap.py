@@ -8,27 +8,36 @@ of ``NodeShell`` (root); the package ``systemd-container`` has to be installed t
 simply tried until it gets in, unless the ``internet`` block (or ``--bootstrap-internet``) asks
 for a check: then the CT has to ping a host before ``booted`` runs, and if it cannot, the user is
 asked whether to go on without internet access.
+
+A script is sent on the standard input of ``sh -e`` (never as an argument, see ``proxmox.ssh``),
+its output is shown line by line while it runs, and it may run for ``timeout`` seconds.
 """
 
+import logging
 import re
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import requests
 from proxmoxer import ResourceException
 
-from proxmox.apply import DEFAULT_POLL_INTERVAL, ApplyError, Progress, start_ct
 from proxmox.config import ConfigError
 from proxmox.configure import DEFAULT_WAIT_TIMEOUT, INTERNET_HOST, WAIT_INTERVAL, check_internet
+from proxmox.ct_raw import id_map
 from proxmox.ct_state import Guest, PveReader
-from proxmox.ct_validation import PING_HOST
-from proxmox.destroy import stop_ct
-from proxmox.ssh import NodeShell
+from proxmox.ct_validation import MAX_SCRIPT_TIMEOUT, PING_HOST
+from proxmox.power import start_ct, stop_ct
+from proxmox.pve import Api
+from proxmox.report import Output, Progress, terminal_line
+from proxmox.ssh import STDIN_SCRIPT, NodeShell, ShellError
+from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing
+
+log = logging.getLogger(__name__)
 
 ENTER_TIMEOUT = 120.0  # seconds that `pct exec` is retried before the CT counts as unreachable
-UNPRIVILEGED_BASE = 100000  # the first host ID of an unprivileged CT's ID range, as on every PVE
-UNPRIVILEGED_RANGE = 65536
+ENTER_POLL_INTERVAL = 1.0  # seconds between two tries of `pct exec`
+SCRIPT_TIMEOUT = 1800  # seconds a script may run, unless `bootstrap { timeout }` says otherwise
 _MOUNT_PATH = re.compile(r"'([^']+)'")
 
 # Asked when the CT cannot reach the internet; the argument is the reason. True: run the scripts anyway.
@@ -44,9 +53,7 @@ class InternetCheck:
     timeout: float = DEFAULT_WAIT_TIMEOUT  # seconds; 0: look once
 
 
-def internet_check(
-    block: Mapping[str, Any], *, check: bool | None = None, host: str | None = None
-) -> InternetCheck:
+def internet_check(block: Mapping[str, Any], *, check: bool | None = None, host: str | None = None) -> InternetCheck:
     """The settings of the ``internet`` block; ``check`` and ``host`` (from the command line) win.
 
     A stored plan is data that someone may have edited, so the values are checked again here:
@@ -60,99 +67,134 @@ def internet_check(
         raise ConfigError(f"bootstrap.internet: check must be true or false, got {wanted!r}")
     if not isinstance(chosen, str) or not PING_HOST.fullmatch(chosen):
         raise ConfigError(f"bootstrap.internet: host must be a host name or address, got {chosen!r}")
-    if isinstance(timeout, bool) or not isinstance(timeout, int | float) or timeout < 0:
+    if not _is_number(timeout) or timeout < 0:
         raise ConfigError(f"bootstrap.internet: timeout must be a number of seconds, got {timeout!r}")
     return InternetCheck(wanted, chosen, timeout)
 
 
-def nspawn_command(root: str, script: str, *, unprivileged: bool) -> list[str]:
-    """``systemd-nspawn`` running ``script`` in ``root``, not booted, without a console.
+def script_timeout(block: Mapping[str, Any]) -> float:
+    """How long each script may run (``bootstrap { timeout }``), checked again like ``internet_check``."""
+    timeout = block.get("timeout", SCRIPT_TIMEOUT)
+    if not _is_number(timeout) or not 0 < timeout <= MAX_SCRIPT_TIMEOUT:
+        raise ConfigError(f"bootstrap: timeout must be 1 - {MAX_SCRIPT_TIMEOUT} seconds, got {timeout!r}")
+    return timeout
 
-    An unprivileged CT's files belong to the user IDs of its range, so the user namespace is
-    given the same range and nothing is changed in the file system (``--private-users-ownership=off``).
+
+def _is_number(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int | float)
+
+
+def nspawn_command(root: str, *, private_users: tuple[int, int] | None) -> list[str]:
+    """``systemd-nspawn`` in ``root``, not booted, without a console, running the script on stdin.
+
+    An unprivileged CT's files belong to the user IDs of its range (``private_users``: first ID
+    and count), so the user namespace is given the same range and nothing is changed in the file
+    system (``--private-users-ownership=off``).
     """
     command = ["systemd-nspawn", "--quiet", "--register=no", "--pipe", "-D", root]
-    if unprivileged:
-        command += [
-            f"--private-users={UNPRIVILEGED_BASE}:{UNPRIVILEGED_RANGE}",
-            "--private-users-ownership=off",
-        ]
-    return [*command, "/bin/sh", "-e", "-c", script]
+    if private_users is not None:
+        base, count = private_users
+        command += [f"--private-users={base}:{count}", "--private-users-ownership=off"]
+    return [*command, "/bin/sh", "-e", "-c", STDIN_SCRIPT]
 
 
-def pct_exec_command(vmid: int, script: str) -> list[str]:
-    return ["pct", "exec", str(vmid), "--", "/bin/sh", "-e", "-c", script]
+def pct_exec_command(vmid: int) -> list[str]:
+    """``pct exec`` into the CT, running the script on stdin."""
+    return ["pct", "exec", str(vmid), "--", "/bin/sh", "-e", "-c", STDIN_SCRIPT]
 
 
 def mounted_root(output: str, vmid: int) -> str:
     """The directory ``pct mount`` printed (``mounted CT 100 in '/var/lib/lxc/100/rootfs'``)."""
     match = _MOUNT_PATH.search(output)
-    return match.group(1) if match else f"/var/lib/lxc/{vmid}/rootfs"
+    if match:
+        return match.group(1)
+    fallback = f"/var/lib/lxc/{vmid}/rootfs"
+    log.warning("pct mount %s did not say where it mounted the CT (%r); assuming %s", vmid, output.strip(), fallback)
+    return fallback
 
 
 def bootstrap_ct(
-    api: Any,
+    api: Api,
     shell: NodeShell | None,
     guest: Guest,
     block: Mapping[str, Any],
     *,
     progress: Progress,
+    output: Output | None = None,
     internet: InternetCheck | None = None,
     confirm_offline: ConfirmOffline | None = None,
     enter_timeout: float = ENTER_TIMEOUT,
-    sleep: Callable[[float], None] = time.sleep,
-    monotonic: Callable[[], float] = time.monotonic,
+    timing: Timing = DEFAULT_TIMING,
 ) -> None:
     """Run the ``initial`` then the ``booted`` scripts of ``block``; the CT runs afterwards.
 
+    ``output`` gets each line the scripts print, while they run (default: ``progress``).
     ``internet`` (default: no check) makes the CT ping a host before ``booted`` runs. If it
     cannot, ``confirm_offline`` is asked (with the reason) whether to run the scripts anyway;
     without it, or if it says no, the ``booted`` scripts do not run.
 
-    Raises ApplyError if a script fails (the CT is left as it is), ``pct exec`` never gets in or
-    the internet check fails and is not overruled, ConfigError if there is no SSH login to the node.
+    Raises ApplyError if a script fails or runs too long (the CT is left as it is), ``pct exec``
+    never gets in or the internet check fails and is not overruled, ConfigError if there is no SSH
+    login to the node or a setting of the block is invalid.
     """
     if shell is None:
         raise ConfigError(
-            "bootstrap runs commands on the PVE node: set PROXMOX_SSH_PUBKEY (the SSH login to the "
-            "node, as root)"
+            "bootstrap runs commands on the PVE node: set PROXMOX_SSH_PUBKEY (the SSH login to the node, as root)"
         )
     initial = list(block.get("initial", []))
     booted = list(block.get("booted", []))
-    label = f"CT {guest.vmid} - {guest.name}"
+    timeout = script_timeout(block)
+    label = guest.label
+    shown = output or progress
+
+    def show(line: str) -> None:
+        shown(f"  | {terminal_line(line)}")
 
     if initial:
         current = _current(api, guest)
         if current.status == "running":
             progress(f"{label} is running; stopping it for the bootstrap (initial) scripts.")
-            stop_ct(api, current, force=False, progress=progress)
-        _run_initial(api, shell, guest, initial, progress)
+            stop_ct(api, current, force=False, progress=progress, timing=timing)
+        _run_initial(api, shell, guest, initial, progress, show, timeout)
 
-    start_ct(api, guest.node, guest.vmid, progress=progress)
+    start_ct(api, guest.node, guest.vmid, progress=progress, timing=timing)
 
     if booted:
-        _enter(shell, guest, enter_timeout, sleep, monotonic)
+        _enter(shell, guest, enter_timeout, timing)
         if internet is not None and internet.check:
-            _require_internet(shell, guest, internet, confirm_offline, progress, sleep, monotonic)
+            _require_internet(shell, guest, internet, confirm_offline, progress, timing)
         progress(f"Bootstrapping {label} ...")
         for position, script in enumerate(booted, start=1):
             progress(f"Running booted script {position}/{len(booted)} ...")
-            _run(shell, pct_exec_command(guest.vmid, script), f"booted script {position}")
+            _run(shell, pct_exec_command(guest.vmid), script, f"booted script {position}", timeout, show)
 
 
-def _current(api: Any, guest: Guest) -> Guest:
-    current = next((g for g in PveReader(api).guests() if g.vmid == guest.vmid), None)
+def _current(api: Api, guest: Guest) -> Guest:
+    current = PveReader(api).find_guest(guest.vmid)
     if current is None:
         raise ApplyError(f"CT {guest.vmid} no longer exists")
     return current
 
 
-def _run_initial(api: Any, shell: NodeShell, guest: Guest, scripts: list[str], progress: Progress) -> None:
+def _private_users(api: Api, shell: NodeShell, guest: Guest) -> tuple[int, int] | None:
+    """The ID range of an unprivileged CT (None: privileged, no user namespace)."""
     try:
-        unprivileged = bool(int((api(f"nodes/{guest.node}/lxc/{guest.vmid}/config").get() or {}).get("unprivileged", 0)))
-    except (ResourceException, ValueError) as exc:
+        config = api(f"nodes/{guest.node}/lxc/{guest.vmid}/config").get() or {}
+        unprivileged = bool(int(config.get("unprivileged", 0)))
+    except (ResourceException, requests.RequestException, ValueError) as exc:
         raise ApplyError(f"cannot read the config of CT {guest.vmid}: {exc}") from exc
+    if not unprivileged:
+        return None
+    try:
+        return id_map(shell.read_ct_config(guest.node, guest.vmid), guest.vmid)
+    except (ShellError, ValueError) as exc:
+        raise ApplyError(str(exc)) from exc
 
+
+def _run_initial(
+    api: Api, shell: NodeShell, guest: Guest, scripts: list[str], progress: Progress, show: Output, timeout: float
+) -> None:
+    private_users = _private_users(api, shell, guest)
     stdout, stderr, status = shell.run(["pct", "mount", str(guest.vmid)])
     if status != 0:
         raise ApplyError(f"pct mount {guest.vmid} failed: {_last_line(stderr or stdout, status)}")
@@ -160,29 +202,35 @@ def _run_initial(api: Any, shell: NodeShell, guest: Guest, scripts: list[str], p
     try:
         for position, script in enumerate(scripts, start=1):
             progress(f"Running initial script {position}/{len(scripts)} in {root} (systemd-nspawn, not booted) ...")
-            _run(shell, nspawn_command(root, script, unprivileged=unprivileged), f"initial script {position}")
+            command = nspawn_command(root, private_users=private_users)
+            _run(shell, command, script, f"initial script {position}", timeout, show)
     finally:
-        # also after a failed script: a mounted CT cannot be started
-        _, unmount_error, unmount_status = shell.run(["pct", "unmount", str(guest.vmid)])
-        if unmount_status != 0:
-            progress(f"warning: pct unmount {guest.vmid} failed: {_last_line(unmount_error, unmount_status)}")
+        _unmount(shell, guest.vmid)  # also after a failed script: a mounted CT cannot be started
 
 
-def _enter(
-    shell: NodeShell, guest: Guest, timeout: float, sleep: Callable[[float], None], monotonic: Callable[[], float]
-) -> None:
+def _unmount(shell: NodeShell, vmid: int) -> None:
+    """Unmount the CT's volumes; a failure is a warning, never an error that hides another."""
+    try:
+        _, unmount_error, unmount_status = shell.run(["pct", "unmount", str(vmid)])
+    except ShellError as exc:
+        log.warning("pct unmount %s failed: %s", vmid, exc)
+        return
+    if unmount_status != 0:
+        log.warning("pct unmount %s failed: %s", vmid, _last_line(unmount_error, unmount_status))
+
+
+def _enter(shell: NodeShell, guest: Guest, timeout: float, timing: Timing) -> None:
     """Try ``pct exec`` until it gets in: no check of the CT's state, address or internet."""
-    deadline = monotonic() + timeout
+    deadline = timing.monotonic() + timeout
     while True:
-        _, stderr, status = shell.run(pct_exec_command(guest.vmid, "true"))
+        _, stderr, status = shell.run(["pct", "exec", str(guest.vmid), "--", "true"])
         if status == 0:
             return
-        if monotonic() >= deadline:
+        if timing.monotonic() >= deadline:
             raise ApplyError(
-                f"pct exec cannot get into CT {guest.vmid} after {timeout:g} seconds: "
-                f"{_last_line(stderr, status)}"
+                f"pct exec cannot get into CT {guest.vmid} after {timeout:g} seconds: {_last_line(stderr, status)}"
             )
-        sleep(DEFAULT_POLL_INTERVAL / 2)
+        timing.sleep(ENTER_POLL_INTERVAL)
 
 
 def _require_internet(
@@ -191,12 +239,11 @@ def _require_internet(
     internet: InternetCheck,
     confirm_offline: ConfirmOffline | None,
     progress: Progress,
-    sleep: Callable[[float], None],
-    monotonic: Callable[[], float],
+    timing: Timing,
 ) -> None:
     """Wait until the CT can ping ``internet.host``; if it cannot, ask whether to go on without."""
-    label = f"CT {guest.vmid} - {guest.name}"
-    deadline = monotonic() + internet.timeout
+    label = guest.label
+    deadline = timing.monotonic() + internet.timeout
     last: str | None = None
     while True:
         problem = check_internet(shell.run, guest, internet.host)
@@ -206,13 +253,13 @@ def _require_internet(
         if problem != last:
             progress(f"Waiting for internet access of {label}: {problem}")
             last = problem
-        remaining = deadline - monotonic()
+        remaining = deadline - timing.monotonic()
         if remaining <= 0:
             break
-        sleep(min(WAIT_INTERVAL, remaining))
+        timing.sleep(min(WAIT_INTERVAL, remaining))
 
     if confirm_offline is not None and confirm_offline(problem):
-        progress("warning: running the booted scripts without internet access")
+        log.warning("running the booted scripts without internet access")
         return
     raise ApplyError(
         f"{label} has no internet access after {internet.timeout:g} seconds: {problem}; the booted "
@@ -220,10 +267,12 @@ def _require_internet(
     )
 
 
-def _run(shell: NodeShell, command: list[str], what: str) -> None:
-    stdout, stderr, status = shell.run(command)
-    for line in (stdout + stderr).splitlines():
-        print(f"  | {line}")
+def _run(shell: NodeShell, command: list[str], script: str, what: str, timeout: float, show: Output) -> None:
+    """Run ``script`` with ``command`` (which reads it from stdin), showing its output as it comes."""
+    try:
+        _, _, status = shell.run(command, stdin=script.encode("utf-8"), timeout=timeout, on_output=show)
+    except ShellError as exc:
+        raise ApplyError(f"bootstrap {what}: {exc}") from exc
     if status != 0:
         raise ApplyError(f"bootstrap {what} failed with exit status {status}")
 

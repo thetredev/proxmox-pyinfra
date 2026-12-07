@@ -200,6 +200,14 @@ lxc {
 }
 
 bootstrap {
+  timeout = 600
+
+  internet {
+    check   = true
+    host    = "example.org"
+    timeout = 60
+  }
+
   initial = [
     <<-EOT
     echo "not booted"

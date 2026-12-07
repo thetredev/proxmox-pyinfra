@@ -2,9 +2,9 @@ import copy
 from typing import Any
 
 import pytest
+
 from fake_pve import ALMA_CONFIG, TEMPLATE, FakeApi, forbidden, node_responses
 from hcl_helpers import canon
-
 from proxmox.ct_checks import Probe, Unavailable, run_checks
 from proxmox.ct_model import config_from_api, diff_config
 from proxmox.ct_state import PveReader
@@ -129,18 +129,14 @@ def test_rootfs_and_mount_point_storage_allow_container_volumes():
 
 
 def test_storage_without_rootdir_content_fails():
-    checks, _ = checks_for(
-        CREATE, base='hostname = "a"\nrootfs {\n  storage = "local"\n  size = "8G"\n}\n'
-    )
+    checks, _ = checks_for(CREATE, base='hostname = "a"\nrootfs {\n  storage = "local"\n  size = "8G"\n}\n')
 
     assert status(checks, "rootfs.storage") == CHECK_FAILED
     assert "does not allow container volumes" in checks["rootfs.storage"].detail
 
 
 def test_unknown_storage_fails():
-    checks, _ = checks_for(
-        CREATE, base='hostname = "a"\nrootfs {\n  storage = "nope"\n  size = "8G"\n}\n'
-    )
+    checks, _ = checks_for(CREATE, base='hostname = "a"\nrootfs {\n  storage = "nope"\n  size = "8G"\n}\n')
 
     assert status(checks, "rootfs.storage") == CHECK_FAILED
     assert "cannot see it" in checks["rootfs.storage"].detail
@@ -381,9 +377,7 @@ def test_update_cannot_move_or_replace_volumes():
     checks, _ = update_checks(
         'mount_point "/srv" {\n  storage = "vm"\n  size = "1G"\n}\n',
     )
-    rootfs, _ = checks_for(
-        "", base=ALMA + 'rootfs {\n  storage = "vm"\n  size = "8G"\n}\n', create=False
-    )
+    rootfs, _ = checks_for("", base=ALMA + 'rootfs {\n  storage = "vm"\n  size = "8G"\n}\n', create=False)
     replaced, _ = checks_for(
         "",
         base=ALMA + 'rootfs {\n  volume = "ct:subvol-100-disk-5"\n}\n',
@@ -396,12 +390,8 @@ def test_update_cannot_move_or_replace_volumes():
 
 
 def test_update_can_grow_but_not_shrink_a_disk():
-    grow, _ = checks_for(
-        "", base=ALMA + 'rootfs {\n  storage = "ct"\n  size = "16G"\n}\n', create=False
-    )
-    shrink, _ = checks_for(
-        "", base=ALMA + 'rootfs {\n  storage = "ct"\n  size = "4G"\n}\n', create=False
-    )
+    grow, _ = checks_for("", base=ALMA + 'rootfs {\n  storage = "ct"\n  size = "16G"\n}\n', create=False)
+    shrink, _ = checks_for("", base=ALMA + 'rootfs {\n  storage = "ct"\n  size = "4G"\n}\n', create=False)
     shrink_mp, _ = update_checks('mount_point "/srv" {\n  storage = "ct"\n  size = "512M"\n}\n')
 
     assert status(grow, "rootfs.size") == CHECK_OK

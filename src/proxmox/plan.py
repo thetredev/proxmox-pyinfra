@@ -3,6 +3,7 @@
 Like ``terraform plan`` this only reads; it never changes anything on the node.
 """
 
+import copy
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
@@ -71,6 +72,7 @@ def build_plan(
         confirm=confirm,
         now=now,
         destroy_volumes=destroy_volumes,
+        config=copy.deepcopy(dict(config)),
     )
 
 
@@ -83,8 +85,12 @@ def plan_desired(
     confirm: Confirm,
     now: datetime | None = None,
     destroy_volumes: bool = False,
+    config: dict[str, Any] | None = None,
 ) -> Plan:
     """Like ``build_plan`` for a configuration that is already in canonical form.
+
+    ``config`` is the validated configuration ``desired`` was made from, kept in the plan so a
+    stored plan can be checked when it is loaded (see ``planfile``).
 
     This is what applying a stored plan with ``--force`` uses: the plan stores the canonical
     configuration, so it can be planned again against the node as it is now.
@@ -98,6 +104,7 @@ def plan_desired(
         "config_sha256": config_sha256,
         "created": created,
         "desired": desired,
+        "config": config or {},
     }
 
     if target is None:
@@ -140,9 +147,7 @@ def _choose_node(desired: Mapping[str, Any], nodes: list[str]) -> str:
     raise PlanError(f"the cluster has several nodes ({', '.join(nodes)}); set node in the configuration")
 
 
-def _plan_create(
-    desired: dict[str, Any], reader: PveReader, guests: list[Guest], common: dict[str, Any]
-) -> Plan:
+def _plan_create(desired: dict[str, Any], reader: PveReader, guests: list[Guest], common: dict[str, Any]) -> Plan:
     _require_creatable(desired)
     if reader.shell is None and desired.get("devices"):
         raise PlanError(_DEVICES_NEED_SSH)
@@ -153,8 +158,7 @@ def _plan_create(
         )
     node = _choose_node(desired, reader.nodes())
     warnings = [
-        f"a CT named {desired['hostname']!r} already exists (ID {guest.vmid}); the new one has "
-        f"ID {desired['vmid']}"
+        f"a CT named {desired['hostname']!r} already exists (ID {guest.vmid}); the new one has ID {desired['vmid']}"
         for guest in guests
         if guest.kind == "lxc" and guest.name == desired["hostname"]
     ]
@@ -190,17 +194,17 @@ def _plan_update(
         )
     # Raw LXC options can only be compared over SSH; without a login they are left out.
     compare_lxc = reader.shell is not None
-    current = _read_current(reader, target, desired, compare_lxc)
-    comparable = desired if compare_lxc or "lxc" not in desired else {
-        key: value for key, value in desired.items() if key != "lxc"
-    }
+    current, read_checks = _read_current(reader, target, desired, compare_lxc)
+    comparable = dict(desired)
+    if not compare_lxc:
+        comparable.pop("lxc", None)
     wanted = complete_with_defaults(comparable, current.canonical)  # what is left out is reset
     changes = diff_config(wanted, current.canonical, existing=True)
     _require_new_volumes(wanted, changes)
     devices_change = any(change.path.startswith("device[") for change in changes)
     if devices_change and reader.shell is None:
         raise PlanError(_DEVICES_NEED_SSH)
-    checks = run_checks(wanted, current.canonical, changes, Probe(reader, target.node), create=False)
+    checks = read_checks + run_checks(wanted, current.canonical, changes, Probe(reader, target.node), create=False)
     lxc_change = any(change.path.startswith("lxc.") for change in changes)
     checks += _ssh_checks(desired, reader, devices=devices_change or lxc_change)
 
@@ -245,18 +249,25 @@ def _volume_warnings(changes: list[Change], destroy_volumes: bool) -> list[str]:
 
 def _read_current(
     reader: PveReader, target: Guest, desired: Mapping[str, Any], with_lxc: bool
-) -> CurrentCt:
+) -> tuple[CurrentCt, list[Check]]:
     """The live CT with its firewall; what the configuration leaves out is compared too.
 
-    If the firewall cannot be read and the configuration has none, it is skipped: a token
-    without the right to see it is no reason to refuse to plan.
+    If the firewall cannot be read and the configuration has none, it is left out, and an
+    ``unchecked`` check says so: a token without the right to see it is no reason to refuse to
+    plan, but whatever firewall the node has is then not reset. A network error
+    (``requests.RequestException``) is not a missing right: it propagates.
     """
     try:
-        return reader.read_ct(target, with_firewall=True, with_lxc=with_lxc)
-    except ResourceException:
+        return reader.read_ct(target, with_firewall=True, with_lxc=with_lxc), []
+    except ResourceException as exc:
         if "firewall" in desired:
             raise
-        return reader.read_ct(target, with_firewall=False, with_lxc=with_lxc)
+        detail = (
+            f"could not be read: {exc.status_code} {exc.status_message} (does the token have VM.Audit?); "
+            f"rules, aliases and IP sets on the node are left as they are"
+        )
+        current = reader.read_ct(target, with_firewall=False, with_lxc=with_lxc)
+        return current, [Check("firewall", CHECK_UNCHECKED, detail)]
 
 
 def _has_volume(body: Mapping[str, Any]) -> bool:
@@ -306,11 +317,7 @@ def _ignored_warnings(desired: Mapping[str, Any]) -> list[str]:
     warnings = []
     if "ostemplate" in desired:
         warnings.append("ostemplate is ignored: the CT already has a root filesystem")
-    ignored = [
-        key
-        for key in CREATE_ONLY_KEYS
-        if key in desired and key not in ("ostemplate", "vmid", "node")
-    ]
+    ignored = [key for key in CREATE_ONLY_KEYS if key in desired and key not in ("ostemplate", "vmid", "node")]
     if ignored:
         warnings.append(f"only used when a CT is created, so ignored: {', '.join(ignored)}")
     return warnings

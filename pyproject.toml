@@ -1,7 +1,7 @@
 [project]
 name = "proxmox"
 version = "0.1.0"
-description = "CLI tool to configure my PVE node"
+description = "proxmox-pyinfra: manage Proxmox VE containers from HCL2 definitions, and configure their inside with pyinfra"
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [
@@ -33,20 +33,66 @@ packages = ["src/proxmox"]
 dev = [
     "pytest",
     "pytest-cov",
+    "ruff>=0.17.6",
+    "ty==1.2.0",  # young: pinned, a new version can add diagnostics
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--cov --cov-report=term-missing --cov-report=html:coverage --cov-fail-under=80"
+addopts = "--cov --cov-report=term-missing --cov-report=html:coverage"
 
 [tool.coverage.run]
 source = ["proxmox"]
 branch = true
-data_file = "coverage/coverage.out"
+# The default `.coverage` (git-ignored); not inside the HTML directory, which CI publishes.
+data_file = ".coverage"
 
 [tool.coverage.report]
 show_missing = true
-fail_under = 80
+# The suite is at 100 %; the gate is close to it, so a drop is noticed (AGENTS.md: 80 % is the floor).
+fail_under = 98
 
 [tool.coverage.html]
 directory = "coverage"
+
+[tool.ruff]
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.format]
+# defaults: double quotes, spaces, magic trailing comma
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PL", "S", "T20"]
+ignore = [
+    "PLR0911",  # too many return statements: early returns are the house style
+    "PLR0912",  # too many branches
+    "PLR0913",  # too many arguments: keyword-only options are the house style
+    "PLR0915",  # too many statements
+    "PLR0917",  # too many positional arguments
+    "PLR2004",  # magic value comparison: status codes and exit codes read better inline
+    "S603",     # subprocess without shell: every call passes an argv list, never a shell string
+    "S608",     # "SQL injection": there is no SQL; it flags step descriptions such as "remove X from IP set"
+]
+
+[tool.ruff.lint.per-file-ignores]
+"src/proxmox/cli/**" = ["T20"]  # the CLI is where results and errors are printed
+"tests/**" = [
+    "S101",  # assert is how pytest checks
+    "S105",  # fake passwords and tokens
+    "S106",
+    "S108",  # /tmp paths as data, never opened
+    "S104",  # 0.0.0.0 as an address to classify, never bound
+    "S607",  # `sh` and `flock` from PATH, to run the node's scripts locally
+    "RUF012",  # class-level state of fakes, reset by fixtures
+    "PLC0415",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["proxmox"]
+
+[tool.ty.environment]
+python = ".venv"
+
+[tool.ty.src]
+include = ["src"]  # tests: their fakes are duck-typed; revisit once the API has a Protocol

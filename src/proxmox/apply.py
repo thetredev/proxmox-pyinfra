@@ -7,30 +7,38 @@ applied (like ``git push --force``: the configuration wins). Replaying the store
 a different state could delete or overwrite the wrong things, so they are never replayed then.
 
 The steps are plain Proxmox API calls. Calls that start a Proxmox task (creating a CT, resizing a
-disk) are waited for; the first failing step stops everything, and nothing is rolled back.
+disk) are waited for; the first failing step stops everything, and nothing is rolled back. An
+interrupt (Ctrl-C) stops it as well, and says how far it got.
 """
 
-import re
+import logging
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
-import requests
-from proxmoxer import ResourceException
-
+from proxmox.config import load_environment
 from proxmox.ct_model import diff_config
-from proxmox.ct_raw import DEVICES_KEY, RAW_KEYS, is_device_entry, is_own_volume, replace_devices, replace_raw_options
-from proxmox.ct_validation import is_cgroup_device_rule
+from proxmox.ct_params import step_problem
+from proxmox.ct_raw import (
+    DEVICES_KEY,
+    DISK_KEY,
+    RAW_KEYS,
+    is_device_entry,
+    is_own_volume,
+    replace_devices,
+    replace_raw_options,
+)
 from proxmox.ct_state import Guest, PveReader
+from proxmox.ct_validation import is_cgroup_device_rule
 from proxmox.plan import Confirm, plan_desired
 from proxmox.plan_model import (
     ACTION_CREATE,
-    CHECK_FAILED,
     METHOD_DESTROY,
     METHOD_SSH,
     OP_ADD,
     OP_REMOVE,
+    SECRET_FROM_ENV,
     VMID_PLACEHOLDER,
     Change,
     Plan,
@@ -38,18 +46,20 @@ from proxmox.plan_model import (
     state_digest,
 )
 from proxmox.plan_render import render_plan, shown
+from proxmox.pve import Api
+from proxmox.report import Progress, redact
 from proxmox.ssh import NodeShell, ShellError
+from proxmox.tasks import API_ERRORS, DEFAULT_TIMING, ApplyError, Timing, is_upid, run_task, wait_for_task
 
-Progress = Callable[[str], None]
+__all__ = ["ApplyError", "ApplyInterrupted", "ApplyResult", "StateChangedError", "apply_plan"]
+
+log = logging.getLogger(__name__)
 
 _METHODS = ("POST", "PUT", "DELETE", METHOD_SSH, METHOD_DESTROY)
-_CT_SUBPATH = re.compile(r"(config|resize|firewall(/.+)?)")
-DEFAULT_TASK_TIMEOUT = 1800.0  # seconds; creating a CT from a large template can take a while
-DEFAULT_POLL_INTERVAL = 2.0
 
 
-class ApplyError(Exception):
-    """The plan was not (completely) applied."""
+class ApplyInterrupted(ApplyError):
+    """The user interrupted the apply (Ctrl-C); the message says which steps ran."""
 
 
 class StateChangedError(ApplyError):
@@ -83,23 +93,21 @@ class Drift:
 
 def apply_plan(
     plan: Plan,
-    api: Any,
+    api: Api,
     *,
     force: bool,
     confirm: Confirm,
     progress: Progress,
     color: bool = False,
     shell: NodeShell | None = None,
-    task_timeout: float = DEFAULT_TASK_TIMEOUT,
-    poll_interval: float = DEFAULT_POLL_INTERVAL,
-    sleep: Callable[[float], None] = time.sleep,
-    monotonic: Callable[[], float] = time.monotonic,
+    timing: Timing = DEFAULT_TIMING,
 ) -> ApplyResult:
     """Apply ``plan`` through ``api`` (a proxmoxer API), reporting what happens to ``progress``.
 
-    ``shell`` is the SSH login to the node, which the raw LXC options need.
+    ``shell`` is the SSH login to the node, which the raw LXC options need. Raises ApplyError
+    (ApplyInterrupted after Ctrl-C) when a step fails or is interrupted.
     """
-    if any(check.status == CHECK_FAILED for check in plan.checks):
+    if not plan.ok:
         raise ApplyError("the plan has failed checks and cannot be applied")
     if not plan.steps:
         progress("Nothing to apply: the plan has no steps.")
@@ -112,57 +120,34 @@ def apply_plan(
         return ApplyResult(final.vmid, 0, [], replanned)
 
     progress(render_plan(final, color=color))
+    nodes = reader.nodes()
+    if final.node not in nodes:
+        raise ApplyError(
+            f"the plan is for node {final.node!r}, which is not a node of this cluster ({', '.join(nodes)})"
+        )
     vmid = final.vmid if final.vmid is not None else _next_vmid(api)
     steps = [_substitute(step, vmid) for step in final.steps]
     _validate_steps(steps, final.node, vmid)
+    steps = _resolve_secrets(steps)
 
     progress(f"\nApplying {len(steps)} step(s) to CT {vmid} on node {final.node}:")
     for index, step in enumerate(steps, start=1):
         progress(f"[{index}/{len(steps)}] {step.description}")
+        where = f"step {index}/{len(steps)} ({step.description})"
+        applied = f"{index - 1} earlier step(s) were applied and are not rolled back"
+        started = time.monotonic()
         try:
-            result = _run(api, step, shell, final.node, vmid)
-            if isinstance(result, str) and result.startswith("UPID:"):
-                wait_for_task(api, result, task_timeout, poll_interval, sleep, monotonic)
+            _run(api, step, shell, final.node, vmid, timing)
         except ApplyError as exc:
-            raise ApplyError(
-                f"step {index}/{len(steps)} ({step.description}) failed: {exc}; "
-                f"{index - 1} earlier step(s) were applied and are not rolled back"
+            raise ApplyError(f"{where} failed: {exc}; {applied}") from exc
+        except KeyboardInterrupt as exc:
+            raise ApplyInterrupted(
+                f"interrupted during {where}, which may or may not have taken effect; {applied}"
             ) from exc
+        log.debug("%s %s %s (%.2f s)", step.method, step.path, redact(step.params), time.monotonic() - started)
 
     remaining = _remaining_changes(final, vmid, reader)
     return ApplyResult(vmid, len(steps), remaining, replanned)
-
-
-def start_ct(
-    api: Any,
-    node: str | None,
-    vmid: int,
-    *,
-    progress: Progress,
-    task_timeout: float = DEFAULT_TASK_TIMEOUT,
-    poll_interval: float = DEFAULT_POLL_INTERVAL,
-    sleep: Callable[[float], None] = time.sleep,
-    monotonic: Callable[[], float] = time.monotonic,
-) -> bool:
-    """Boot the CT unless it already runs (``boot = true``); True if it was started.
-
-    Nothing else is touched: a CT that runs is left running, and ``boot = false`` never stops one.
-    """
-    guest = next((g for g in PveReader(api).guests() if g.vmid == vmid), None)
-    if guest is None or guest.kind != "lxc":
-        raise ApplyError(f"cannot boot CT {vmid}: it does not exist")
-    if guest.status == "running":
-        progress(f"CT {vmid} - {guest.name} is already running.")
-        return False
-    progress(f"Booting CT {vmid} - {guest.name} ...")
-    try:
-        result = api(f"nodes/{guest.node}/lxc/{vmid}/status/start").post()
-    except (ResourceException, requests.RequestException) as exc:
-        raise ApplyError(f"booting CT {vmid} failed: {exc}") from exc
-    if isinstance(result, str) and result.startswith("UPID:"):
-        wait_for_task(api, result, task_timeout, poll_interval, sleep, monotonic)
-    progress(f"CT {vmid} - {guest.name} is running.")
-    return True
 
 
 # --- is the node still as planned? -----------------------------------------------------
@@ -194,21 +179,20 @@ def _verified_plan(
         confirm=confirm,
         destroy_volumes=any(step.method == METHOD_DESTROY for step in plan.steps),
     )
-    if any(check.status == CHECK_FAILED for check in fresh.checks):
-        failed = "; ".join(c.detail for c in fresh.checks if c.status == CHECK_FAILED)
+    if not fresh.ok:
+        failed = "; ".join(check.detail for check in fresh.failed_checks)
         raise ApplyError(f"the configuration cannot be applied to the node as it is now: {failed}")
     return fresh, True
 
 
 def _find_drift(plan: Plan, reader: PveReader) -> Drift:
-    guests = reader.guests()
     if plan.action == ACTION_CREATE:
-        return _creation_drift(plan, guests)
+        return _creation_drift(plan, reader.guests())
 
-    guest = next((g for g in guests if g.vmid == plan.vmid), None)
+    guest = reader.find_guest(plan.vmid) if plan.vmid is not None else None
     if guest is None:
         return Drift([f"CT {plan.vmid} no longer exists"], None, None)
-    if guest.kind != "lxc":
+    if not guest.is_ct:
         return Drift([], f"ID {plan.vmid} now belongs to a virtual machine ({guest.name})", None)
     if guest.node != plan.node:
         return Drift([f"CT {plan.vmid} moved from node {plan.node} to {guest.node}"], None, None)
@@ -232,7 +216,7 @@ def _creation_drift(plan: Plan, guests: list[Guest]) -> Drift:
     lines = [
         f"CT {g.vmid} - {g.name} now exists (the plan assumed no CT is named {plan.hostname!r})"
         for g in guests
-        if g.kind == "lxc" and g.name == plan.hostname
+        if g.is_ct and g.name == plan.hostname
     ]
     return Drift(lines, None, None)
 
@@ -262,10 +246,10 @@ def _with_current_digest(plan: Plan, api_digest: str | None) -> Plan:
 # --- running the steps -----------------------------------------------------------------
 
 
-def _next_vmid(api: Any) -> int:
+def _next_vmid(api: Api) -> int:
     try:
         return int(api("cluster/nextid").get())
-    except (ResourceException, requests.RequestException) as exc:
+    except API_ERRORS as exc:
         raise ApplyError(f"cannot get a free CT ID: {exc}") from exc
 
 
@@ -296,18 +280,42 @@ def _validate_steps(steps: list[Step], node: str | None, vmid: int) -> None:
         if step.method == METHOD_DESTROY:
             _validate_destroy_step(step, f"{base}/{vmid}/config", vmid)
             continue
-        if step.method == "POST" and step.path == base:
-            if step.params.get("vmid") != vmid:
-                raise ApplyError(f"step {step.description!r} would create a different CT ID")
-            continue
-        prefix = f"{base}/{vmid}/"
-        suffix = step.path[len(prefix) :]
-        if (
-            not step.path.startswith(prefix)
-            or not _CT_SUBPATH.fullmatch(suffix)
-            or ".." in step.path.split("/")
-        ):
-            raise ApplyError(f"refusing step with an unexpected API path: {step.path!r}")
+        if step.method == "POST" and step.path == base and step.params.get("vmid") != vmid:
+            raise ApplyError(f"step {step.description!r} would create a different CT ID")
+        problem = step_problem(step, str(node), vmid)
+        if problem is not None:
+            raise ApplyError(f"refusing step {step.description!r}: {problem}")
+
+
+def _resolve_secrets(steps: list[Step]) -> list[Step]:
+    """Read the secrets that the plan only refers to (``password_env``, ``password_file``).
+
+    All of them are read before the first step runs: a missing one stops the apply at once.
+    """
+    resolved = []
+    for step in steps:
+        params = {key: _secret(key, value) if isinstance(value, dict) else value for key, value in step.params.items()}
+        resolved.append(Step(step.method, step.path, params, step.description))
+    return resolved
+
+
+def _secret(key: str, reference: dict[str, str]) -> str:
+    ((kind, where),) = reference.items()
+    if kind == SECRET_FROM_ENV:
+        value = load_environment().get(where)
+        if not value:
+            raise ApplyError(
+                f"{key}: the environment variable {where} (password_env) is not set or empty; nothing was applied"
+            )
+        return value
+    path = Path(where).expanduser()
+    try:
+        value = path.read_text(encoding="utf-8").removesuffix("\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ApplyError(f"{key}: cannot read {path} (password_file): {exc}; nothing was applied") from exc
+    if not value:
+        raise ApplyError(f"{key}: {path} (password_file) is empty; nothing was applied")
+    return value
 
 
 def _validate_destroy_step(step: Step, path: str, vmid: int) -> None:
@@ -317,7 +325,7 @@ def _validate_destroy_step(step: Step, path: str, vmid: int) -> None:
         raise ApplyError(f"refusing to destroy {volume!r}: not a disk of CT {vmid}")
 
 
-def _run_destroy(api: Any, step: Step, node: str | None, vmid: int) -> Any:
+def _run_destroy(api: Api, step: Step, node: str | None, vmid: int) -> Any:
     """Destroy the disk of a removed mount point, once it is an unused disk of the CT.
 
     The disk is named, not numbered: Proxmox picks the ``unusedN`` slot when the mount point is
@@ -329,9 +337,7 @@ def _run_destroy(api: Any, step: Step, node: str | None, vmid: int) -> Any:
     try:
         config = api(path).get()
         holders = [
-            key
-            for key, value in config.items()
-            if re.fullmatch(r"rootfs|mp[0-9]+|unused[0-9]+", key) and str(value).split(",")[0] == volume
+            key for key, value in config.items() if DISK_KEY.fullmatch(key) and str(value).split(",")[0] == volume
         ]
         unused = [key for key in holders if key.startswith("unused")]
         if len(unused) != 1 or len(unused) != len(holders):
@@ -343,7 +349,7 @@ def _run_destroy(api: Any, step: Step, node: str | None, vmid: int) -> Any:
         if config.get("digest"):
             params["digest"] = config["digest"]
         return api(path).put(**params)
-    except (ResourceException, requests.RequestException) as exc:
+    except API_ERRORS as exc:
         raise ApplyError(str(exc)) from exc
 
 
@@ -357,9 +363,9 @@ def _validate_raw_step(step: Step, path: str) -> None:
             raise ApplyError(f"refusing to set the raw LXC option {key!r}")
         if key == DEVICES_KEY:
             if not isinstance(rules, list) or not all(is_device_entry(rule) for rule in rules):
-                raise ApplyError(f"refusing step: devices must be a list of /dev/... entries, got {rules!r}")
+                raise ApplyError(f"refusing step: devices must be a list of /dev/... entries, got {redact(rules)!r}")
         elif not isinstance(rules, list) or not all(is_cgroup_device_rule(rule) for rule in rules):
-            raise ApplyError(f"refusing step: {key} must be a list of device rules, got {rules!r}")
+            raise ApplyError(f"refusing step: {key} must be a list of device rules, got {redact(rules)!r}")
 
 
 def _run_raw(shell: NodeShell | None, step: Step, node: str | None, vmid: int) -> None:
@@ -378,55 +384,16 @@ def _run_raw(shell: NodeShell | None, step: Step, node: str | None, vmid: int) -
         raise ApplyError(str(exc)) from exc
 
 
-def _run(api: Any, step: Step, shell: NodeShell | None, node: str | None, vmid: int) -> Any:
+def _run(api: Api, step: Step, shell: NodeShell | None, node: str | None, vmid: int, timing: Timing) -> None:
+    """Run one step; a task it starts is waited for."""
     if step.method == METHOD_DESTROY:
-        return _run_destroy(api, step, node, vmid)
-    if step.method == METHOD_SSH:
+        result = _run_destroy(api, step, node, vmid)
+        if is_upid(result):
+            wait_for_task(api, result, timing)
+    elif step.method == METHOD_SSH:
         _run_raw(shell, step, node, vmid)
-        return None
-    resource = api(step.path)
-    try:
-        if step.method == "POST":
-            return resource.post(**step.params)
-        if step.method == "PUT":
-            return resource.put(**step.params)
-        return resource.delete(**step.params)
-    except (ResourceException, requests.RequestException) as exc:
-        raise ApplyError(str(exc)) from exc
-
-
-def wait_for_task(
-    api: Any,
-    upid: str,
-    timeout: float,
-    poll_interval: float,
-    sleep: Callable[[float], None],
-    monotonic: Callable[[], float],
-) -> None:
-    node = upid.split(":")[1]
-    deadline = monotonic() + timeout
-    while True:
-        try:
-            status = api(f"nodes/{node}/tasks/{upid}/status").get() or {}
-        except (ResourceException, requests.RequestException) as exc:
-            raise ApplyError(f"cannot read the state of task {upid}: {exc}") from exc
-        if status.get("status") == "stopped":
-            exitstatus = str(status.get("exitstatus", ""))
-            if exitstatus == "OK" or exitstatus.startswith("WARNINGS"):
-                return
-            raise ApplyError(f"task failed ({exitstatus}){_task_log_tail(api, node, upid)}")
-        if monotonic() >= deadline:
-            raise ApplyError(f"task {upid} did not finish within {timeout:g} seconds")
-        sleep(poll_interval)
-
-
-def _task_log_tail(api: Any, node: str, upid: str) -> str:
-    try:
-        lines = api(f"nodes/{node}/tasks/{upid}/log").get(limit=20) or []
-    except (ResourceException, requests.RequestException) as exc:
-        return f" (the task log is not available: {exc})"
-    text = "\n".join(f"    {line.get('t', '')}" for line in lines[-10:])
-    return f"; last log lines:\n{text}" if text else ""
+    else:
+        run_task(api, step.method, step.path, step.params, timing=timing)
 
 
 def _remaining_changes(plan: Plan, vmid: int, reader: PveReader) -> list[Change]:

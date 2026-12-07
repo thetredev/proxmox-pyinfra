@@ -1,19 +1,31 @@
-"""Configuration for connecting to the Proxmox VE API, read from environment variables."""
+"""Configuration for connecting to the Proxmox VE API, read from environment variables.
 
+The variables come from the process environment and from a ``.env`` file in the working
+directory; the file wins. A ``.env`` file is easy to pick up by accident (``cd`` into a cloned
+repository), so the API host and the API token must come from the same place: a file cannot send
+the token of the environment to a host of its own choosing.
+"""
+
+import logging
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 from dotenv import dotenv_values
 
+log = logging.getLogger(__name__)
+
 DEFAULT_ENV_FILE = Path(".env")
+ENVIRONMENT = "the environment"  # the origin of a variable that is not from the .env file
 
 ENV_HOST = "PROXMOX_HOST"
 ENV_USER = "PROXMOX_USER"
-ENV_TOKEN_NAME = "PROXMOX_TOKEN_NAME"
-ENV_TOKEN_VALUE = "PROXMOX_TOKEN_VALUE"
+ENV_TOKEN_NAME = "PROXMOX_TOKEN_NAME"  # noqa: S105 - the name of a variable, not a secret
+ENV_TOKEN_VALUE = "PROXMOX_TOKEN_VALUE"  # noqa: S105 - likewise
 ENV_VERIFY_SSL = "PROXMOX_VERIFY_SSL"
+ENV_CA_BUNDLE = "PROXMOX_CA_BUNDLE"
 ENV_SSH_PUBKEY = "PROXMOX_SSH_PUBKEY"
 ENV_SSH_USER = "PROXMOX_SSH_USER"
 ENV_SSH_PORT = "PROXMOX_SSH_PORT"
@@ -28,6 +40,33 @@ class ConfigError(Exception):
     """Raised when the environment does not provide a usable configuration."""
 
 
+@dataclass(frozen=True, slots=True)
+class Environment:
+    """The merged variables and, for each, where it came from (``ENVIRONMENT`` or the file)."""
+
+    values: dict[str, str]
+    origins: dict[str, str] = field(default_factory=dict)
+
+    def get(self, name: str, default: str | None = None) -> str | None:
+        return self.values.get(name, default)
+
+
+def load_environment(environ: Mapping[str, str] | None = None, env_file: Path | None = DEFAULT_ENV_FILE) -> Environment:
+    """``environ`` (default: ``os.environ``) with ``env_file`` (if it exists) on top.
+
+    The file wins over ``environ`` for any key it sets to a non-empty value; empty values are
+    treated as unset at both layers.
+    """
+    source = os.environ if environ is None else environ
+    values = {key: value for key, value in source.items() if value}
+    origins = dict.fromkeys(values, ENVIRONMENT)
+    if env_file is not None and env_file.is_file():
+        from_file = {key: value for key, value in dotenv_values(env_file).items() if value is not None and value}
+        values.update(from_file)
+        origins.update(dict.fromkeys(from_file, str(env_file)))
+    return Environment(values, origins)
+
+
 @dataclass(frozen=True, kw_only=True)
 class PveConfig:
     """API token credentials for a single Proxmox VE node."""
@@ -37,39 +76,91 @@ class PveConfig:
     token_name: str
     token_value: str
     verify_ssl: bool = True
+    ca_bundle: Path | None = None  # verify the node's certificate against this CA (PEM)
+
+    @property
+    def verify(self) -> bool | str:
+        """What ``requests`` (through proxmoxer) verifies the certificate with."""
+        return str(self.ca_bundle) if self.ca_bundle is not None else self.verify_ssl
 
     @classmethod
     def from_env(
         cls,
         environ: Mapping[str, str] | None = None,
         env_file: Path | None = DEFAULT_ENV_FILE,
-    ) -> "PveConfig":
+    ) -> PveConfig:
         """Build the configuration from environment variables and an optional .env file.
 
         Required: PROXMOX_HOST, PROXMOX_USER, PROXMOX_TOKEN_NAME, PROXMOX_TOKEN_VALUE.
-        Optional: PROXMOX_VERIFY_SSL (default: true).
+        Optional: PROXMOX_VERIFY_SSL (default: true), PROXMOX_CA_BUNDLE (a PEM file).
 
-        Values come from ``environ`` (default: ``os.environ``) and ``env_file``
-        (if it exists). Variables in ``env_file`` always take precedence over
-        ``environ``. Empty values are treated as unset at both layers.
+        See ``load_environment`` for where the values come from. Warns if the ``.env`` file can
+        be read by other users, and if the certificate is not verified.
 
         Raises:
-            ConfigError: if a required variable is missing or empty, or if
-                PROXMOX_VERIFY_SSL is not a recognised boolean.
+            ConfigError: if a required variable is missing or empty, PROXMOX_HOST and
+                PROXMOX_TOKEN_VALUE come from different places, PROXMOX_VERIFY_SSL is not a
+                recognised boolean, or PROXMOX_CA_BUNDLE is not a file (or verification is off).
         """
-        env = _merge_sources(os.environ if environ is None else environ, env_file)
+        return cls.from_environment(load_environment(environ, env_file), env_file)
 
+    @classmethod
+    def from_environment(cls, env: Environment, env_file: Path | None = DEFAULT_ENV_FILE) -> PveConfig:
+        """Like ``from_env`` for variables that were already loaded."""
         missing = [name for name in REQUIRED_ENV_VARS if not env.get(name)]
         if missing:
             raise ConfigError(f"missing required environment variables: {', '.join(missing)}")
+        _require_same_origin(env, ENV_HOST, ENV_TOKEN_VALUE)
+        if env_file is not None and env_file.is_file():
+            warn_if_readable_by_others(env_file)
 
+        verify_ssl = _parse_bool(env.get(ENV_VERIFY_SSL) or "true", ENV_VERIFY_SSL)
+        ca_bundle = _ca_bundle(env.get(ENV_CA_BUNDLE), verify_ssl)
+        if not verify_ssl:
+            log.warning(
+                "the certificate of the PVE API is not verified (%s=false); set %s to a copy of the "
+                "node's /etc/pve/pve-root-ca.pem instead",
+                ENV_VERIFY_SSL,
+                ENV_CA_BUNDLE,
+            )
         return cls(
-            host=_normalize_host(env[ENV_HOST]),
-            user=env[ENV_USER],
-            token_name=env[ENV_TOKEN_NAME],
-            token_value=env[ENV_TOKEN_VALUE],
-            verify_ssl=_parse_bool(env.get(ENV_VERIFY_SSL, "true"), ENV_VERIFY_SSL),
+            host=_normalize_host(env.values[ENV_HOST]),
+            user=env.values[ENV_USER],
+            token_name=env.values[ENV_TOKEN_NAME],
+            token_value=env.values[ENV_TOKEN_VALUE],
+            verify_ssl=verify_ssl,
+            ca_bundle=ca_bundle,
         )
+
+
+def _require_same_origin(env: Environment, first: str, second: str) -> None:
+    """The host and the token of one login must come from the same place."""
+    here, there = env.origins.get(first), env.origins.get(second)
+    if here != there:
+        raise ConfigError(
+            f"{first} comes from {here} but {second} from {there}; set both in the same place "
+            f"(a .env file must not send a token from elsewhere to a host of its own)"
+        )
+
+
+def warn_if_readable_by_others(path: Path) -> None:
+    """Warn if a file that can hold the API token is open to the group or to others."""
+    mode = path.stat().st_mode & 0o777
+    if mode & 0o077:
+        log.warning(
+            "%s is accessible by other users (mode %03o) and can hold the API token: chmod 600 %s", path, mode, path
+        )
+
+
+def _ca_bundle(value: str | None, verify_ssl: bool) -> Path | None:
+    if not value:
+        return None
+    if not verify_ssl:
+        raise ConfigError(f"{ENV_CA_BUNDLE} has no meaning with {ENV_VERIFY_SSL}=false; remove one of them")
+    path = Path(value).expanduser()
+    if not path.is_file():
+        raise ConfigError(f"{ENV_CA_BUNDLE} is not a file: {path}")
+    return path
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -87,7 +178,7 @@ class SshConfig:
         pve_host: str,
         environ: Mapping[str, str] | None = None,
         env_file: Path | None = DEFAULT_ENV_FILE,
-    ) -> "SshConfig | None":
+    ) -> SshConfig | None:
         """The SSH login, or None if PROXMOX_SSH_PUBKEY is not set.
 
         PROXMOX_SSH_PUBKEY is the path to the *public* key file (``~`` works); the matching
@@ -97,17 +188,22 @@ class SshConfig:
         Raises:
             ConfigError: if the key file does not exist or the port is not a port number.
         """
-        env = _merge_sources(os.environ if environ is None else environ, env_file)
-        if not env.get(ENV_SSH_PUBKEY):
+        return cls.from_environment(pve_host, load_environment(environ, env_file))
+
+    @classmethod
+    def from_environment(cls, pve_host: str, env: Environment) -> SshConfig | None:
+        """Like ``from_env`` for variables that were already loaded."""
+        pubkey = env.get(ENV_SSH_PUBKEY)
+        if not pubkey:
             return None
 
-        public_key = Path(env[ENV_SSH_PUBKEY]).expanduser()
+        public_key = Path(pubkey).expanduser()
         if not public_key.is_file():
             raise ConfigError(f"{ENV_SSH_PUBKEY} is not a file: {public_key}")
         return cls(
             host=_ssh_host(pve_host),
-            user=env.get(ENV_SSH_USER, "root"),
-            port=_parse_port(env.get(ENV_SSH_PORT, "22")),
+            user=env.get(ENV_SSH_USER) or "root",
+            port=_parse_port(env.get(ENV_SSH_PORT) or "22"),
             public_key=public_key,
         )
 
@@ -125,17 +221,6 @@ def _parse_port(value: str) -> int:
     if not value.strip().isdecimal() or not 1 <= int(value) <= 65535:
         raise ConfigError(f"{ENV_SSH_PORT} must be a port number (1 - 65535), got {value!r}")
     return int(value)
-
-
-def _merge_sources(environ: Mapping[str, str], env_file: Path | None) -> dict[str, str]:
-    """Overlay the ``.env`` file on top of ``environ``; empty values are dropped.
-
-    The file always wins over ``environ`` for any key it sets to a non-empty value.
-    """
-    merged: dict[str, str] = {key: value for key, value in environ.items() if value}
-    if env_file is not None and env_file.is_file():
-        merged.update({key: value for key, value in dotenv_values(env_file).items() if value})
-    return merged
 
 
 def _normalize_host(value: str) -> str:
@@ -164,3 +249,24 @@ def _parse_bool(value: str, name: str) -> bool:
     if normalized in _FALSE_VALUES:
         return False
     raise ConfigError(f"{name} must be one of true/false, yes/no, on/off or 1/0, got {value!r}")
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Everything a command reads from the environment, read once: the API and the SSH login.
+
+    The SSH login is only looked at when a command needs it (``ssh``), so a broken
+    ``PROXMOX_SSH_PUBKEY`` does not stop a command that never uses SSH.
+    """
+
+    pve: PveConfig
+    environment: Environment
+
+    @classmethod
+    def from_env(cls, environ: Mapping[str, str] | None = None, env_file: Path | None = DEFAULT_ENV_FILE) -> Settings:
+        env = load_environment(environ, env_file)
+        return cls(PveConfig.from_environment(env, env_file), env)
+
+    @cached_property
+    def ssh(self) -> SshConfig | None:
+        return SshConfig.from_environment(self.pve.host, self.environment)

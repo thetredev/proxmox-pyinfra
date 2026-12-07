@@ -1,8 +1,9 @@
 """Loading of container (CT) definitions written in HCL2."""
+
 import copy
 import hashlib
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 import hcl2
 from hcl2.utils import SerializationOptions
@@ -33,12 +34,21 @@ def load_ct_config(path: Path) -> dict[str, Any]:
         ConfigError: if a file cannot be read, is not valid HCL2, includes itself, or the
             merged config fails validation.
     """
-    data, _ = load_with_includes(path)
+    return load_ct_config_with_digest(path)[0]
+
+
+def load_ct_config_with_digest(path: Path) -> tuple[dict[str, Any], str]:
+    """``load_ct_config`` and ``config_digest`` of the same bytes: every file is read once.
+
+    So a file that is edited meanwhile cannot give a plan whose digest is not its content's.
+    """
+    files: dict[Path, bytes] = {}
+    data = _load(path, (), files)
     try:
         validate_ct_config(data)
     except ConfigError as exc:
         raise ConfigError(f"invalid config {path}: {exc}") from exc
-    return data
+    return data, _digest(files)
 
 
 def config_digest(path: Path) -> str:
@@ -47,12 +57,17 @@ def config_digest(path: Path) -> str:
     For a file without ``includes`` this is the SHA-256 of the file's bytes, so a plan notices
     when any of the files behind its configuration changed.
     """
-    _, files = load_with_includes(path)
+    files: dict[Path, bytes] = {}
+    _load(path, (), files)
+    return _digest(files)
+
+
+def _digest(files: dict[Path, bytes]) -> str:
     if len(files) == 1:
-        return hashlib.sha256(files[0].read_bytes()).hexdigest()
+        return hashlib.sha256(next(iter(files.values()))).hexdigest()
     digest = hashlib.sha256()
-    for file in files:
-        digest.update(str(file).encode("utf-8") + b"\0" + file.read_bytes() + b"\0")
+    for file, content in files.items():
+        digest.update(str(file).encode("utf-8") + b"\0" + content + b"\0")
     return digest.hexdigest()
 
 
@@ -61,16 +76,21 @@ def load_with_includes(path: Path) -> tuple[dict[str, Any], list[Path]]:
 
     The files are listed in the order they were read: included files first, ``path`` last.
     """
-    files: list[Path] = []
-    return _load(path, (), files), files
+    files: dict[Path, bytes] = {}
+    return _load(path, (), files), list(files)
 
 
-def _load(path: Path, stack: tuple[Path, ...], files: list[Path]) -> dict[str, Any]:
+def _load(path: Path, stack: tuple[Path, ...], files: dict[Path, bytes]) -> dict[str, Any]:
+    """The merged config of ``path``; ``files`` gets every file read and its bytes, in order."""
     resolved = path.resolve()
     if resolved in stack:
         chain = " -> ".join(str(item) for item in (*stack, resolved))
         raise ConfigError(f"include loop: {chain}")
-    data = _parse(path)
+    try:
+        content = path.read_bytes()
+    except OSError as exc:
+        raise ConfigError(f"cannot read config file {path}: {exc.strerror or exc}") from exc
+    data = _parse(path, content)
 
     includes = data.pop("includes", [])
     if not isinstance(includes, list) or not all(isinstance(item, str) and item for item in includes):
@@ -82,17 +102,13 @@ def _load(path: Path, stack: tuple[Path, ...], files: list[Path]) -> dict[str, A
         if not target.is_file():
             raise ConfigError(f"cannot read config file {target}: not found (included from {path})")
         merged = merge_configs(merged, _load(target, (*stack, resolved), files))
-    if resolved not in files:
-        files.append(resolved)
+    files.setdefault(resolved, content)
     return merge_configs(merged, data)
 
 
-def _parse(path: Path) -> dict[str, Any]:
+def _parse(path: Path, content: bytes) -> dict[str, Any]:
     try:
-        with path.open(encoding="utf-8") as handle:
-            data = hcl2.load(handle, serialization_options=_HCL_OPTIONS)
-    except OSError as exc:
-        raise ConfigError(f"cannot read config file {path}: {exc.strerror or exc}") from exc
+        data = hcl2.loads(content.decode("utf-8"), serialization_options=_HCL_OPTIONS)
     except (LarkError, UnicodeDecodeError) as exc:
         raise ConfigError(f"invalid HCL2 in {path}: {exc}") from exc
     return _drop_block_markers(data)
@@ -137,8 +153,8 @@ def merge_configs(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
 
 def _merge(base: dict[str, Any], over: dict[str, Any], blocks: dict[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(base)
-    for key, value in over.items():
-        value = copy.deepcopy(value)
+    for key, original in over.items():
+        value = copy.deepcopy(original)
         kind, inner = blocks.get(key, (None, {}))
         current = result.get(key)
         if kind is None or not _is_block_list(current) or not _is_block_list(value):
@@ -158,9 +174,12 @@ def _merge(base: dict[str, Any], over: dict[str, Any], blocks: dict[str, Any]) -
 def _merge_labelled(current: list[dict], over: list[dict], inner: dict[str, Any]) -> list[dict]:
     merged = list(current)
     for block in over:
-        ((label, body),) = block.items() if len(block) == 1 else ((None, None),)
+        if len(block) != 1:  # not a labelled block: validation reports it
+            merged.append(block)
+            continue
+        ((label, body),) = block.items()
         position = next((i for i, item in enumerate(merged) if label in item), None)
-        if label is None or position is None or not isinstance(body, dict):
+        if position is None or not isinstance(body, dict):
             merged.append(block)
         elif isinstance(merged[position][label], dict):
             merged[position] = {label: _merge(merged[position][label], body, inner)}
@@ -169,15 +188,13 @@ def _merge_labelled(current: list[dict], over: list[dict], inner: dict[str, Any]
     return merged
 
 
-def _is_block_list(value: Any) -> bool:
+def _is_block_list(value: Any) -> TypeGuard[list[dict[str, Any]]]:
     return isinstance(value, list) and all(isinstance(item, dict) for item in value) and bool(value)
 
 
 def _drop_block_markers(node: Any) -> Any:
     if isinstance(node, dict):
-        return {
-            key: _drop_block_markers(value) for key, value in node.items() if key != _BLOCK_MARKER
-        }
+        return {key: _drop_block_markers(value) for key, value in node.items() if key != _BLOCK_MARKER}
     if isinstance(node, list):
         return [_drop_block_markers(item) for item in node]
     return node

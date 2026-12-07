@@ -1,0 +1,231 @@
+"""What ``proxmox ct ... --apply`` does after the plan, step by step.
+
+Apply the plan (and once more if something is left), run the ``bootstrap`` block of a new CT,
+boot the CT if that is wanted, then configure its inside with pyinfra. Nothing follows an apply
+that did not succeed. The command line's choices come in as ``ApplyOptions``; messages go to
+``reporter`` (standard error), results are exit statuses.
+"""
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+from proxmox.apply import ApplyResult, apply_plan
+from proxmox.bootstrap import ConfirmOffline, bootstrap_ct, internet_check
+from proxmox.config import ConfigError, Settings
+from proxmox.configure import DEFAULT_WAIT_TIMEOUT, INTERNET_HOST, VIA_AUTO, NodeLogin, check_internet, configure
+from proxmox.ct import config_digest, load_ct_config
+from proxmox.ct_model import canonicalize
+from proxmox.ct_state import Guest, PveReader
+from proxmox.plan import Confirm, plan_desired
+from proxmox.plan_model import ACTION_CREATE, Plan
+from proxmox.plan_render import bootstrap_lines, describe_change, render_plan
+from proxmox.power import start_ct
+from proxmox.pve import Api
+from proxmox.report import Reporter
+from proxmox.ssh import NodeShell
+from proxmox.tasks import ApplyError
+
+
+@dataclass(frozen=True, slots=True)
+class ApplyOptions:
+    """What the command line asks of an apply (see ``proxmox ct --help``)."""
+
+    force: bool = False  # apply a stored plan even if the node changed (plan again)
+    boot: bool = False  # boot the CT afterwards, whatever `boot` says
+    bootstrap: bool = False  # run the bootstrap block for an existing CT too
+    bootstrap_internet: bool | None = None  # overrides `bootstrap { internet { check } }`
+    configure: Path | None = None  # the infra dir to configure the CT with afterwards
+    ping: str | None = None  # the host to ping for internet access
+    confirm: Confirm = lambda guest: True  # is an existing CT with the same hostname meant?
+    confirm_offline: ConfirmOffline | None = None  # run booted scripts without internet?
+
+
+@dataclass(frozen=True, slots=True)
+class Connection:
+    """The node: its API client, its SSH shell (None without an SSH login) and the settings."""
+
+    settings: Settings
+    client: Api
+    shell: NodeShell | None
+
+
+def apply_and_report(plan: Plan, node: Connection, options: ApplyOptions, reporter: Reporter) -> int:
+    """Apply (and apply again if something is left), then bootstrap, boot and configure the CT.
+
+    ``boot = true``, ``options.boot`` or ``options.configure`` (which needs a running CT) boot it,
+    with the CT ID the apply returned (also known for a CT that was just created).
+    """
+    status, vmid = apply_rounds(plan, node, options, reporter)
+    if status != 0 or vmid is None:
+        return status
+    bootstrapped = run_bootstrap(plan, node, vmid, options, reporter)
+    wants_running = plan.desired.get("boot") or options.boot or options.configure is not None
+    if wants_running and not bootstrapped:
+        start_ct(node.client, plan.node, vmid, progress=reporter)
+    if options.configure is None:
+        return status
+    reporter(f"\nConfiguring CT {vmid} with {options.configure} ...")
+    return configure_ct(
+        node,
+        reporter,
+        infra=options.configure,
+        vmid=vmid,
+        just_booted=True,
+        ping=options.ping or INTERNET_HOST,
+    )
+
+
+def run_bootstrap(plan: Plan, node: Connection, vmid: int, options: ApplyOptions, reporter: Reporter) -> bool:
+    """Run the ``bootstrap`` block, if there is one, for a CT that this apply created.
+
+    ``options.bootstrap`` runs it for an existing CT as well. The CT runs afterwards (that is the
+    last step of the bootstrap). The scripts are listed again before they run. Returns True if the
+    bootstrap ran.
+    """
+    block = plan.desired.get("bootstrap")
+    if block is None:
+        if options.bootstrap:
+            reporter("--bootstrap: the configuration has no bootstrap block.")
+        return False
+    if plan.action != ACTION_CREATE and not options.bootstrap:
+        reporter("Not running the bootstrap block: the CT already existed (--bootstrap runs it anyway).")
+        return False
+    guest = PveReader(node.client).find_guest(vmid)
+    if guest is None:
+        raise ApplyError(f"cannot bootstrap CT {vmid}: it does not exist")
+    internet = internet_check(block, check=options.bootstrap_internet, host=options.ping)
+    reporter(f"\nBootstrapping {guest.label} with these scripts (as root on node {guest.node}):")
+    reporter("\n".join(bootstrap_lines(block) or ["  (none)"]))
+    bootstrap_ct(
+        node.client,
+        node.shell,
+        guest,
+        block,
+        progress=reporter,
+        output=reporter.output,
+        internet=internet,
+        confirm_offline=options.confirm_offline,
+    )
+    return True
+
+
+def apply_rounds(plan: Plan, node: Connection, options: ApplyOptions, reporter: Reporter) -> tuple[int, int | None]:
+    """Apply the plan, then plan again and apply what is left; (exit status, CT ID)."""
+    result = _apply(plan, node, options.force, options.confirm, reporter)
+    if result.executed == 0:
+        return 0, result.vmid
+    if result.remaining:
+        _report_remaining(result, reporter, "")
+        return apply_again(plan, result.vmid, node, options, reporter), result.vmid
+    reporter(f"\nApplied {result.executed} step(s). CT {result.vmid} now matches the configuration.")
+    return 0, result.vmid
+
+
+def _apply(plan: Plan, node: Connection, force: bool, confirm: Confirm, reporter: Reporter) -> ApplyResult:
+    return apply_plan(
+        plan, node.client, shell=node.shell, force=force, confirm=confirm, progress=reporter, color=reporter.color
+    )
+
+
+def _report_remaining(result: ApplyResult, reporter: Reporter, more: str) -> None:
+    reporter(f"\nApplied {result.executed}{more} step(s), but CT {result.vmid} still differs:")
+    reporter("\n".join(f"  {describe_change(change)}" for change in result.remaining))
+
+
+def _changed_since(path: Path, sha256: str) -> str | None:
+    """Why the configuration file can no longer be planned again (None: it is as it was)."""
+    if not path.is_file():
+        return "it is gone"
+    try:
+        digest = config_digest(path)
+    except (ConfigError, OSError) as exc:
+        return f"it cannot be read: {exc}"
+    return None if digest == sha256 else "it (or a file it includes) changed"
+
+
+def apply_again(plan: Plan, vmid: int | None, node: Connection, options: ApplyOptions, reporter: Reporter) -> int:
+    """Plan the same configuration file again after an apply, and apply what is still left.
+
+    Some things only settle once the first round is done (the order of firewall rules, for one),
+    so the second plan is made against the node as it is now. This happens once.
+    """
+    path = Path(plan.config_file)
+    reason = _changed_since(path, plan.config_sha256)
+    if reason is not None:
+        reporter(f"\nNot planning again: {plan.config_file} changed since the plan was made: {reason}.")
+        return 1
+
+    reporter(f"\nPlanning {plan.config_file} again ...")
+    desired = canonicalize(load_ct_config(path))
+    desired["vmid"] = vmid
+    second = plan_desired(
+        desired,
+        PveReader(node.client, node.shell),
+        config_path=plan.config_file,
+        config_sha256=plan.config_sha256,
+        confirm=lambda guest: True,  # the CT was just applied to: the ID says which one it is
+    )
+    if not second.ok:
+        reporter(render_plan(second, color=reporter.color))
+        reporter("error: not applying a plan that cannot be applied")
+        return 1
+    result = _apply(second, node, False, options.confirm, reporter)
+    if result.remaining:
+        _report_remaining(result, reporter, " more")
+        return 1
+    reporter(f"\nApplied {result.executed} more step(s). CT {result.vmid} now matches the configuration.")
+    return 0
+
+
+def configure_ct(
+    node: Connection,
+    reporter: Reporter,
+    *,
+    infra: Path,
+    vmid: int | None = None,
+    hostname: str | None = None,
+    address: str | None = None,
+    ssh_user: str = "root",
+    ssh_port: int = 22,
+    extra: Sequence[str] = (),
+    wait_timeout: float = DEFAULT_WAIT_TIMEOUT,
+    via: str = VIA_AUTO,
+    start_stopped: Callable[[Guest], None] = lambda guest: None,
+    just_booted: bool = False,
+    ping: str = INTERNET_HOST,
+) -> int:
+    """Run the configure routine (``proxmox ct configure``) with the given settings.
+
+    A stopped CT is not waited for: ``start_stopped`` is asked whether it may be started (it
+    raises if not; by default it may); then it is started. ``just_booted``: the CT was started a moment ago, so the
+    cluster may still list it as stopped; it is not asked about and the wait finds out when it runs.
+    """
+    ssh = node.settings.ssh
+    shell = node.shell
+    if shell is None:
+        reporter(
+            "Not checking internet access from the CT: no SSH login to the node is configured (PROXMOX_SSH_PUBKEY)."
+        )
+
+    def start(guest: Guest) -> None:
+        start_stopped(guest)
+        start_ct(node.client, guest.node, guest.vmid, progress=reporter)
+
+    return configure(
+        infra=infra,
+        reader=PveReader(node.client),
+        vmid=vmid,
+        hostname=hostname,
+        address=address,
+        ssh_user=ssh_user,
+        ssh_port=ssh_port,
+        extra=extra,
+        wait_timeout=wait_timeout,
+        progress=reporter,  # flushed at once: before pyinfra's own output
+        via=via,
+        node_login=NodeLogin(ssh.host, ssh.user, ssh.port) if ssh else None,
+        start=None if just_booted else start,
+        internet=(lambda guest: check_internet(shell.run, guest, ping)) if shell else None,
+        internet_host=ping,
+    )

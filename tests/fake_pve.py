@@ -5,6 +5,7 @@ planning only reads.
 """
 
 import copy
+import re
 from typing import Any
 
 from proxmoxer import ResourceException
@@ -25,12 +26,9 @@ ALMA_CONFIG: dict[str, Any] = {
     "features": "nesting=1",
     "hostname": "alma",
     "memory": 512,
-    "mp0": "ct:subvol-100-disk-1,backup=1,mountoptions=discard;lazytime;noatime;nosuid,"
-    "mp=/srv,size=1G",
-    "net0": "name=eth0,bridge=vmbr0,firewall=1,gw6=2001:db8::2,hwaddr=BC:24:11:BB:F1:46,"
-    "ip6=2001:db8::10/64,type=veth",
-    "net1": "name=eth1,bridge=vmbr1,firewall=1,hwaddr=BC:24:11:24:75:8D,ip=dhcp,ip6=dhcp,"
-    "type=veth",
+    "mp0": "ct:subvol-100-disk-1,backup=1,mountoptions=discard;lazytime;noatime;nosuid,mp=/srv,size=1G",
+    "net0": "name=eth0,bridge=vmbr0,firewall=1,gw6=2001:db8::2,hwaddr=BC:24:11:BB:F1:46,ip6=2001:db8::10/64,type=veth",
+    "net1": "name=eth1,bridge=vmbr1,firewall=1,hwaddr=BC:24:11:24:75:8D,ip=dhcp,ip6=dhcp,type=veth",
     "onboot": 1,
     "ostype": "centos",
     "rootfs": "ct:subvol-100-disk-0,mountoptions=discard;lazytime;noatime;nosuid,size=8G",
@@ -40,23 +38,66 @@ ALMA_CONFIG: dict[str, Any] = {
 }
 
 ALMA_RULES: list[dict[str, Any]] = [
-    {"pos": 0, "type": "in", "action": "ACCEPT", "iface": "net1", "ipversion": 6,
-     "proto": "ipv6-icmp", "log": "nolog", "enable": 1, "digest": "r"},
-    {"pos": 1, "type": "in", "action": "ACCEPT", "iface": "net1", "macro": "DNS",
-     "log": "nolog", "enable": 1, "digest": "r"},
-    {"pos": 2, "type": "in", "action": "ACCEPT", "iface": "net0", "ipversion": "6",
-     "proto": "udp", "dest": "2001:db8::10/128", "dport": "51820", "log": "nolog",
-     "enable": 1, "digest": "r"},
+    {
+        "pos": 0,
+        "type": "in",
+        "action": "ACCEPT",
+        "iface": "net1",
+        "ipversion": 6,
+        "proto": "ipv6-icmp",
+        "log": "nolog",
+        "enable": 1,
+        "digest": "r",
+    },
+    {
+        "pos": 1,
+        "type": "in",
+        "action": "ACCEPT",
+        "iface": "net1",
+        "macro": "DNS",
+        "log": "nolog",
+        "enable": 1,
+        "digest": "r",
+    },
+    {
+        "pos": 2,
+        "type": "in",
+        "action": "ACCEPT",
+        "iface": "net0",
+        "ipversion": "6",
+        "proto": "udp",
+        "dest": "2001:db8::10/128",
+        "dport": "51820",
+        "log": "nolog",
+        "enable": 1,
+        "digest": "r",
+    },
     {"pos": 3, "type": "group", "action": "http", "iface": "net1", "enable": 1, "digest": "r"},
-    {"pos": 4, "type": "in", "action": "ACCEPT", "iface": "net1", "macro": "DNS",
-     "log": "nolog", "enable": 1, "digest": "r"},
-    {"pos": 5, "type": "in", "action": "ACCEPT", "iface": "net1", "macro": "DHCPv6",
-     "log": "nolog", "enable": 1, "digest": "r"},
+    {
+        "pos": 4,
+        "type": "in",
+        "action": "ACCEPT",
+        "iface": "net1",
+        "macro": "DNS",
+        "log": "nolog",
+        "enable": 1,
+        "digest": "r",
+    },
+    {
+        "pos": 5,
+        "type": "in",
+        "action": "ACCEPT",
+        "iface": "net1",
+        "macro": "DHCPv6",
+        "log": "nolog",
+        "enable": 1,
+        "digest": "r",
+    },
 ]
 
 
 class FakeResource:
-    def __init__(self, api: "FakeApi", path: str) -> None:
+    def __init__(self, api: FakeApi, path: str) -> None:
         self._api = api
         self._path = path
 
@@ -97,6 +138,9 @@ class FakeApi:
         self.requests.append((method, path, params))
         key = path if method == "GET" else f"{method} {path}"
         if method == "GET" and key not in self.responses:
+            derived = _CURRENT.fullmatch(path)
+            if derived and "cluster/resources" in self.responses:
+                return self._current(int(derived[1]))
             raise ResourceException(404, "Not Found", f"no such path: {path}")
         value = self.responses.get(key)
         if callable(value):
@@ -106,6 +150,23 @@ class FakeApi:
         if method != "GET" and self.on_write is not None:
             self.on_write(method, path, params)
         return copy.deepcopy(value)
+
+    def _current(self, vmid: int) -> dict[str, Any]:
+        """``status/current`` of a CT that the test did not script: what the cluster list says."""
+        listed = self.responses["cluster/resources"]
+        listed = listed(type="vm") if callable(listed) else listed
+        if isinstance(listed, Exception):
+            raise listed
+        for item in listed or []:
+            if item.get("vmid") == vmid:
+                return {"vmid": vmid, "name": item.get("name"), "status": item.get("status")}
+        raise ResourceException(
+            500, "Internal Server Error", f"Configuration file 'nodes/pve/lxc/{vmid}.conf' does not exist"
+        )
+
+
+# A CT's own state: unless a test scripts it, FakeApi answers it from the cluster resources.
+_CURRENT = re.compile(r"nodes/[^/]+/lxc/([0-9]+)/status/current")
 
 
 def forbidden(path: str = "") -> ResourceException:
@@ -149,9 +210,7 @@ def alma_responses(*, node: str = "pve", vmid: int = 100) -> dict[str, Any]:
     """A node on which CT ``vmid`` "alma" exists and matches tests/ct/almalinux.hcl."""
     responses = node_responses(node=node)
     base = f"nodes/{node}/lxc/{vmid}"
-    responses["cluster/resources"] = [
-        {"type": "lxc", "vmid": vmid, "name": "alma", "node": node, "status": "running"}
-    ]
+    responses["cluster/resources"] = [{"type": "lxc", "vmid": vmid, "name": "alma", "node": node, "status": "running"}]
     responses[f"{base}/config"] = copy.deepcopy(ALMA_CONFIG)
     responses[f"{base}/firewall/options"] = {"enable": 1, "radv": 0, "digest": "fw-digest-1"}
     responses[f"{base}/firewall/rules"] = copy.deepcopy(ALMA_RULES)
@@ -187,9 +246,7 @@ class FakeShell:
     was just created. ``writes`` records ``(node, vmid, text)``. ``error`` is raised by every call.
     """
 
-    def __init__(
-        self, files: dict[tuple[str, int], str] | None = None, *, error: Exception | None = None
-    ) -> None:
+    def __init__(self, files: dict[tuple[str, int], str] | None = None, *, error: Exception | None = None) -> None:
         self.files = files if files is not None else {}
         self.error = error
         self.reads: list[tuple[str, int]] = []

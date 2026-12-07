@@ -1,11 +1,23 @@
 """Reading the current state of containers through the Proxmox API (read-only)."""
 
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
+
+from proxmoxer import ResourceException
 
 from proxmox.ct_model import Slots, config_from_api, firewall_from_api
 from proxmox.ct_raw import lxc_from_conf
+from proxmox.pve import Api
 from proxmox.ssh import NodeShell, ShellError
+
+
+class GuestKind(StrEnum):
+    CT = "lxc"  # a container
+    VM = "qemu"  # a virtual machine: listed by the API, never managed
+
+
+KIND_CT, KIND_VM = GuestKind.CT, GuestKind.VM
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,8 +27,17 @@ class Guest:
     vmid: int
     name: str | None
     node: str
-    kind: str  # "lxc" or "qemu"
+    kind: str  # a GuestKind (the API's own word, compared as text)
     status: str | None
+
+    @property
+    def is_ct(self) -> bool:
+        return self.kind == KIND_CT
+
+    @property
+    def label(self) -> str:
+        """How messages name it: ``CT 100 - alma``."""
+        return f"CT {self.vmid} - {self.name}"
 
 
 @dataclass(slots=True)
@@ -37,7 +58,7 @@ class PveReader:
     is configured.
     """
 
-    def __init__(self, api: Any, shell: NodeShell | None = None) -> None:
+    def __init__(self, api: Api, shell: NodeShell | None = None) -> None:
         self._api = api
         self.shell = shell
 
@@ -58,12 +79,25 @@ class PveReader:
                 status=item.get("status"),
             )
             for item in self.get("cluster/resources", type="vm") or []
-            if item.get("type") in ("lxc", "qemu")
+            if item.get("type") in (KIND_CT, KIND_VM)
         ]
 
-    def read_ct(
-        self, guest: Guest, *, with_firewall: bool, with_lxc: bool = False
-    ) -> CurrentCt:
+    def find_guest(self, vmid: int) -> Guest | None:
+        """The CT or VM with ID ``vmid``, or None if the cluster has none."""
+        return next((guest for guest in self.guests() if guest.vmid == vmid), None)
+
+    def ct_current(self, guest: Guest) -> dict[str, Any]:
+        """What the CT's node says about it right now (``status``, ``name``, ...).
+
+        One small request about one CT; the cluster resources list every guest and lag behind.
+        """
+        return dict(self.get(f"nodes/{guest.node}/lxc/{guest.vmid}/status/current") or {})
+
+    def ct_status(self, guest: Guest) -> str | None:
+        """The state the CT itself reports right now (``running``, ``stopped``, ...)."""
+        return self.ct_current(guest).get("status")
+
+    def read_ct(self, guest: Guest, *, with_firewall: bool, with_lxc: bool = False) -> CurrentCt:
         """The config of a container and, if asked, its firewall and raw LXC options."""
         base = f"nodes/{guest.node}/lxc/{guest.vmid}"
         config = self.get(f"{base}/config")
@@ -86,3 +120,8 @@ class PveReader:
             self.get(f"{base}/aliases") or [],
             ipsets,
         )
+
+
+def does_not_exist(error: ResourceException) -> bool:
+    """Whether an API error says the CT is not there (404, or Proxmox's 500 "does not exist")."""
+    return error.status_code == 404 or "does not exist" in f"{error.status_message} {error.content}"

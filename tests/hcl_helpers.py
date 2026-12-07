@@ -3,10 +3,9 @@
 from pathlib import Path
 from typing import Any
 
-from samples import FULL_CT
-
 from proxmox.ct import load_ct_config
 from proxmox.ct_model import canonicalize
+from samples import FULL_CT
 
 __all__ = ["FULL_CT", "MINIMAL", "canon", "parse"]  # FULL_CT: tests/ct/snippet.hcl
 

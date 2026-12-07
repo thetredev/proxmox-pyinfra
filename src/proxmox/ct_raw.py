@@ -21,16 +21,19 @@ RAW_KEYS: dict[str, str] = {
     "cgroup2.devices_deny": "lxc.cgroup2.devices.deny",
 }
 _OPTION_BY_RAW_KEY = {raw: option for option, raw in RAW_KEYS.items()}
-# how Proxmox reads a raw line: "lxc.key: value" or "lxc.key = value"
 # the key of a step's params that holds the device entries ("<path>,deny-write=1,gid=100,...")
 DEVICES_KEY = "devices"
+# The config keys that hold a disk: rootfs, mount points and unused disks.
+DISK_KEY = re.compile(r"rootfs|mp[0-9]+|unused[0-9]+")
+# What every PVE node gives an unprivileged CT without its own lxc.idmap: host IDs 100000-165535.
+DEFAULT_ID_MAP = (100000, 65536)
+_IDMAP = re.compile(r"([ug])\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)")
 _DEV_LINE = re.compile(r"(dev[0-9]+):\s*(.*?)\s*")
 _OWN_VOLUME = re.compile(
     r"[A-Za-z][A-Za-z0-9._-]*:(?:[0-9]+/)?(?:subvol|vm|base)-(?P<vmid>[0-9]+)-disk-[0-9]+(?:\.[a-z0-9]+)?"
 )
-_DEVICE_ENTRY = re.compile(
-    r"/dev/[A-Za-z0-9_.+/-]+(?:,(?:deny-write=[01]|gid=[0-9]+|uid=[0-9]+|mode=0[0-7]{3,4}))*"
-)
+_DEVICE_ENTRY = re.compile(r"/dev/[A-Za-z0-9_.+/-]+(?:,(?:deny-write=[01]|gid=[0-9]+|uid=[0-9]+|mode=0[0-7]{3,4}))*")
+# how Proxmox reads a raw line: "lxc.key: value" or "lxc.key = value"
 _LINE = re.compile(r"(lxc\.[a-z0-9_.-]+)(?::|\s*=)\s*(.*?)\s*")
 
 
@@ -49,13 +52,41 @@ def _main_section(lines: list[str]) -> int:
 
 def raw_options(text: str) -> dict[str, list[str]]:
     """The managed options of the main section: raw key -> its values, in file order."""
+    return {key: values for key, values in _raw_lines(text).items() if key in _OPTION_BY_RAW_KEY}
+
+
+def _raw_lines(text: str) -> dict[str, list[str]]:
+    """Every raw ``lxc.*`` key of the main section -> its values, in file order."""
     lines = text.splitlines()
     found: dict[str, list[str]] = {}
     for line in lines[: _main_section(lines)]:
         match = _LINE.fullmatch(line)
-        if match and match[1] in _OPTION_BY_RAW_KEY:
+        if match:
             found.setdefault(match[1], []).append(match[2])
     return found
+
+
+def id_map(text: str, vmid: int) -> tuple[int, int]:
+    """``(first host ID, count)`` of an unprivileged CT's ID range, from its config file.
+
+    Without ``lxc.idmap`` lines it is ``DEFAULT_ID_MAP``. With them, they must map the user and
+    the group IDs from 0 to the same contiguous range (``u 0 B N`` and ``g 0 B N``): that is all
+    ``systemd-nspawn --private-users=B:N`` can express. Anything else is a ValueError.
+    """
+    lines = _raw_lines(text).get("lxc.idmap", [])
+    if not lines:
+        return DEFAULT_ID_MAP
+    matches = [_IDMAP.fullmatch(line) for line in lines]
+    parsed = sorted(match.groups() for match in matches if match is not None)
+    if len(parsed) == len(lines) == 2:
+        (kind_g, inside_g, base_g, count_g), (kind_u, inside_u, base_u, count_u) = parsed
+        if (kind_g, kind_u, inside_g, inside_u) == ("g", "u", "0", "0") and (base_g, count_g) == (base_u, count_u):
+            return int(base_u), int(count_u)
+    shown = "; ".join(lines)
+    raise ValueError(
+        f"CT {vmid} has its own ID map (lxc.idmap: {shown}); the initial scripts can only run with one "
+        f"contiguous range for users and groups (u 0 BASE COUNT and g 0 BASE COUNT)"
+    )
 
 
 def lxc_from_conf(text: str) -> dict[str, Any]:
@@ -130,7 +161,8 @@ def replace_devices(text: str, entries: list[str]) -> str:
     A device that is already in the file keeps its slot; new ones take the lowest free one.
     """
     slots = {}
-    for line in text.splitlines()[: _main_section(text.splitlines())]:
+    lines = text.splitlines()
+    for line in lines[: _main_section(lines)]:
         match = _DEV_LINE.fullmatch(line)
         if match:
             slots[match[2].partition(",")[0]] = match[1]
@@ -142,4 +174,4 @@ def replace_devices(text: str, entries: list[str]) -> str:
             slot = next(f"dev{n}" for n in range(len(used) + 1) if f"dev{n}" not in used)
             used.add(slot)
         numbered.append((int(slot[3:]), f"{slot}: {entry}"))
-    return _rewrite(text, lambda line: _DEV_LINE.fullmatch(line) is not None, [l for _, l in sorted(numbered)])
+    return _rewrite(text, lambda line: _DEV_LINE.fullmatch(line) is not None, [line for _, line in sorted(numbered)])

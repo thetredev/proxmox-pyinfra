@@ -2,99 +2,168 @@
 
 ``shutdown`` asks the CT to shut down cleanly, ``stop`` stops it at once (like pulling the plug),
 ``restart`` is a clean reboot of a running CT. All of them wait until the CT is in the state
-that was asked for, and do nothing (successfully) if it already is.
+that was asked for, and do nothing (successfully) if it already is. ``start_ct`` and ``stop_ct``
+are also what an apply, a bootstrap and a destroy use.
 """
 
-import time
 from collections.abc import Callable
+from dataclasses import replace
+from enum import StrEnum
 from typing import Any
 
-import requests
-from proxmoxer import ResourceException
-
-from proxmox.apply import (
-    DEFAULT_POLL_INTERVAL,
-    DEFAULT_TASK_TIMEOUT,
+from proxmox.ct_state import Guest, PveReader
+from proxmox.pve import Api
+from proxmox.report import Progress
+from proxmox.tasks import (
+    API_ERRORS,
+    DEFAULT_TIMING,
     ApplyError,
-    Progress,
-    start_ct,
-    wait_for_task,
+    Timing,
+    require_ct,
+    run_task,
+    wait_until,
 )
-from proxmox.ct_state import Guest
-from proxmox.destroy import DEFAULT_STOP_TIMEOUT, stop_ct
 
-START = "start"
-SHUTDOWN = "shutdown"
-STOP = "stop"
-RESTART = "restart"
-ACTIONS = (START, SHUTDOWN, STOP, RESTART)
+
+class PowerAction(StrEnum):
+    START = "start"
+    SHUTDOWN = "shutdown"  # clean
+    STOP = "stop"  # at once, like pulling the plug
+    RESTART = "restart"  # a clean reboot
+
+
+START, SHUTDOWN, STOP, RESTART = PowerAction.START, PowerAction.SHUTDOWN, PowerAction.STOP, PowerAction.RESTART
+ACTIONS = tuple(PowerAction)
+DEFAULT_STOP_TIMEOUT = 120.0  # seconds to wait for a CT to report "stopped" after the task
 DEFAULT_RESTART_TIMEOUT = 120.0  # seconds to wait for the CT to run again after the reboot task
 
 
+def start_ct(api: Api, node: str | None, vmid: int, *, progress: Progress, timing: Timing = DEFAULT_TIMING) -> bool:
+    """Boot the CT unless it already runs (``boot = true``); True if it was started.
+
+    Nothing else is touched: a CT that runs is left running, and ``boot = false`` never stops one.
+    """
+    guest = PveReader(api).find_guest(vmid)
+    if guest is None or not guest.is_ct:
+        raise ApplyError(f"cannot boot CT {vmid}: it does not exist")
+    if guest.status == "running":
+        progress(f"{guest.label} is already running.")
+        return False
+    progress(f"Booting {guest.label} ...")
+    run_task(
+        api, "POST", f"nodes/{guest.node}/lxc/{vmid}/status/start", failure=f"booting CT {vmid} failed", timing=timing
+    )
+    progress(f"{guest.label} is running.")
+    return True
+
+
+def stop_ct(
+    api: Api,
+    guest: Guest,
+    *,
+    force: bool,
+    progress: Progress,
+    timing: Timing = DEFAULT_TIMING,
+    stop_timeout: float = DEFAULT_STOP_TIMEOUT,
+) -> Guest:
+    """Shut ``guest`` down cleanly (``force``: stop it at once, like pulling the plug).
+
+    Waits for the task, then up to ``stop_timeout`` seconds until the CT reports ``stopped``
+    (and the cluster no longer lists it as running); returns the CT as it is now.
+    """
+    require_ct(guest)
+    action = "stop" if force else "shutdown"
+    progress(f"{'Stopping' if force else 'Shutting down'} {guest.label} ...")
+    path = f"nodes/{guest.node}/lxc/{guest.vmid}/status/{action}"
+    run_task(api, "POST", path, failure=f"{action} of CT {guest.vmid} failed", timing=timing)
+
+    # The task can end before the CT's state does: ask the CT itself until it reports "stopped".
+    reader = PveReader(api)
+    wait_until(
+        lambda: _not_yet(reader, guest, "stopped"),
+        timeout=stop_timeout,
+        timing=timing,
+        timed_out=lambda state: (
+            f"CT {guest.vmid} is still {state} {stop_timeout:g} seconds after the {action} task finished"
+        ),
+    )
+
+    # Destroying needs the cluster resources (which lag behind) to agree as well.
+    current: list[Guest | None] = [None]
+
+    def listed_as_running() -> str | None:
+        current[0] = reader.find_guest(guest.vmid)
+        return "running" if current[0] is not None and current[0].status == "running" else None
+
+    wait_until(
+        listed_as_running,
+        timeout=stop_timeout,
+        timing=timing,
+        timed_out=lambda _state: f"the cluster still lists CT {guest.vmid} as running",
+    )
+    progress(f"{guest.label} is stopped.")
+    return replace(current[0] or guest, status="stopped")
+
+
+def _not_yet(reader: PveReader, guest: Guest, wanted: str) -> str | None:
+    """None once the CT reports ``wanted``, else the state it reports."""
+    try:
+        state = reader.ct_status(guest)
+    except API_ERRORS as exc:
+        raise ApplyError(f"cannot read the state of CT {guest.vmid}: {exc}") from exc
+    return None if state == wanted else (state or "unknown")
+
+
 def power_ct(
-    api: Any,
+    api: Api,
     guest: Guest,
     action: str,
     *,
     progress: Progress,
-    task_timeout: float = DEFAULT_TASK_TIMEOUT,
+    timing: Timing = DEFAULT_TIMING,
     state_timeout: float = DEFAULT_STOP_TIMEOUT,
-    poll_interval: float = DEFAULT_POLL_INTERVAL,
-    sleep: Callable[[float], None] = time.sleep,
-    monotonic: Callable[[], float] = time.monotonic,
 ) -> None:
     """Do ``action`` to ``guest`` (a CT) and wait until it is done; ApplyError if it fails."""
-    if action not in ACTIONS:
+    handlers: dict[str, Callable[[Any, Guest, Progress, Timing, float], None]] = {
+        START: _start,
+        SHUTDOWN: _shutdown,
+        STOP: _stop,
+        RESTART: _restart,
+    }
+    if action not in handlers:
         raise ValueError(f"unknown power action {action!r}")
-    if guest.kind != "lxc":
-        raise ApplyError(f"ID {guest.vmid} is a virtual machine ({guest.name}), not a CT")
-    label = f"CT {guest.vmid} - {guest.name}"
-    timing = {"poll_interval": poll_interval, "sleep": sleep, "monotonic": monotonic}
-
-    if action == START:
-        start_ct(api, guest.node, guest.vmid, progress=progress, task_timeout=task_timeout, **timing)
-    elif action in (SHUTDOWN, STOP):
-        if guest.status == "stopped":
-            progress(f"{label} is already stopped.")
-            return
-        stop_ct(
-            api, guest, force=action == STOP, progress=progress, task_timeout=task_timeout,
-            stop_timeout=state_timeout, **timing,
-        )
-    else:
-        if guest.status != "running":
-            raise ApplyError(
-                f"{label} is {guest.status}, not running; start it with: proxmox ct start {guest.vmid}"
-            )
-        progress(f"Restarting {label} ...")
-        try:
-            result = api(f"nodes/{guest.node}/lxc/{guest.vmid}/status/reboot").post()
-        except (ResourceException, requests.RequestException) as exc:
-            raise ApplyError(f"restart of CT {guest.vmid} failed: {exc}") from exc
-        if isinstance(result, str) and result.startswith("UPID:"):
-            wait_for_task(api, result, task_timeout, poll_interval, sleep, monotonic)
-        _wait_until_running(api, guest, state_timeout, poll_interval, sleep, monotonic)
-        progress(f"{label} is running again.")
+    require_ct(guest)
+    handlers[action](api, guest, progress, timing, state_timeout)
 
 
-def _wait_until_running(
-    api: Any,
-    guest: Guest,
-    timeout: float,
-    poll_interval: float,
-    sleep: Callable[[float], None],
-    monotonic: Callable[[], float],
+def _start(api: Api, guest: Guest, progress: Progress, timing: Timing, _timeout: float) -> None:
+    start_ct(api, guest.node, guest.vmid, progress=progress, timing=timing)
+
+
+def _shutdown(
+    api: Api, guest: Guest, progress: Progress, timing: Timing, timeout: float, *, force: bool = False
 ) -> None:
-    deadline = monotonic() + timeout
-    while True:
-        try:
-            state = (api(f"nodes/{guest.node}/lxc/{guest.vmid}/status/current").get() or {}).get("status")
-        except (ResourceException, requests.RequestException) as exc:
-            raise ApplyError(f"cannot read the state of CT {guest.vmid}: {exc}") from exc
-        if state == "running":
-            return
-        if monotonic() >= deadline:
-            raise ApplyError(
-                f"CT {guest.vmid} is {state or 'not running'} {timeout:g} seconds after the restart task finished"
-            )
-        sleep(poll_interval)
+    if guest.status == "stopped":
+        progress(f"{guest.label} is already stopped.")
+        return
+    stop_ct(api, guest, force=force, progress=progress, timing=timing, stop_timeout=timeout)
+
+
+def _stop(api: Api, guest: Guest, progress: Progress, timing: Timing, timeout: float) -> None:
+    _shutdown(api, guest, progress, timing, timeout, force=True)
+
+
+def _restart(api: Api, guest: Guest, progress: Progress, timing: Timing, timeout: float) -> None:
+    if guest.status != "running":
+        raise ApplyError(f"{guest.label} is {guest.status}, not running; start it with: proxmox ct start {guest.vmid}")
+    progress(f"Restarting {guest.label} ...")
+    path = f"nodes/{guest.node}/lxc/{guest.vmid}/status/reboot"
+    run_task(api, "POST", path, failure=f"restart of CT {guest.vmid} failed", timing=timing)
+    reader = PveReader(api)
+    wait_until(
+        lambda: _not_yet(reader, guest, "running"),
+        timeout=timeout,
+        timing=timing,
+        timed_out=lambda state: f"CT {guest.vmid} is {state} {timeout:g} seconds after the restart task finished",
+    )
+    progress(f"{guest.label} is running again.")

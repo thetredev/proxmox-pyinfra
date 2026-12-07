@@ -9,20 +9,20 @@ SSH connector (so the ``ssh_*`` host data describes the *node*, ``ssh_hostname``
 the node name) and then uses
 
 - ``pct exec <vmid> -- sh -c '<command>'`` to run commands in the CT,
-- ``pct push`` / ``pct pull`` with a temporary file on the node to transfer files.
+- ``pct push`` / ``pct pull`` through a private temporary directory on the node (``mktemp -d``,
+  removed afterwards) to transfer files.
 
 No SSH server is needed inside the CT, and the CT needs no network. ``pct`` needs root on the
 node, so the SSH user must be root.
 """
 
-import os
-from collections.abc import Iterator
-from tempfile import mkstemp
-from typing import TYPE_CHECKING, Any
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any, cast
 
+from pyinfra import logger
 from pyinfra.api import QuoteString, StringCommand
 from pyinfra.api.exceptions import ConnectError, InventoryError
-from pyinfra.api.util import get_file_io
 from pyinfra.connectors.base import BaseConnector
 from pyinfra.connectors.ssh import SSHConnector
 from pyinfra.connectors.util import (
@@ -32,6 +32,7 @@ from pyinfra.connectors.util import (
 )
 
 if TYPE_CHECKING:
+    from pyinfra.api.arguments import ConnectorArguments
     from pyinfra.api.host import Host
     from pyinfra.api.state import State
 
@@ -42,9 +43,7 @@ def parse_name(arg_string: str | None) -> tuple[str, int]:
     """``(node, vmid)`` from the ``<node>/<vmid>`` part of ``@pve_lxc/<node>/<vmid>``."""
     node, _, vmid = (arg_string or "").partition("/")
     if not node or not vmid.isdecimal():
-        raise InventoryError(
-            f"invalid @{NAME} host {arg_string!r}: expected @{NAME}/<node>/<vmid>"
-        )
+        raise InventoryError(f"invalid @{NAME} host {arg_string!r}: expected @{NAME}/<node>/<vmid>")
     return node, int(vmid)
 
 
@@ -58,7 +57,7 @@ class PveLxcConnector(BaseConnector):
 
     handles_execution = True
 
-    def __init__(self, state: "State", host: "Host") -> None:
+    def __init__(self, state: State, host: Host) -> None:
         super().__init__(state, host)
         self.ssh = SSHConnector(state, host)
 
@@ -96,7 +95,7 @@ class PveLxcConnector(BaseConnector):
         print_input: bool = False,
         **arguments: Any,
     ) -> tuple[bool, CommandOutput]:
-        control_arguments = extract_control_arguments(arguments)  # for the node's SSH
+        control_arguments = extract_control_arguments(cast("ConnectorArguments", arguments))  # for the node's SSH
         # Always wrap in a shell: the result is `<shell> -c '<command>'`, a single quoted word for
         # the node's shell, so pipes, redirects and `&&` run in the CT, never on the node.
         if not arguments.get("_shell_executable"):
@@ -119,33 +118,22 @@ class PveLxcConnector(BaseConnector):
         print_input: bool = False,
         **arguments: Any,  # sudo etc. have no meaning: pct push writes as root
     ) -> bool:
-        """Upload to a temporary file on the node, then ``pct push`` it into the CT."""
-        fd, local_temp_filename = mkstemp()
-        node_temp_filename = remote_temp_filename or self.host.get_temp_filename(
-            local_temp_filename
-        )
-        try:
-            with get_file_io(filename_or_io) as file_io, open(local_temp_filename, "wb") as temp:
-                data = file_io.read()
-                temp.write(data.encode() if isinstance(data, str) else data)
-            if not self.ssh.put_file(local_temp_filename, node_temp_filename):
+        """Upload into a private directory on the node, then ``pct push`` it into the CT.
+
+        The file is streamed as it is (no local copy); only root can read it on the node.
+        """
+        directory = self._private_directory()
+        node_file = f"{directory}/{_temp_name(remote_temp_filename)}"
+        with self._removed_afterwards(directory):
+            if not self.ssh.put_file(filename_or_io, node_file):
                 raise OSError(f"cannot upload {remote_filename} to the node")
-            try:
-                status, output = self.ssh.run_shell_command(
-                    StringCommand(
-                        "pct", "push", self.vmid,
-                        QuoteString(node_temp_filename), QuoteString(remote_filename),
-                    ),
-                    print_output=print_output,
-                    print_input=print_input,
-                )
-            finally:
-                self._remove_on_node(node_temp_filename)
-        finally:
-            os.close(fd)
-            os.remove(local_temp_filename)
-        if not status:
-            raise OSError(f"pct push to {remote_filename} failed: {output.stderr.strip()}")
+            status, output = self.ssh.run_shell_command(
+                StringCommand("pct", "push", self.vmid, QuoteString(node_file), QuoteString(remote_filename)),
+                print_output=print_output,
+                print_input=print_input,
+            )
+            if not status:
+                raise OSError(f"pct push to {remote_filename} failed: {output.stderr.strip()}")
         return True
 
     def get_file(
@@ -157,26 +145,54 @@ class PveLxcConnector(BaseConnector):
         print_input: bool = False,
         **arguments: Any,
     ) -> bool:
-        """``pct pull`` into a temporary file on the node, then download that."""
-        node_temp_filename = remote_temp_filename or self.host.get_temp_filename(remote_filename)
-        try:
+        """``pct pull`` into a private directory on the node, then download that."""
+        directory = self._private_directory()
+        node_file = f"{directory}/{_temp_name(remote_temp_filename)}"
+        with self._removed_afterwards(directory):
             status, output = self.ssh.run_shell_command(
-                StringCommand(
-                    "pct", "pull", self.vmid,
-                    QuoteString(remote_filename), QuoteString(node_temp_filename),
-                ),
+                StringCommand("pct", "pull", self.vmid, QuoteString(remote_filename), QuoteString(node_file)),
                 print_output=print_output,
                 print_input=print_input,
             )
             if not status:
                 raise OSError(f"pct pull of {remote_filename} failed: {output.stderr.strip()}")
-            if not self.ssh.get_file(node_temp_filename, filename_or_io):
+            if not self.ssh.get_file(node_file, filename_or_io):
                 raise OSError(f"cannot download {remote_filename} from the node")
-        finally:
-            self._remove_on_node(node_temp_filename)
         return True
 
-    def _remove_on_node(self, filename: str) -> None:
-        status, output = self.ssh.run_shell_command(StringCommand("rm", "-f", QuoteString(filename)))
-        if not status:
-            raise OSError(f"cannot remove {filename} on the node: {output.stderr.strip()}")
+    def _private_directory(self) -> str:
+        """A new directory on the node that only root can enter (``mktemp -d``: mode 0700)."""
+        status, output = self.ssh.run_shell_command(StringCommand("mktemp", "-d"))
+        directory = output.stdout.strip()
+        if not status or not directory.startswith("/"):
+            raise OSError(f"cannot create a temporary directory on the node: {output.stderr.strip() or 'no output'}")
+        return directory
+
+    @contextmanager
+    def _removed_afterwards(self, directory: str) -> Generator[None]:
+        """Remove ``directory`` on the node; if that fails after another error, only warn.
+
+        A failed removal must not hide why the transfer failed.
+        """
+        try:
+            yield
+        except BaseException:
+            self._remove_on_node(directory, warn_only=True)
+            raise
+        self._remove_on_node(directory, warn_only=False)
+
+    def _remove_on_node(self, directory: str, *, warn_only: bool) -> None:
+        status, output = self.ssh.run_shell_command(StringCommand("rm", "-rf", "--", QuoteString(directory)))
+        if status:
+            return
+        message = f"cannot remove {directory} on the node: {output.stderr.strip()}"
+        if warn_only:
+            logger.warning(message)
+            return
+        raise OSError(message)
+
+
+def _temp_name(remote_temp_filename: str | None) -> str:
+    """The file's name inside the private directory (pyinfra may suggest one)."""
+    name = (remote_temp_filename or "").rstrip("/").rpartition("/")[2]
+    return name if name not in ("", ".", "..") else "file"

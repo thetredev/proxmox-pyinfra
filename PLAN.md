@@ -3,7 +3,7 @@
 Scope: everything under `src/proxmox/` (about 6.8k lines, 3,612 statements), `tests/`, `configs/ct.hcl`,
 `README.md`, `AGENTS.md`, `pyproject.toml` and `.gitlab-ci.yml`, as of commit `04987ba`.
 
-This is a plan. Nothing in it has been changed yet.
+This is the review plan. Each item carries its implementation status (a line under its heading, and the Status column of the table). The summary of what is and is not done is in **Implementation status** at the end. Nothing has been committed.
 
 ## Baseline
 
@@ -36,35 +36,35 @@ code easier to read, not fixing broken behaviour.
 
 ## Priorities at a glance
 
-| ID | Area | Severity | Effort | Summary |
-| --- | --- | --- | --- | --- |
-| S1 | Security | **High** | S | A `.env` file in the current directory overrides the real environment, so the API token can be sent to another host |
-| S2 | Security | **High** | M | Plan files are not authenticated; `bootstrap` scripts from a plan run as root on the node and are never shown |
-| S3 | Security | Medium | M | Secrets and scripts are passed as argv on the node (visible in `ps`, 128 KiB limit) |
-| S4 | Security / Logic | Medium | S | The CT config file on pmxcfs is rewritten in place, not atomically |
-| S5 | Security | Medium | S | Password handling: printed by `--json`, stored in plan files, and redaction only matches one path |
-| S6 | Security | Low | S | Terminal escape sequences from node data are printed unescaped |
-| S7 | Security | Low | S | TLS: the README recommends `VERIFY_SSL=false`; there is no CA bundle or pinning option |
-| S8 | Security | Low | S | Hygiene: `clean_env` uses a deny-list; temp files on the node use default permissions |
-| L1 | Logic | Medium | S | `destroy_ct` checks cluster resources right after the task finishes, although the code elsewhere says they lag |
-| L2 | Logic | Medium | S | SSH commands have no timeout, and stdout is read before stderr (possible hang) |
-| L3 | Logic | Medium | S | A firewall that cannot be read is silently left out of the plan |
-| L4 | Logic | Low | S | `bootstrap` assumes the default unprivileged ID map (100000:65536) |
-| L5 | Logic | Low | S | `_remove_on_node` can raise in `finally` and hide the real error |
-| L6 | Logic | Low | S | Condition expressions that are hard to read (tri-state `--apply`, `keep_zero`, ...) |
-| G1 | Logging | Medium | M | Add a `Reporter` and `logging` with `-v`/`-q`/`--debug`, one stream policy, and redaction |
-| G2 | Logging | Medium | S | Handle Ctrl-C: report how far an apply got; show `error_locations` only with `--debug` |
-| R1 | Readability | Medium | M | Remove the repeated helpers (guest lookup ×9, task wait ×5, "is a CT" check ×7, status polling ×3) |
-| R2 | Readability | Medium | L | Keep the option schema in one place; today it is spread over 5 modules with diverging tables |
-| R3 | Readability | Medium | M | Split `cli.py`; stop passing `argparse.Namespace` into orchestration code |
-| R4 | Readability | Low | S | Use `StrEnum` for the string constants; add a `Protocol` for the API client |
-| R5 | Readability | Low | S | Fix stale docstrings, misplaced comments, names and README rendering |
-| A1 | AI notes | Medium | S | `AGENTS.md` was rewritten (architecture, invariants, checklist); keep it true as the other items land |
-| P1 | Performance | Low | S | Look up one CT and poll its status instead of listing the whole cluster each time |
-| P2 | Performance | Low | S | Stream `bootstrap` output; stop the pyinfra connector buffering whole files in memory |
-| P3 | Performance | Low | S | Poll tasks adaptively; import heavy modules lazily for offline commands |
-| T1 | Tooling | Medium | S | Add ruff (lint and format, line length 120) and `ty` to dev dependencies, `pyproject.toml` and CI |
-| T2 | Tooling | Low | S | Coverage data file is published to Pages; raise the coverage gate to match reality |
+| ID | Area | Severity | Effort | Summary | Status |
+| --- | --- | --- | --- | --- | --- |
+| S1 | Security | **High** | S | A `.env` file in the current directory overrides the real environment, so the API token can be sent to another host | Done |
+| S2 | Security | **High** | M | Plan files are not authenticated; `bootstrap` scripts from a plan run as root on the node and are never shown | Done |
+| S3 | Security | Medium | M | Secrets and scripts are passed as argv on the node (visible in `ps`, 128 KiB limit) | Done |
+| S4 | Security / Logic | Medium | S | The CT config file on pmxcfs is rewritten in place, not atomically | Done |
+| S5 | Security | Medium | S | Password handling: printed by `--json`, stored in plan files, and redaction only matches one path | Done |
+| S6 | Security | Low | S | Terminal escape sequences from node data are printed unescaped | Done |
+| S7 | Security | Low | S | TLS: the README recommends `VERIFY_SSL=false`; there is no CA bundle or pinning option | Done |
+| S8 | Security | Low | S | Hygiene: `clean_env` uses a deny-list; temp files on the node use default permissions | Partly |
+| L1 | Logic | Medium | S | `destroy_ct` checks cluster resources right after the task finishes, although the code elsewhere says they lag | Done |
+| L2 | Logic | Medium | S | SSH commands have no timeout, and stdout is read before stderr (possible hang) | Done |
+| L3 | Logic | Medium | S | A firewall that cannot be read is silently left out of the plan | Done |
+| L4 | Logic | Low | S | `bootstrap` assumes the default unprivileged ID map (100000:65536) | Done |
+| L5 | Logic | Low | S | `_remove_on_node` can raise in `finally` and hide the real error | Done |
+| L6 | Logic | Low | S | Condition expressions that are hard to read (tri-state `--apply`, `keep_zero`, ...) | Done |
+| G1 | Logging | Medium | M | Add a `Reporter` and `logging` with `-v`/`-q`/`--debug`, one stream policy, and redaction | Partly |
+| G2 | Logging | Medium | S | Handle Ctrl-C: report how far an apply got; show `error_locations` only with `--debug` | Done |
+| R1 | Readability | Medium | M | Remove the repeated helpers (guest lookup ×9, task wait ×5, "is a CT" check ×7, status polling ×3) | Done |
+| R2 | Readability | Medium | L | Keep the option schema in one place; today it is spread over 5 modules with diverging tables | Partly |
+| R3 | Readability | Medium | M | Split `cli.py`; stop passing `argparse.Namespace` into orchestration code | Done |
+| R4 | Readability | Low | S | Use `StrEnum` for the string constants; add a `Protocol` for the API client | Partly |
+| R5 | Readability | Low | S | Fix stale docstrings, misplaced comments, names and README rendering | Done |
+| A1 | AI notes | Medium | S | `AGENTS.md` was rewritten (architecture, invariants, checklist); keep it true as the other items land | Done |
+| P1 | Performance | Low | S | Look up one CT and poll its status instead of listing the whole cluster each time | Done |
+| P2 | Performance | Low | S | Stream `bootstrap` output; stop the pyinfra connector buffering whole files in memory | Done |
+| P3 | Performance | Low | S | Poll tasks adaptively; import heavy modules lazily for offline commands | Partly |
+| T1 | Tooling | Medium | S | Add ruff (lint and format, line length 120) and `ty` to dev dependencies, `pyproject.toml` and CI | Partly |
+| T2 | Tooling | Low | S | Coverage data file is published to Pages; raise the coverage gate to match reality | Done |
 
 Effort: S is under half a day, M is about a day, L is several days.
 
@@ -73,6 +73,8 @@ Effort: S is under half a day, M is about a day, L is several days.
 ## 1. Security
 
 ### S1: A `.env` in the current directory can redirect the API token (High)
+
+**Status: done.** Mixed-source guard (`config._require_same_origin`), permission warning; precedence unchanged. Tests in `tests/test_config.py`.
 
 **Where:** `config.py:130-138` (`_merge_sources`), `config.py:10` (`DEFAULT_ENV_FILE = Path(".env")`)
 
@@ -101,6 +103,8 @@ is, and the risk is reduced in other ways:
 permission warning (use `tmp_path` and `chmod`).
 
 ### S2: Plan files are trusted code but not authenticated (High)
+
+**Status: done.** Bootstrap scripts are listed in the plan and again before they run. Plans are signed with HMAC-SHA256 (key from `planfile.plan_key_path()`, created on the first `--store`); `PLAN_VERSION` is 2; `--trust-plan` skips the signature. `planfile.check_plan` re-validates the stored configuration, and `ct_params.step_problem` plus the node check validate every step before it runs. README and AGENTS.md updated.
 
 **Where:** `planfile.py:1-9, 41-43`; `cli.py:217-229` (`run_bootstrap` reads
 `plan.desired["bootstrap"]`); `apply.py:287-310`; `plan_render.py:128-147`
@@ -143,6 +147,8 @@ scripts.
 
 ### S3: Scripts and config text travel as command-line arguments (Medium)
 
+**Status: done.** The written config and the bootstrap scripts go over stdin (`NodeShell.run(stdin=...)`); they are no longer in argv.
+
 **Where:** `ssh.py:142` (the whole CT config is `$4` of `sh -c`); `bootstrap.py:42, 46`
 (`/bin/sh -e -c <script>` for `systemd-nspawn` and `pct exec`); proxmoxer `_exec` uses
 `shlex.join` of the argv.
@@ -163,6 +169,8 @@ scripts.
 
 ### S4: The CT config file is rewritten in place (Medium; also correctness)
 
+**Status: done.** `WRITE_SCRIPT` writes a temporary file next to the config, then `mv`s it into place; a trap removes the temporary file on failure.
+
 **Where:** `ssh.py:29-36` (`printf '%s' "$4" > "$1"`)
 
 **What:** `>` truncates first, then writes. If the SSH session dies, `printf` fails, or pmxcfs
@@ -179,6 +187,8 @@ is.
 original content is kept (the simulation lives in `tests/fake_pve.py` or `test_ssh.py`).
 
 ### S5: Password handling (Medium)
+
+**Status: done.** `--json` hides secrets unless `--show-sensitive` is given. Redaction works on key names anywhere (`report.is_sensitive`). `password_env` and `password_file` are resolved at apply time (`apply._resolve_secrets`), so the plan holds only the reference.
 
 **Where:** `cli.py:111-113` (`--json` dumps the validated config, including `password`);
 `ct_model.py:27-36` (`password` goes into `desired`, so into plan files);
@@ -199,6 +209,8 @@ apply resolves it; a missing variable fails before any step runs.
 
 ### S6: Terminal escape injection (Low)
 
+**Status: done.** `report.sanitize` is applied to rendered plans, task logs, script output and error messages.
+
 **Where:** `plan_render.format_value` (`plan_render.py:29-41`) escapes only `\`, `"` and
 newline. Also: `_task_log_tail` (`apply.py:423-429`), bootstrap output (`bootstrap.py:144-145`),
 and error messages that quote node data.
@@ -213,6 +225,8 @@ script output. Colour codes stay, because they are added after sanitising.
 
 ### S7: TLS verification (Low)
 
+**Status: done.** `PROXMOX_CA_BUNDLE` is passed to requests as `verify`. The README example uses the node's CA. A warning is printed whenever verification is off.
+
 **Where:** `README.md` "TLDR" uses `PROXMOX_VERIFY_SSL=false`; `config.py:39`.
 
 **Proposed change:**
@@ -224,6 +238,8 @@ script output. Colour codes stay, because they are added after sanitising.
 - Print a one-line warning on stderr whenever verification is off.
 
 ### S8: Smaller hygiene items (Low)
+
+**Status: partly.** Done: the temporary directory on the node is made with `mktemp -d` and removed afterwards; the plan read from stdin is limited to 64 MiB. Not done: `clean_env` is still a deny-list (widened to `PROXMOX_TOKEN*` and `*_TOKEN_VALUE`); the allow-list alternative was not implemented.
 
 - **`clean_env` uses a deny-list** (`configure.py:34, 522-524`). It strips three names. Also
   strip any `PROXMOX_TOKEN*` and `*_TOKEN_VALUE`, or switch to an allow-list (PATH, HOME,
@@ -241,6 +257,8 @@ script output. Colour codes stay, because they are added after sanitising.
 
 ### L1: `destroy_ct` can report failure for a CT that was destroyed (Medium)
 
+**Status: done.** `destroy_ct` polls with `wait_until` until the CT is gone. A 404, or a "does not exist" answer, counts as gone (`ct_state.does_not_exist`).
+
 **Where:** `destroy.py:129-130`, compared with the comment at `destroy.py:73-74`.
 
 `stop_ct` notes that "the cluster resources lag behind" and polls until they agree.
@@ -254,6 +272,8 @@ script output. Colour codes stay, because they are added after sanitising.
 **Tests:** a fake that lists the CT for one more poll passes; one that keeps listing it times out.
 
 ### L2: SSH commands can hang forever (Medium)
+
+**Status: done.** `PublicKeySession.run` has a per-command timeout, reads stdout and stderr as they arrive, and streams lines through `on_output`.
 
 **Where:** `ssh.py:85-87, 105-115`; proxmoxer `SshParamikoSession._exec` reads all of stdout,
 *then* all of stderr.
@@ -273,6 +293,8 @@ script output. Colour codes stay, because they are added after sanitising.
 
 ### L3: A firewall that cannot be read is silently skipped (Medium)
 
+**Status: done.** When the firewall cannot be read and the configuration has none, an `unchecked` check says so. Network errors propagate.
+
 **Where:** `plan.py:254-259` (`_read_current`)
 
 If `GET .../firewall/...` raises `ResourceException` and the config has no `firewall` block,
@@ -285,6 +307,8 @@ to the plan. Also catch `requests.RequestException` here, or deliberately let it
 add a comment saying which.
 
 ### L4: `bootstrap` assumes the default ID map (Low)
+
+**Status: done.** `ct_raw.id_map` reads `lxc.idmap`; a map that nspawn cannot express is refused. `mounted_root` warns when it falls back; `RequestException` is caught.
 
 **Where:** `bootstrap.py:24-26, 36-41`
 
@@ -304,6 +328,8 @@ Related: `_run_initial` catches `ResourceException` and `ValueError`, but not
 
 ### L5: An exception raised in `finally` can hide the real error (Low)
 
+**Status: done.** `tasks`/`pyinfra_connector._removed_afterwards` warns about a failed cleanup and re-raises the original error.
+
 **Where:** `pyinfra_connector.py:142-143, 175-176, 179-182`
 
 `_remove_on_node` raises `OSError` from inside `finally`. If `pct push` or `pct pull` already
@@ -313,6 +339,8 @@ failed, the user sees "cannot remove /tmp/..." instead of the real failure.
 Raise the cleanup error only when the main operation succeeded.
 
 ### L6: Conditions worth rewriting for clarity
+
+**Status: done.** All listed rewrites: `ApplyMode`, `plan.ok`, `_is_unset`, `comparable`, `_resolve_identity`, `_changed_since` (replaces `_digest_or_none`), the dispatch table in `power`, the label handling in `ct.py`, the `match` in `ct_checks`.
 
 These are not bugs, but each one takes a second read.
 
@@ -335,6 +363,8 @@ These are not bugs, but each one takes a second read.
 ## 3. Logging and diagnostics
 
 ### G1: One reporting path, with levels and redaction (Medium)
+
+**Status: partly.** Done: `report.Reporter`, `logging` under `proxmox`, `-v`/`-q`/`--debug`/`--log-file`, progress on stderr, redaction in logs and error messages. Not done: item 3 asked that the SSH debug log redact script bodies. `NodeShell.run` logs the full argv, which includes the write script text (not the config content).
 
 **Today:**
 - 35 `print` calls in `cli.py`. Library code receives `progress=print` or a lambda.
@@ -370,6 +400,8 @@ These are not bugs, but each one takes a second read.
 
 ### G2: Interrupts and error output (Medium)
 
+**Status: done.** `ApplyInterrupted` (exit 130) says which step was interrupted; `error_locations` shows only under `--debug`; an unexpected error exits 2 as `internal error`.
+
 - **Ctrl-C during apply** prints a Python traceback, and the user does not learn which steps
   ran. Catch `KeyboardInterrupt` in `apply_plan`'s step loop and re-raise as
   `ApplyError("interrupted during step i/n (...); i-1 earlier step(s) were applied ...")`.
@@ -386,6 +418,8 @@ These are not bugs, but each one takes a second read.
 ## 4. Readability for humans
 
 ### R1: Remove the repeated helpers (Medium)
+
+**Status: done.** `PveReader.find_guest`, `tasks.run_task`, `tasks.wait_until`, `tasks.Timing`, `tasks.require_ct`; `ct_raw.DISK_KEY`, `plan_model.parse_change_path`, `ct_validation.ALIAS_REFERENCE`, `ct_model._api_bool` (documented as lenient).
 
 | Pattern | Occurrences | Proposed helper |
 | --- | --- | --- |
@@ -404,6 +438,8 @@ the odd dependency direction today: `power` and `destroy` import from `apply`, a
 imports from `plan`.
 
 ### R2: Keep the option schema in one place (Medium–Large)
+
+**Status: partly.** Done: step 1, each defaults/reset pair is derived from one option table in `ct_model`. Not done: step 2 (no `schema.py`; validation and the model still keep separate key lists) and step 3. Step 4 is partly there: `test_ct_model.py` checks the model tables against the validation tuples, not every `_TOP_LEVEL_KEYS` key against a schema.
 
 Adding or changing a single CT option today touches up to six places, each with its own table:
 
@@ -435,6 +471,8 @@ The tables have already drifted:
 
 ### R3: Split `cli.py` and stop passing `argparse.Namespace` around (Medium)
 
+**Status: done.** The restructuring: `cli/` package (`main`, `parser`, `commands`, `prompts`), `workflow.py`, `ApplyOptions`, `Connection`, `Settings`. Explicit subcommands were decided out of scope and are not done.
+
 `cli.py` (761 lines) mixes argument parsing, interactive prompts, orchestration
 (`apply_and_report` → `apply_rounds` → `apply_again` → `run_bootstrap` → `configure_ct`) and
 error formatting. The orchestration functions take `args: argparse.Namespace` several layers
@@ -456,6 +494,8 @@ deep, which hides which options they actually use.
 
 ### R4: Types (Low)
 
+**Status: partly.** Done: `StrEnum`s for actions, operations, check statuses, methods, power actions, guest kind and the configure `Via`; `pve.Api`/`Resource` protocols; typed payload loading in `Plan.from_payload`. Not done: `Guest.status` is still `str | None`. `ty` checks `src/` only; the test fakes are not checked.
+
 - Use `enum.StrEnum` for `ACTION_*`, `OP_*`, `CHECK_*`, `METHOD_*`, `VIA_*`, the power actions,
   `Guest.kind` and `Guest.status`. `StrEnum` values are `str`, so msgpack payloads and string
   comparisons keep working; no `PLAN_VERSION` bump is needed.
@@ -465,6 +505,8 @@ deep, which hides which options they actually use.
   this ties in with S2.
 
 ### R5: Small readability fixes (Low)
+
+**Status: done.** Docstrings, comment placement, the `l` rename, `VMID_ARG`, `ENTER_POLL_INTERVAL`, README typos and `\|` rendering, the project name in `pyproject.toml` and the CLI description, the `ssh.py` docstring.
 
 - `ct_model.py:1-14`: the module docstring says "Only what the configuration sets is managed: an
   option that is not in the file is left alone". That has not been true since
@@ -495,6 +537,8 @@ deep, which hides which options they actually use.
 ## 5. Notes for AI agents (`AGENTS.md`)
 
 ### A1: Keep `AGENTS.md` current as the plan lands (Medium) - mostly done
+
+**Status: done.** AGENTS.md was rewritten to match the code: modules, data flow, invariants, enums and test patch points.
 
 `AGENTS.md` has been rewritten since this plan was first written. It no longer calls
 `pyproject.toml` a stub, and it now contains: the architecture data-flow diagram and module
@@ -536,6 +580,8 @@ user experience.
 
 ### P1: Look up one CT, not the whole cluster (Low)
 
+**Status: done.** `find_guest` for single lookups; `configure` polls the CT's `status/current`; `find_ct` makes one lookup. `stop_ct` still reads the cluster list once on purpose (its cross-check).
+
 `PveReader.guests()` (`GET cluster/resources?type=vm`, every VM and CT in the cluster) is called
 for every single-CT lookup, including inside polling loops (`destroy.stop_ct` second loop,
 `configure._poll` every 2 s). On a large cluster that is a big response every 2 s.
@@ -547,6 +593,8 @@ for every single-CT lookup, including inside polling loops (`destroy.stop_ct` se
 
 ### P2: Streaming (Low, mostly user experience)
 
+**Status: done.** Bootstrap output streams as it arrives; `put_file` streams the source without a local copy.
+
 - `bootstrap` output appears only after each script ends (README says so). With L2's
   channel-based `run`, stream lines to `reporter.output()` as they arrive. A 10-minute
   `dnf upgrade` then no longer looks frozen.
@@ -556,6 +604,8 @@ for every single-CT lookup, including inside polling loops (`destroy.stop_ct` se
   This cuts memory use and disk I/O for large files.
 
 ### P3: Small wins (Low)
+
+**Status: partly.** Done: adaptive task polling (0.25 s, doubling, capped at 2 s); the config is read and parsed once for both the config and its digest (`ct.load_ct_config_with_digest`). Not done: lazy imports to speed up start-up.
 
 - `wait_for_task` polls at a fixed 2 s. Most PVE tasks (start, small resize) finish in under
   a second. Poll at 0.25 s, then 0.5 s, 1 s, and cap at 2 s. That saves about 1.5 s per task
@@ -575,6 +625,8 @@ for every single-CT lookup, including inside polling loops (`destroy.stop_ct` se
 
 ### T1: Lint, format and type-check (Medium)
 
+**Status: partly.** Done: ruff for lint and format (line length 120; `T20` outside `cli/`), ty pinned to 1.2.0, `[tool.ruff]` and `[tool.ty]` in `pyproject.toml`, the CI `lint` job. Not done: the formatting-only commit (nothing is committed; the reformat is in the working tree); ty covers `src/` only; the rule set has more ignores than planned (listed with reasons in `pyproject.toml`).
+
 - `uv add --dev ruff ty` (decided: ruff for lint and format, `ty` for type checking; no mypy or
   pyright). Configure everything in `pyproject.toml` (`[tool.ruff]`, `[tool.ruff.lint]`,
   `[tool.ruff.format]`, `[tool.ty]`), nothing in separate config files.
@@ -590,6 +642,8 @@ for every single-CT lookup, including inside polling loops (`destroy.stop_ct` se
   3. fixes per module.
 
 ### T2: Coverage settings and CI artefacts (Low)
+
+**Status: done.** `data_file` is `.coverage`, outside the published HTML; `fail_under` is 98; AGENTS.md states the 80% floor and the 98 gate.
 
 - `pyproject.toml` sets `data_file = "coverage/coverage.out"` inside the HTML directory, which
   CI publishes to GitLab Pages (`.gitlab-ci.yml` `pages` job). The SQLite data file, with
@@ -633,3 +687,25 @@ All earlier open questions are answered:
    `pyproject.toml`.
 
 No open questions remain.
+
+---
+
+## Implementation status
+
+Work was done in one pass, not in the phases of "Suggested order of work", and nothing is committed.
+
+**Done (all items of these areas):** S1–S7, L1–L6, G2, R1, R3, R5, A1, P1, P2, T2. S8 and the other partly-done items are listed below.
+
+**Partly done:**
+- S8: the allow-list alternative for `clean_env` was not implemented; the deny-list was widened.
+- G1: item 3 (redact script bodies in the SSH debug log) is not done. `NodeShell.run` logs the full argv, which includes the write script text. Config content is not logged.
+- R2: steps 2 and 3 (a `schema.py` that all modules read) are not done; step 4 is only partly covered.
+- R4: `Guest.status` is still a string.
+- P3: lazy imports are not done.
+- T1: the formatting-only commit was not made, and `ty` checks `src/` only. The `pyproject.toml` comment on the `ty` scope is stale now that the API has a protocol.
+
+**Not done, as decided:** explicit `proxmox ct <subcommand>` syntax (R3).
+
+**Deviations from the plan:** the S8 and T1 choices above; the ruff rule set ignores more rules than planned (documented in `pyproject.toml`).
+
+**Correction to the earlier summary:** that summary said the work was complete except for three items. The open list above is longer: R2 steps 2–3, P3 lazy imports, R4 `Guest.status`, G1 item 3, the S8 allow-list choice and the T1 formatting commit.

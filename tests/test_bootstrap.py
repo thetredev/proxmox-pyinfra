@@ -1,19 +1,24 @@
 import pytest
-from fake_pve import FakeApi, alma_responses, forbidden
-from proxmoxer import ResourceException
+import requests
 
+from fake_pve import FakeApi, alma_responses, forbidden
 from proxmox.apply import ApplyError
 from proxmox.bootstrap import (
+    ENTER_POLL_INTERVAL,
     ENTER_TIMEOUT,
+    SCRIPT_TIMEOUT,
     InternetCheck,
     bootstrap_ct,
     internet_check,
     mounted_root,
     nspawn_command,
     pct_exec_command,
+    script_timeout,
 )
 from proxmox.config import ConfigError
 from proxmox.ct_state import Guest
+from proxmox.ssh import STDIN_SCRIPT, ShellError
+from proxmox.tasks import Timing
 
 CT = "nodes/pve/lxc/100"
 MOUNT_OUTPUT = "mounted CT 100 in '/var/lib/lxc/100/rootfs'\n"
@@ -31,32 +36,59 @@ class Events:
 
 
 class Shell:
-    """Stands in for NodeShell: answers by command prefix, records the commands."""
+    """Stands in for NodeShell: answers by command prefix, records the commands.
 
-    def __init__(self, events: Events, answers=None, enter_after: int = 0) -> None:
+    A script arrives on stdin; ``commands`` shows it in place of the command's last argument
+    (which is always ``STDIN_SCRIPT`` then, see ``argv``), so tests can tell the scripts apart.
+    Answers for scripts are keyed by the script. Output goes to ``on_output`` line by line.
+    """
+
+    def __init__(self, events: Events, answers=None, enter_after: int = 0, conf: str = "arch: amd64\n") -> None:
         self.events = events
         self.answers = answers or {}
         self.enter_failures = enter_after  # `pct exec ... true` fails this many times first
+        self.conf = conf  # the CT's config file (read for its lxc.idmap lines)
         self.commands: list[list[str]] = []
+        self.argv: list[list[str]] = []
+        self.timeouts: list[float | None] = []
 
-    def run(self, command):
-        self.commands.append(command)
-        text = " ".join(command[:3])
+    def read_ct_config(self, node, vmid):
+        self.events.log.append("shell: read config")
+        if isinstance(self.conf, Exception):
+            raise self.conf
+        return self.conf
+
+    def run(self, command, *, stdin=None, timeout=None, on_output=None):
+        script = None if stdin is None else stdin.decode()
+        if script is not None:
+            assert command[-1] == STDIN_SCRIPT, command
+        self.argv.append(command)
+        self.timeouts.append(timeout)
+        self.commands.append(command if script is None else [*command[:-1], script])
         self.events.log.append(f"shell: {' '.join(command[:2])}")
+        result = self._answer(command, script)
+        if isinstance(result, Exception):
+            raise result
+        if on_output is not None:
+            for line in (result[0] + result[1]).split("\n")[:-1]:  # like NodeShell: at newlines only
+                on_output(line)
+        return result
+
+    def _answer(self, command, script):
         if command[:2] == ["pct", "mount"]:
             return self.answers.get("mount", (MOUNT_OUTPUT, "", 0))
         if command[:2] == ["pct", "unmount"]:
             return self.answers.get("unmount", ("", "", 0))
         if command[0] == "systemd-nspawn":
-            return self.answers.get(command[-1], self.answers.get("nspawn", ("out\n", "", 0)))
-        if command[:2] == ["pct", "exec"] and command[-1] == "true":
+            return self.answers.get(script, self.answers.get("nspawn", ("out\n", "", 0)))
+        if command == ["pct", "exec", "100", "--", "true"]:
             if self.enter_failures > 0:
                 self.enter_failures -= 1
                 return "", "container 100 not running\n", 255
             return "", "", 0
         if command[:2] == ["pct", "exec"]:
-            return self.answers.get(command[-1], self.answers.get("exec", ("done\n", "", 0)))
-        raise AssertionError(f"unexpected command {text}")
+            return self.answers.get(script, self.answers.get("exec", ("done\n", "", 0)))
+        raise AssertionError(f"unexpected command {' '.join(command[:3])}")
 
 
 def node(events, *, status="stopped", unprivileged=1):
@@ -92,13 +124,17 @@ class Clock:
 
 def run(block, *, shell=None, status="stopped", unprivileged=1, enter_after=0, answers=None, clock=None):
     events = Events()
-    responses, api = node(events, status=status, unprivileged=unprivileged)
+    _responses, api = node(events, status=status, unprivileged=unprivileged)
     shell = shell or Shell(events, answers, enter_after)
     clock = clock or Clock()
     messages: list[str] = []
     bootstrap_ct(
-        api, shell, guest(status), block, progress=messages.append,
-        sleep=clock.sleep, monotonic=clock.monotonic,
+        api,
+        shell,
+        guest(status),
+        block,
+        progress=messages.append,
+        timing=Timing(sleep=clock.sleep, monotonic=clock.monotonic),
     )
     return events, shell, messages, api
 
@@ -106,40 +142,57 @@ def run(block, *, shell=None, status="stopped", unprivileged=1, enter_after=0, a
 # --- the pieces ---------------------------------------------------------------------------
 
 
-def test_nspawn_runs_the_script_not_booted():
-    command = nspawn_command("/mnt/ct", "echo hi", unprivileged=False)
+def test_nspawn_runs_the_script_from_stdin_not_booted():
+    command = nspawn_command("/mnt/ct", private_users=None)
     assert command == [
-        "systemd-nspawn", "--quiet", "--register=no", "--pipe", "-D", "/mnt/ct",
-        "/bin/sh", "-e", "-c", "echo hi",
+        "systemd-nspawn",
+        "--quiet",
+        "--register=no",
+        "--pipe",
+        "-D",
+        "/mnt/ct",
+        "/bin/sh",
+        "-e",
+        "-c",
+        STDIN_SCRIPT,
     ]
     assert "-b" not in command and "--boot" not in command
 
 
 def test_nspawn_for_an_unprivileged_ct_uses_its_id_range_and_changes_no_owner():
-    command = nspawn_command("/mnt/ct", "true", unprivileged=True)
-    assert "--private-users=100000:65536" in command
+    command = nspawn_command("/mnt/ct", private_users=(200000, 65536))
+    assert "--private-users=200000:65536" in command
     assert "--private-users-ownership=off" in command
-    assert command[-4:] == ["/bin/sh", "-e", "-c", "true"]
+    assert command[-4:] == ["/bin/sh", "-e", "-c", STDIN_SCRIPT]
 
 
 def test_pct_exec_command():
-    assert pct_exec_command(100, "a; b") == ["pct", "exec", "100", "--", "/bin/sh", "-e", "-c", "a; b"]
+    assert pct_exec_command(100) == ["pct", "exec", "100", "--", "/bin/sh", "-e", "-c", STDIN_SCRIPT]
 
 
-def test_the_mount_point_is_read_from_the_output_or_guessed():
+def test_the_mount_point_is_read_from_the_output_or_guessed(caplog):
     assert mounted_root("mounted CT 7 in '/mnt/x y/rootfs'", 7) == "/mnt/x y/rootfs"
-    assert mounted_root("", 7) == "/var/lib/lxc/7/rootfs"
+    assert caplog.text == ""
+    assert mounted_root("oops", 7) == "/var/lib/lxc/7/rootfs"
+    assert "pct mount 7 did not say where it mounted the CT ('oops'); assuming /var/lib/lxc/7/rootfs" in caplog.text
+
+
+def test_the_script_timeout_defaults_and_is_checked_again():
+    assert script_timeout({}) == SCRIPT_TIMEOUT == 1800
+    assert script_timeout({"timeout": 60}) == 60
+    for bad in (0, -1, True, "60", 86401):
+        with pytest.raises(ConfigError, match="bootstrap: timeout must be 1 - 86400 seconds"):
+            script_timeout({"timeout": bad})
 
 
 # --- the flow -----------------------------------------------------------------------------
 
 
 def test_initial_scripts_run_in_the_mounted_rootfs_then_the_ct_starts_then_booted_scripts_run():
-    events, shell, messages, api = run(
-        {"initial": ["echo one", "echo two"], "booted": ["systemctl enable x"]}
-    )
+    events, shell, messages, _api = run({"initial": ["echo one", "echo two"], "booted": ["systemctl enable x"]})
 
     assert events.log == [
+        "shell: read config",  # its lxc.idmap lines, for the user namespace
         "shell: pct mount",
         "shell: systemd-nspawn --quiet",
         "shell: systemd-nspawn --quiet",
@@ -151,20 +204,78 @@ def test_initial_scripts_run_in_the_mounted_rootfs_then_the_ct_starts_then_boote
     nspawns = [c for c in shell.commands if c[0] == "systemd-nspawn"]
     assert [c[-1] for c in nspawns] == ["echo one", "echo two"]
     assert all("/var/lib/lxc/100/rootfs" in c and "--private-users=100000:65536" in c for c in nspawns)
-    assert shell.commands[-1] == pct_exec_command(100, "systemctl enable x")
+    assert shell.argv[-1] == pct_exec_command(100)
+    assert shell.commands[-1][-1] == "systemctl enable x"
     assert "Bootstrapping CT 100 - alma ..." in messages
+    scripts = [timeout for command, timeout in zip(shell.commands, shell.timeouts, strict=True) if command[0] != "pct"]
+    assert scripts == [SCRIPT_TIMEOUT, SCRIPT_TIMEOUT]
+
+
+def test_scripts_never_travel_as_arguments():
+    _, shell, _, _ = run({"initial": ["secret-step"], "booted": ["another-step"]})
+    assert not any("step" in argument for command in shell.argv for argument in command)
+
+
+def test_the_block_sets_how_long_a_script_may_run():
+    _, shell, _, _ = run({"initial": ["a"], "booted": ["b"], "timeout": 60})
+    assert [
+        timeout for command, timeout in zip(shell.argv, shell.timeouts, strict=True) if command[-1] == STDIN_SCRIPT
+    ] == [
+        60,
+        60,
+    ]
+
+
+def test_a_script_that_runs_too_long_is_an_error():
+    events = Events()
+    _, api = node(events)
+    shell = Shell(events, {"slow": ShellError("`pct exec ...` did not finish within 60 seconds; it was abandoned")})
+    with pytest.raises(ApplyError, match=r"bootstrap booted script 1: .*did not finish within 60 seconds"):
+        bootstrap_ct(api, shell, guest(), {"booted": ["slow"]}, progress=print)
+
+
+def test_a_custom_id_map_of_the_ct_is_used_for_nspawn():
+    events = Events()
+    _, api = node(events)
+    shell = Shell(events, conf="arch: amd64\nlxc.idmap: u 0 200000 65536\nlxc.idmap: g 0 200000 65536\n")
+    bootstrap_ct(api, shell, guest(), {"initial": ["a"]}, progress=print)
+    (nspawn,) = [c for c in shell.commands if c[0] == "systemd-nspawn"]
+    assert "--private-users=200000:65536" in nspawn
+
+
+def test_an_id_map_nspawn_cannot_express_is_an_error_before_anything_is_mounted():
+    events = Events()
+    _, api = node(events)
+    shell = Shell(events, conf="lxc.idmap: u 0 100000 1000\nlxc.idmap: u 1000 1000 1\nlxc.idmap: g 0 100000 65536\n")
+    with pytest.raises(ApplyError, match="CT 100 has its own ID map"):
+        bootstrap_ct(api, shell, guest(), {"initial": ["a"]}, progress=print)
+    assert "shell: pct mount" not in events.log
+
+
+def test_a_config_file_that_cannot_be_read_over_ssh_is_an_error():
+    events = Events()
+    _, api = node(events)
+    shell = Shell(events, conf=ShellError("cannot read /etc/pve/nodes/pve/lxc/100.conf"))
+    with pytest.raises(ApplyError, match=r"cannot read /etc/pve/nodes/pve/lxc/100\.conf"):
+        bootstrap_ct(api, shell, guest(), {"initial": ["a"]}, progress=print)
 
 
 def test_a_privileged_ct_gets_no_user_namespace():
-    _, shell, _, _ = run({"initial": ["true"]}, unprivileged=0)
+    events, shell, _, _ = run({"initial": ["true"]}, unprivileged=0)
     (nspawn,) = [c for c in shell.commands if c[0] == "systemd-nspawn"]
     assert not any(arg.startswith("--private-users") for arg in nspawn)
+    assert "shell: read config" not in events.log  # a privileged CT has no ID map to read
 
 
 def test_a_running_ct_is_shut_down_before_its_initial_scripts():
     events, _, messages, _ = run({"initial": ["true"]}, status="running")
 
-    assert events.log[:3] == ["api: POST status/shutdown", "shell: pct mount", "shell: systemd-nspawn --quiet"]
+    assert events.log[:4] == [
+        "api: POST status/shutdown",
+        "shell: read config",
+        "shell: pct mount",
+        "shell: systemd-nspawn --quiet",
+    ]
     assert any("stopping it for the bootstrap (initial) scripts" in m for m in messages)
 
 
@@ -188,9 +299,10 @@ def test_a_running_ct_without_initial_scripts_is_left_running():
 
 
 def test_pct_exec_is_retried_until_it_gets_in_without_looking_at_the_network():
-    events, shell, messages, api = run({"booted": ["true"]}, enter_after=3)
+    _events, shell, messages, api = run({"booted": ["true"]}, enter_after=3)
 
-    assert [c for c in shell.commands if c[-1] == "true"] == [pct_exec_command(100, "true")] * 5
+    assert shell.argv.count(["pct", "exec", "100", "--", "true"]) == 4  # 3 failures, then in
+    assert shell.commands[-1][-1] == "true"  # the booted script
     assert messages.index("Bootstrapping CT 100 - alma ...") > messages.index("CT 100 - alma is running.")
     requested = [path for _, path, _ in api.requests]
     assert not any("interfaces" in path for path in requested)  # no address or internet check
@@ -198,23 +310,33 @@ def test_pct_exec_is_retried_until_it_gets_in_without_looking_at_the_network():
 
 def test_pct_exec_that_never_gets_in_is_an_error():
     clock = Clock()
-    with pytest.raises(ApplyError, match=r"pct exec cannot get into CT 100 after 120 seconds: container 100 not running"):
+    with pytest.raises(
+        ApplyError, match=r"pct exec cannot get into CT 100 after 120 seconds: container 100 not running"
+    ):
         run({"booted": ["true"]}, enter_after=10**6, clock=clock)
     assert clock.now >= ENTER_TIMEOUT
+    assert set(clock.sleeps) == {ENTER_POLL_INTERVAL}
 
 
 def test_a_failing_enter_without_a_message():
     class Silent(Shell):
-        def run(self, command):
+        def run(self, command, **options):
             if command[:2] == ["pct", "exec"]:
                 return "", "", 1
-            return super().run(command)
+            return super().run(command, **options)
 
     events = Events()
     _, api = node(events)
     with pytest.raises(ApplyError, match="exit status 1"):
-        bootstrap_ct(api, Silent(events), guest(), {"booted": ["x"]}, progress=print,
-                     enter_timeout=0, sleep=lambda s: None)
+        bootstrap_ct(
+            api,
+            Silent(events),
+            guest(),
+            {"booted": ["x"]},
+            progress=print,
+            enter_timeout=0,
+            timing=Timing(sleep=lambda s: None),
+        )
 
 
 def test_a_failing_initial_script_stops_everything_but_still_unmounts():
@@ -237,10 +359,24 @@ def test_a_failing_booted_script_is_an_error():
     assert not any(c[-1] == "never" for c in shell.commands)
 
 
-def test_the_output_of_the_scripts_is_shown(capsys):
-    run({"initial": ["a"], "booted": ["b"]}, answers={"nspawn": ("from nspawn\n", "err line\n", 0), "exec": ("from exec\n", "", 0)})
-    out = capsys.readouterr().out
-    assert "  | from nspawn" in out and "  | err line" in out and "  | from exec" in out
+def test_the_output_of_the_scripts_is_shown_as_it_comes(capsys):
+    _, _, messages, _ = run(
+        {"initial": ["a"], "booted": ["b"]},
+        answers={"nspawn": ("from nspawn\n", "err line\n", 0), "exec": ("from exec\n", "", 0)},
+    )
+    assert capsys.readouterr().out == ""  # nothing is printed behind the caller's back
+    assert "  | from nspawn" in messages and "  | err line" in messages and "  | from exec" in messages
+
+
+def test_script_output_can_go_elsewhere_and_cannot_drive_the_terminal():
+    events = Events()
+    _, api = node(events)
+    shell = Shell(events, {"b": ("10%\r50%\r100%\n\x1b]0;owned\x07title\n", "", 0)})
+    lines: list[str] = []
+    messages: list[str] = []
+    bootstrap_ct(api, shell, guest(), {"booted": ["b"]}, progress=messages.append, output=lines.append)
+    assert lines == ["  | 100%", "  | \\x1b]0;owned\\x07title"]
+    assert not any(m.startswith("  |") for m in messages)
 
 
 def test_a_failed_mount_is_an_error_and_nothing_is_unmounted():
@@ -252,20 +388,29 @@ def test_a_failed_mount_is_an_error_and_nothing_is_unmounted():
     assert "shell: pct unmount" not in events.log
 
 
-def test_a_failed_unmount_is_only_a_warning():
+def test_a_failed_unmount_is_only_a_warning(caplog):
     events = Events()
     _, api = node(events)
     shell = Shell(events, {"unmount": ("", "busy\n", 1)})
-    messages: list[str] = []
-    bootstrap_ct(api, shell, guest(), {"initial": ["a"]}, progress=messages.append)
-    assert "warning: pct unmount 100 failed: busy" in messages
+    bootstrap_ct(api, shell, guest(), {"initial": ["a"]}, progress=print)
+    assert "pct unmount 100 failed: busy" in caplog.text
     assert "api: POST status/start" in events.log
 
 
-def test_an_unreadable_config_is_an_error():
+def test_an_unmount_that_cannot_reach_the_node_does_not_hide_the_failed_script(caplog):
+    events = Events()
+    _, api = node(events)
+    shell = Shell(events, {"bad": ("", "", 3), "unmount": ShellError("SSH to root@pve:22 failed: gone")})
+    with pytest.raises(ApplyError, match="initial script 1 failed with exit status 3"):
+        bootstrap_ct(api, shell, guest(), {"initial": ["bad"]}, progress=print)
+    assert "pct unmount 100 failed: SSH to root@pve:22 failed: gone" in caplog.text
+
+
+@pytest.mark.parametrize("error", [forbidden(), requests.ConnectionError("reset"), {"unprivileged": "x"}])
+def test_an_unreadable_config_is_an_error(error):
     events = Events()
     responses, api = node(events)
-    responses[f"{CT}/config"] = forbidden()
+    responses[f"{CT}/config"] = error
     with pytest.raises(ApplyError, match="cannot read the config of CT 100"):
         bootstrap_ct(api, Shell(events), guest(), {"initial": ["a"]}, progress=print)
 
@@ -297,9 +442,9 @@ class PingShell(Shell):
         self.ping_failures = failures
         self.pings = 0
 
-    def run(self, command):
+    def run(self, command, **options):
         if command[0] != "timeout":
-            return super().run(command)
+            return super().run(command, **options)
         self.commands.append(command)
         self.events.log.append("shell: ping")
         self.pings += 1
@@ -323,9 +468,14 @@ def run_with_internet(internet, *, failures=0, confirm=None, block=None):
 
     try:
         bootstrap_ct(
-            api, shell, guest(), block or {"booted": ["echo hi"]}, progress=messages.append,
-            internet=internet, confirm_offline=confirm_offline if confirm is not None else None,
-            sleep=clock.sleep, monotonic=clock.monotonic,
+            api,
+            shell,
+            guest(),
+            block or {"booted": ["echo hi"]},
+            progress=messages.append,
+            internet=internet,
+            confirm_offline=confirm_offline if confirm is not None else None,
+            timing=Timing(sleep=clock.sleep, monotonic=clock.monotonic),
         )
     finally:
         run_with_internet.last = (events, shell, clock, messages, asked)
@@ -373,7 +523,7 @@ def test_the_ct_has_to_ping_before_the_booted_scripts_run():
     assert events.log[-3:] == ["shell: pct exec", "shell: ping", "shell: pct exec"]
     ping = next(c for c in shell.commands if c[0] == "timeout")
     assert ping[-4:] == ["ping", "-c", "3", "example.org"]
-    assert shell.commands[-1] == pct_exec_command(100, "echo hi")
+    assert shell.commands[-1][-1] == "echo hi"
     assert "CT 100 - alma can reach example.org" in messages
 
 
@@ -404,11 +554,11 @@ def test_a_timeout_of_zero_looks_once():
     assert shell.pings == 1 and clock.sleeps == []
 
 
-def test_the_user_can_run_the_scripts_without_internet():
-    _, shell, _, messages, asked = run_with_internet(InternetCheck(True, "example.org", 0), failures=10**6, confirm=True)
+def test_the_user_can_run_the_scripts_without_internet(caplog):
+    _, shell, _, _, asked = run_with_internet(InternetCheck(True, "example.org", 0), failures=10**6, confirm=True)
 
     assert len(asked) == 1 and "no internet access yet: ping example.org failed" in asked[0]
-    assert "warning: running the booted scripts without internet access" in messages
+    assert "running the booted scripts without internet access" in caplog.text
     assert shell.commands[-1][-1] == "echo hi"
 
 
@@ -421,5 +571,7 @@ def test_the_user_can_say_no():
 
 
 def test_no_booted_scripts_means_no_check():
-    _, shell, _, _, _ = run_with_internet(InternetCheck(True, "example.org", 0), failures=10**6, block={"initial": ["a"]})
+    _, shell, _, _, _ = run_with_internet(
+        InternetCheck(True, "example.org", 0), failures=10**6, block={"initial": ["a"]}
+    )
     assert shell.pings == 0

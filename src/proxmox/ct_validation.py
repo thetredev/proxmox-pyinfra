@@ -46,17 +46,13 @@ ARCHITECTURES = frozenset({"amd64", "arm64", "armhf", "i386", "riscv32", "riscv6
 CONSOLE_MODES = frozenset({"shell", "console", "tty"})
 MOUNT_OPTIONS = frozenset({"discard", "lazytime", "noatime", "nodev", "noexec", "nosuid"})
 NETWORK_TYPES = frozenset({"veth"})
-LOG_LEVELS = frozenset(
-    {"emerg", "alert", "crit", "err", "warning", "notice", "info", "debug", "nolog"}
-)
+LOG_LEVELS = frozenset({"emerg", "alert", "crit", "err", "warning", "notice", "info", "debug", "nolog"})
 POLICIES = frozenset({"ACCEPT", "REJECT", "DROP"})
 RULE_TYPES = ("in", "out", "group")
 RULE_ACTIONS = ("ACCEPT", "DROP", "REJECT")
 # Protocols for which the Proxmox firewall accepts ports (names and numbers): udp, udplite, tcp,
 # dccp and sctp.
-PROTOCOLS_WITH_PORTS = frozenset(
-    {"udp", "17", "udplite", "136", "tcp", "6", "dccp", "33", "sctp", "132"}
-)
+PROTOCOLS_WITH_PORTS = frozenset({"udp", "17", "udplite", "136", "tcp", "6", "dccp", "33", "sctp", "132"})
 # Protocols that fix the IP version of a rule.
 _IP_VERSION_BY_PROTO = {"icmp": 4, "icmpv6": 6, "ipv6-icmp": 6}
 # ICMP type names accepted by ``icmp_type``, by protocol.
@@ -78,6 +74,8 @@ _TOP_LEVEL_KEYS = (
     # creation
     "ostemplate",
     "password",
+    "password_env",
+    "password_file",
     "ssh_public_keys",
     "start",
     "ha_managed",
@@ -196,15 +194,20 @@ _RULE_KEYS = (
 )
 _GROUP_RULE_KEYS = ("type", "action", "iface", "enable", "comment")
 _BOOTSTRAP_SCRIPT_KEYS = ("initial", "booted")
-_BOOTSTRAP_KEYS = (*_BOOTSTRAP_SCRIPT_KEYS, "internet")
+_BOOTSTRAP_KEYS = (*_BOOTSTRAP_SCRIPT_KEYS, "timeout", "internet")
 _INTERNET_KEYS = ("check", "host", "timeout")
 _MAX_INTERNET_TIMEOUT = 86400  # seconds
+MAX_SCRIPT_TIMEOUT = 86400  # seconds a bootstrap script may be given
 _LXC_KEYS = ("cgroup2",)
 _CGROUP2_KEYS = ("devices_allow", "devices_deny")
 
 _MAX_DESCRIPTION_LENGTH = 8192
 _MIN_VMID, _MAX_VMID = 100, 999999999
+MIN_VMID, MAX_VMID = _MIN_VMID, _MAX_VMID  # the IDs Proxmox allows (also for --id)
 _MIN_PASSWORD_LENGTH = 5
+# One way to give the root password: in the file, or where to read it when the plan is applied.
+PASSWORD_KEYS = ("password", "password_env", "password_file")
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _MAX_OSTEMPLATE_LENGTH = 255
 _MAX_TTY = 6
 _MIN_CORES, _MAX_CORES = 1, 8192
@@ -222,13 +225,12 @@ _MAX_DEST_LENGTH = 512
 _MAX_ALIAS_LENGTH = 64
 
 _DOMAIN_LABEL = re.compile(r"[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+DOMAIN_LABEL = _DOMAIN_LABEL  # a node name (and one label of a host name)
 _STORAGE_ID = re.compile(r"[A-Za-z][A-Za-z0-9._-]*[A-Za-z0-9]")
 _VOLUME_ID = re.compile(r"[A-Za-z][A-Za-z0-9._-]*[A-Za-z0-9]:[^\s,]+")
 # Container templates on a storage: <storage>:vztmpl/<file>; Proxmox accepts .tar and
 # .tar.{gz,xz,zst,bz2} there. Template paths are unpacked by file name suffix, which also knows lzo.
-_TEMPLATE_VOLUME = re.compile(
-    r"[A-Za-z][A-Za-z0-9._-]*[A-Za-z0-9]:vztmpl/[^/\s,]+(?:\.tar|\.tar\.(?:gz|xz|zst|bz2))"
-)
+_TEMPLATE_VOLUME = re.compile(r"[A-Za-z][A-Za-z0-9._-]*[A-Za-z0-9]:vztmpl/[^/\s,]+(?:\.tar|\.tar\.(?:gz|xz|zst|bz2))")
 _TEMPLATE_PATH = re.compile(r"/[^\n]*\.tar(?:\.(?:gz|bz2|xz|lzo|zst))?")
 _BACKUP_VOLUME = re.compile(r"[A-Za-z][A-Za-z0-9._-]*[A-Za-z0-9]:backup/.+")
 _BAD_PATH_SEQUENCE = re.compile(r"/\.\.?/|/\.\.?$|^\.\./")  # Proxmox: no /./, /../ or trailing /..
@@ -250,9 +252,7 @@ _SSH_PUBLIC_KEY = re.compile(
     r"|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)"
     r" [A-Za-z0-9+/]+={0,3}(?: [^\r\n]*)?"
 )
-_IDMAP = re.compile(
-    r"passthrough|[ug]:[0-9]+:[0-9]+:[1-9][0-9]*(?:;[ug]:[0-9]+:[0-9]+:[1-9][0-9]*)*"
-)
+_IDMAP = re.compile(r"passthrough|[ug]:[0-9]+:[0-9]+:[1-9][0-9]*(?:;[ug]:[0-9]+:[0-9]+:[1-9][0-9]*)*")
 _DEVICE_MODE = re.compile(r"0[0-7]{3}")
 _FILESYSTEM_TYPE = re.compile(r"[A-Za-z0-9_]+")
 # Proxmox API schema for security groups: pattern [A-Za-z][A-Za-z0-9\-\_]+, 2-18 characters.
@@ -261,7 +261,9 @@ _GROUP_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,17}")
 _FIREWALL_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,63}")
 _NETWORK_LABEL = re.compile(r"net(0|[1-9][0-9]*)")
 # Firewall aliases and IP sets as referenced from rules, optionally scoped.
-_ALIAS = re.compile(r"(?:dc/|guest/)?[A-Za-z][A-Za-z0-9_-]+")
+# A reference to a firewall alias: [dc/|guest/]name. IP addresses never match (digits or ':' first).
+ALIAS_REFERENCE = re.compile(r"(?:(?P<scope>dc|guest)/)?(?P<name>[A-Za-z][A-Za-z0-9_-]+)")
+_ALIAS = ALIAS_REFERENCE
 _IPSET = re.compile(r"\+(?:guest/|dc/|sdn/)?[A-Za-z][A-Za-z0-9_-]+")
 _PORT_NUMBER = re.compile(r"[0-9]+")
 _PORT_RANGE = re.compile(r"([0-9]+):([0-9]+)")
@@ -299,14 +301,10 @@ def validate_ct_config(data: Mapping[str, Any]) -> None:
 def _check_keys(where: str, mapping: Mapping[str, Any], allowed: tuple[str, ...]) -> None:
     unknown = sorted(set(mapping) - set(allowed))
     if unknown:
-        raise ConfigError(
-            f"{where}: unknown option(s): {', '.join(unknown)} (allowed: {', '.join(allowed)})"
-        )
+        raise ConfigError(f"{where}: unknown option(s): {', '.join(unknown)} (allowed: {', '.join(allowed)})")
 
 
-def _single_block(
-    data: Mapping[str, Any], name: str, allowed: tuple[str, ...]
-) -> dict[str, Any] | None:
+def _single_block(data: Mapping[str, Any], name: str, allowed: tuple[str, ...]) -> dict[str, Any] | None:
     """Return the body of the optional, unlabelled block ``name`` (at most one)."""
     if name not in data:
         return None
@@ -363,23 +361,15 @@ def _check_flags(where: str, block: Mapping[str, Any], keys: tuple[str, ...]) ->
             _check_bool(where, key, block[key])
 
 
-def _check_int(
-    where: str, key: str, value: Any, *, minimum: int, maximum: int | None = None
-) -> None:
+def _check_int(where: str, key: str, value: Any, *, minimum: int, maximum: int | None = None) -> None:
     if not _is_int(value) or value < minimum or (maximum is not None and value > maximum):
         bounds = f"at least {minimum}" if maximum is None else f"between {minimum} and {maximum}"
         raise ConfigError(f"{where}: {key} must be an integer {bounds}, got {value!r}")
 
 
 def _check_number(where: str, key: str, value: Any, *, minimum: float, maximum: float) -> None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not minimum <= value <= maximum
-    ):
-        raise ConfigError(
-            f"{where}: {key} must be a number between {minimum:g} and {maximum:g}, got {value!r}"
-        )
+    if isinstance(value, bool) or not isinstance(value, int | float) or not minimum <= value <= maximum:
+        raise ConfigError(f"{where}: {key} must be a number between {minimum:g} and {maximum:g}, got {value!r}")
 
 
 def _check_str(where: str, key: str, value: Any) -> str:
@@ -443,8 +433,7 @@ def _validate_scalars(data: Mapping[str, Any]) -> None:
         description = _check_str("config", "description", data["description"])
         if len(description) > _MAX_DESCRIPTION_LENGTH:
             raise ConfigError(
-                f"config: description must be at most {_MAX_DESCRIPTION_LENGTH} characters, "
-                f"got {len(description)}"
+                f"config: description must be at most {_MAX_DESCRIPTION_LENGTH} characters, got {len(description)}"
             )
     if "console_mode" in data:
         _check_choice("config", "console_mode", data["console_mode"], CONSOLE_MODES)
@@ -466,9 +455,7 @@ def _validate_scalars(data: Mapping[str, Any]) -> None:
         _validate_timezone(data["timezone"])
     if "tags" in data:
         for tag in _check_str_list("config", "tags", data["tags"]):
-            _check_pattern(
-                "config", "tags entry", tag, _TAG, "letters, digits, '_', '+', '.' or '-'"
-            )
+            _check_pattern("config", "tags entry", tag, _TAG, "letters, digits, '_', '+', '.' or '-'")
 
 
 def _validate_hostname(value: Any) -> None:
@@ -484,19 +471,13 @@ def _validate_hostname(value: Any) -> None:
 def _validate_environment(value: Any) -> None:
     if not isinstance(value, dict):
         raise ConfigError(
-            f'config: environment must be a map of variable names to values, like {{ LANG = "C" }}, '
-            f"got {value!r}"
+            f'config: environment must be a map of variable names to values, like {{ LANG = "C" }}, got {value!r}'
         )
     for name, item in value.items():
         if not isinstance(name, str) or not _ENV_NAME.fullmatch(name):
-            raise ConfigError(
-                f"environment: variable names must be letters, digits or '_', got {name!r}"
-            )
+            raise ConfigError(f"environment: variable names must be letters, digits or '_', got {name!r}")
         if not isinstance(item, str) or not _ENV_VALUE.fullmatch(item):
-            raise ConfigError(
-                f"environment: value of {name} must be a string without control characters, "
-                f"got {item!r}"
-            )
+            raise ConfigError(f"environment: value of {name} must be a string without control characters, got {item!r}")
 
 
 def _validate_timezone(value: Any) -> None:
@@ -504,15 +485,11 @@ def _validate_timezone(value: Any) -> None:
     # Proxmox accepts "host", "UTC" or a zone listed in /usr/share/zoneinfo/zone.tab; the zone
     # list is not available here, so only the form (Area/Location) is checked.
     if timezone not in ("host", "UTC") and not _TIMEZONE.fullmatch(timezone):
-        raise ConfigError(
-            f"config: timezone must be host, UTC or a zone like Europe/Berlin, got {timezone!r}"
-        )
+        raise ConfigError(f"config: timezone must be host, UTC or a zone like Europe/Berlin, got {timezone!r}")
 
 
 def _check_volume_id(where: str, key: str, value: Any) -> str:
-    return _check_pattern(
-        where, key, value, _VOLUME_ID, "a volume ID like local:snippets/hook.pl"
-    )
+    return _check_pattern(where, key, value, _VOLUME_ID, "a volume ID like local:snippets/hook.pl")
 
 
 def _validate_creation_options(data: Mapping[str, Any]) -> None:
@@ -520,21 +497,24 @@ def _validate_creation_options(data: Mapping[str, Any]) -> None:
     if "vmid" in data:
         _check_int("config", "vmid", data["vmid"], minimum=_MIN_VMID, maximum=_MAX_VMID)
     if "node" in data:
-        _check_pattern(
-            "config", "node", data["node"], _DOMAIN_LABEL, "a node name (letters, digits, '-')"
-        )
+        _check_pattern("config", "node", data["node"], _DOMAIN_LABEL, "a node name (letters, digits, '-')")
     if "pool" in data:
-        _check_pattern(
-            "config", "pool", data["pool"], _POOL_ID, "a pool ID (letters, digits, '.', '_', '-')"
-        )
+        _check_pattern("config", "pool", data["pool"], _POOL_ID, "a pool ID (letters, digits, '.', '_', '-')")
     if "ostemplate" in data:
         _validate_ostemplate(data["ostemplate"])
+    given = [key for key in PASSWORD_KEYS if key in data]
+    if len(given) > 1:
+        raise ConfigError(f"config: set only one of {', '.join(given)} (they are three ways to give the same password)")
     if "password" in data:
         password = _check_str("config", "password", data["password"])
         if len(password) < _MIN_PASSWORD_LENGTH:
-            raise ConfigError(
-                f"config: password must be at least {_MIN_PASSWORD_LENGTH} characters long"
-            )
+            raise ConfigError(f"config: password must be at least {_MIN_PASSWORD_LENGTH} characters long")
+    if "password_env" in data:
+        _check_pattern("config", "password_env", data["password_env"], ENV_NAME, "an environment variable name")
+    if "password_file" in data:
+        path = _check_str("config", "password_file", data["password_file"])
+        if not (path.startswith("/") or path.startswith("~/")) or "\n" in path:
+            raise ConfigError(f"config: password_file must be an absolute path (or start with ~/), got {path!r}")
     if "ssh_public_keys" in data:
         for key in _check_str_list("config", "ssh_public_keys", data["ssh_public_keys"]):
             if not _SSH_PUBLIC_KEY.fullmatch(key):
@@ -571,9 +551,7 @@ def _validate_ostemplate(value: Any) -> None:
     if template == "-":
         raise ConfigError(f"{expected}; '-' (read from stdin) is only for restoring, got '-'")
     if _BACKUP_VOLUME.fullmatch(template):
-        raise ConfigError(
-            f"{expected}; {template!r} is a backup, and restoring from a backup is not supported"
-        )
+        raise ConfigError(f"{expected}; {template!r} is a backup, and restoring from a backup is not supported")
     if not _TEMPLATE_VOLUME.fullmatch(template):
         raise ConfigError(f"{expected}, got {template!r}")
 
@@ -588,9 +566,7 @@ def _validate_features(data: Mapping[str, Any]) -> None:
     _check_flags("features", block, _FEATURE_FLAGS)
     if "mount" in block:
         for fstype in _check_str_list("features", "mount", block["mount"]):
-            _check_pattern(
-                "features", "mount entry", fstype, _FILESYSTEM_TYPE, "a file system type like nfs"
-            )
+            _check_pattern("features", "mount entry", fstype, _FILESYSTEM_TYPE, "a file system type like nfs")
 
 
 def _validate_cpu(data: Mapping[str, Any]) -> None:
@@ -658,17 +634,13 @@ def _validate_volume(where: str, volume: Mapping[str, Any]) -> None:
     elif "storage" in volume:
         storage = _check_str(where, "storage", volume["storage"])
         if not _STORAGE_ID.fullmatch(storage):
-            raise ConfigError(
-                f"{where}: storage must be a storage ID like local-lvm, got {storage!r}"
-            )
+            raise ConfigError(f"{where}: storage must be a storage ID like local-lvm, got {storage!r}")
 
     if "size" in volume:
         size = _check_str(where, "size", volume["size"])
         match = _SIZE.fullmatch(size)
         if not match or float(match.group(1)) <= 0:
-            raise ConfigError(
-                f"{where}: size must be a positive size like 8G or 512M, got {size!r}"
-            )
+            raise ConfigError(f"{where}: size must be a positive size like 8G or 512M, got {size!r}")
 
     _check_flags(where, volume, _VOLUME_FLAGS)
     if "idmap" in volume:
@@ -677,8 +649,7 @@ def _validate_volume(where: str, volume: Mapping[str, Any]) -> None:
             "idmap",
             volume["idmap"],
             _IDMAP,
-            "passthrough or type:container:disk:range-size entries separated by ';' "
-            "(like u:1000:100000:1)",
+            "passthrough or type:container:disk:range-size entries separated by ';' (like u:1000:100000:1)",
         )
     if "mount_options" in volume:
         _validate_mount_options(where, volume["mount_options"])
@@ -723,7 +694,7 @@ def _validate_devices(data: Mapping[str, Any]) -> None:
         if not _is_device_path(path):
             raise ConfigError(f"device: label must be a path like /dev/net/tun, got {path!r}")
         if path in paths:
-            raise ConfigError(f'{where}: already listed in devices')
+            raise ConfigError(f"{where}: already listed in devices")
         _check_keys(where, block, _DEVICE_KEYS)
         _check_flags(where, block, ("deny_write",))
         for key in ("gid", "uid"):
@@ -771,11 +742,11 @@ def _validate_bootstrap(data: Mapping[str, Any]) -> None:
         return
     for key in _BOOTSTRAP_SCRIPT_KEYS:
         if key in block:
-            for position, script in enumerate(
-                _check_str_list("bootstrap", key, block[key], unique=False), start=1
-            ):
+            for position, script in enumerate(_check_str_list("bootstrap", key, block[key], unique=False), start=1):
                 if not script.strip():
                     raise ConfigError(f"bootstrap: {key} #{position} is empty")
+    if "timeout" in block:
+        _check_int("bootstrap", "timeout", block["timeout"], minimum=1, maximum=MAX_SCRIPT_TIMEOUT)
     internet = _single_block(block, "internet", _INTERNET_KEYS)
     if internet is None:
         return
@@ -799,7 +770,7 @@ def is_cgroup_device_rule(rule: Any) -> bool:
 def _check_cgroup_device_rule(where: str, rule: str) -> None:
     if not is_cgroup_device_rule(rule):
         raise ConfigError(
-            f"{where}: rule must be a device rule like \"c 10:200 rwm\" (type c or b, "
+            f'{where}: rule must be a device rule like "c 10:200 rwm" (type c or b, '
             f"major:minor or *, access from r, w, m), got {rule!r}"
         )
 
@@ -878,17 +849,13 @@ def _validate_networks(data: Mapping[str, Any]) -> frozenset[str]:
         where = f'network "{label}"'
         match = _NETWORK_LABEL.fullmatch(label)
         if not match or int(match.group(1)) >= _MAX_NETWORKS:
-            raise ConfigError(
-                f"network: label must be net0 to net{_MAX_NETWORKS - 1}, got {label!r}"
-            )
+            raise ConfigError(f"network: label must be net0 to net{_MAX_NETWORKS - 1}, got {label!r}")
         _check_keys(where, block, _NETWORK_KEYS)
         _require(where, block, "name", "bridge")
 
         name = _check_interface_name(where, "name", block["name"], "an interface name")
         if name in seen_names:
-            raise ConfigError(
-                f'{where}: name {name!r} is already used by network "{seen_names[name]}"'
-            )
+            raise ConfigError(f'{where}: name {name!r} is already used by network "{seen_names[name]}"')
         seen_names[name] = label
 
         _check_interface_name(where, "bridge", block["bridge"], "a bridge name like vmbr0")
@@ -899,8 +866,7 @@ def _validate_networks(data: Mapping[str, Any]) -> frozenset[str]:
             mac = _validate_mac_address(where, block["mac_address"]).lower()
             if mac in seen_macs:
                 raise ConfigError(
-                    f'{where}: mac_address {block["mac_address"]!r} is already used by '
-                    f'network "{seen_macs[mac]}"'
+                    f'{where}: mac_address {block["mac_address"]!r} is already used by network "{seen_macs[mac]}"'
                 )
             seen_macs[mac] = label
         _validate_network_addressing(where, block)
@@ -912,10 +878,7 @@ def _validate_networks(data: Mapping[str, Any]) -> frozenset[str]:
 def _check_interface_name(where: str, key: str, value: Any, description: str) -> str:
     name = _check_str(where, key, value)
     if not _INTERFACE_NAME.fullmatch(name) or name in (".", ".."):
-        raise ConfigError(
-            f"{where}: {key} must be {description} (1-15 letters, digits, '_', '.' or '-'), "
-            f"got {name!r}"
-        )
+        raise ConfigError(f"{where}: {key} must be {description} (1-15 letters, digits, '_', '.' or '-'), got {name!r}")
     return name
 
 
@@ -945,9 +908,7 @@ def _validate_network_addressing(where: str, block: Mapping[str, Any]) -> None:
                 raise ConfigError(f"{where}: {key} must be an IPv{version} address, got {text!r}")
 
 
-def _check_ip_config(
-    where: str, key: str, value: Any, *, version: int, keywords: tuple[str, ...]
-) -> None:
+def _check_ip_config(where: str, key: str, value: Any, *, version: int, keywords: tuple[str, ...]) -> None:
     text = _check_str(where, key, value)
     if text in keywords:
         return
@@ -1020,7 +981,7 @@ def _validate_aliases(firewall: Mapping[str, Any]) -> None:
         where = f'firewall alias "{name}"'
         _check_firewall_name("firewall alias", name)
         if name.lower() in seen:  # Proxmox treats alias names case-insensitively
-            raise ConfigError(f'{where}: duplicate alias name (names are case-insensitive)')
+            raise ConfigError(f"{where}: duplicate alias name (names are case-insensitive)")
         seen.add(name.lower())
         _check_keys(where, alias, _ALIAS_KEYS)
         _require(where, alias, "cidr")
@@ -1049,8 +1010,7 @@ def _validate_ipsets(firewall: Mapping[str, Any]) -> None:
 def _check_firewall_name(kind: str, name: str) -> None:
     if not _FIREWALL_NAME.fullmatch(name):
         raise ConfigError(
-            f"{kind}: label must be a name of 2-64 letters, digits, '_' or '-' starting with a "
-            f"letter, got {name!r}"
+            f"{kind}: label must be a name of 2-64 letters, digits, '_' or '-' starting with a letter, got {name!r}"
         )
 
 
@@ -1083,9 +1043,7 @@ def _validate_rule(where: str, rule: Mapping[str, Any], networks: frozenset[str]
         iface = _check_str(where, "iface", rule["iface"])
         if iface not in networks:
             declared = ", ".join(sorted(networks)) or "none"
-            raise ConfigError(
-                f"{where}: iface {iface!r} is not a declared network (declared: {declared})"
-            )
+            raise ConfigError(f"{where}: iface {iface!r} is not a declared network (declared: {declared})")
     _check_flags(where, rule, ("enable",))
     if "comment" in rule:
         _check_comment(where, rule["comment"])
@@ -1132,8 +1090,7 @@ def _validate_rule_port(where: str, key: str, value: Any, proto: str | None) -> 
         raise ConfigError(f"{where}: {key} requires proto")
     if proto not in PROTOCOLS_WITH_PORTS:
         raise ConfigError(
-            f"{where}: proto {proto!r} does not support ports; {key} needs tcp, udp, udplite, "
-            f"dccp or sctp"
+            f"{where}: proto {proto!r} does not support ports; {key} needs tcp, udp, udplite, dccp or sctp"
         )
     problem = _port_spec_problem(value)
     if problem:
@@ -1181,8 +1138,7 @@ def _validate_rule_icmp_type(where: str, value: Any, proto: str | None) -> None:
     icmp_type = _check_str(where, "icmp_type", value)
     if icmp_type not in types:
         raise ConfigError(
-            f"{where}: unknown icmp_type {icmp_type!r} for proto {proto!r}; use a type name "
-            f"such as echo-request"
+            f"{where}: unknown icmp_type {icmp_type!r} for proto {proto!r}; use a type name such as echo-request"
         )
 
 
@@ -1288,6 +1244,4 @@ def _parse_ip_or_network(text: str, *, strict: bool = True) -> int:
         return ipaddress.ip_network(text, strict=strict).version
     except ValueError:
         detail = "; host bits must be zero" if strict else ""
-        raise ValueError(
-            f"{text!r} is not a valid CIDR network (like 192.0.2.0/24{detail})"
-        ) from None
+        raise ValueError(f"{text!r} is not a valid CIDR network (like 192.0.2.0/24{detail})") from None

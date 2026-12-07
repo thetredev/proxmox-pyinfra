@@ -1,14 +1,16 @@
 import pytest
-from fake_pve import ALMA_CONF
 
+from fake_pve import ALMA_CONF
 from proxmox.ct_raw import (
+    DEFAULT_ID_MAP,
     RAW_KEYS,
     conf_path,
+    id_map,
+    is_device_entry,
+    is_own_volume,
     lxc_from_conf,
     raw_options,
     raw_params,
-    is_device_entry,
-    is_own_volume,
     replace_devices,
     replace_raw_options,
 )
@@ -128,7 +130,7 @@ def test_an_empty_file_can_be_filled():
 
 
 def test_other_raw_options_cannot_be_replaced():
-    with pytest.raises(ValueError, match="not a managed raw LXC option: lxc.apparmor.profile"):
+    with pytest.raises(ValueError, match=r"not a managed raw LXC option: lxc.apparmor.profile"):
         replace_raw_options("", {"lxc.apparmor.profile": ["unconfined"]})
 
 
@@ -139,7 +141,12 @@ DEVICES_CONF = "arch: amd64\ndev0: /dev/net/tun\ndev2: /dev/fuse,gid=100\nhostna
 
 @pytest.mark.parametrize(
     "entry",
-    ["/dev/net/tun", "/dev/fuse,deny-write=1", "/dev/x,deny-write=0,gid=100,mode=0660,uid=0", "/dev/dri/card0,mode=02660"],
+    [
+        "/dev/net/tun",
+        "/dev/fuse,deny-write=1",
+        "/dev/x,deny-write=0,gid=100,mode=0660,uid=0",
+        "/dev/dri/card0,mode=02660",
+    ],
 )
 def test_device_entries_that_are_accepted(entry):
     assert is_device_entry(entry)
@@ -147,8 +154,23 @@ def test_device_entries_that_are_accepted(entry):
 
 @pytest.mark.parametrize(
     "entry",
-    ["", "/etc/passwd", "/dev", "/dev/", "/dev/../etc", "/dev/a b", "/dev/a,", "/dev/a,uid=x", "/dev/a,mode=660",
-     "/dev/a,evil=1", "/dev/a;b", "/dev/a\nb", 5, None, ["/dev/a"]],
+    [
+        "",
+        "/etc/passwd",
+        "/dev",
+        "/dev/",
+        "/dev/../etc",
+        "/dev/a b",
+        "/dev/a,",
+        "/dev/a,uid=x",
+        "/dev/a,mode=660",
+        "/dev/a,evil=1",
+        "/dev/a;b",
+        "/dev/a\nb",
+        5,
+        None,
+        ["/dev/a"],
+    ],
 )
 def test_device_entries_that_are_refused(entry):
     assert not is_device_entry(entry)
@@ -190,7 +212,13 @@ def test_devices_are_written_into_an_empty_file():
 
 @pytest.mark.parametrize(
     "volume",
-    ["ct:subvol-100-disk-1", "vm:vm-100-disk-0", "local-lvm:vm-100-disk-3", "local:100/vm-100-disk-0.raw", "ct:base-100-disk-0"],
+    [
+        "ct:subvol-100-disk-1",
+        "vm:vm-100-disk-0",
+        "local-lvm:vm-100-disk-3",
+        "local:100/vm-100-disk-0.raw",
+        "ct:base-100-disk-0",
+    ],
 )
 def test_volumes_that_proxmox_allocated_for_a_ct(volume):
     assert is_own_volume(volume, None) and is_own_volume(volume, 100)
@@ -199,8 +227,48 @@ def test_volumes_that_proxmox_allocated_for_a_ct(volume):
 
 @pytest.mark.parametrize(
     "volume",
-    ["", "/srv/media", "/mnt/subvol-100-disk-1", "ct:subvol-100-disk-1/../x", "ct:subvol-100-disk-", "ct:subvol--disk-1",
-     "ct:100-disk-1", "ct:subvol-100-disk-1,size=1G", "ct:subvol-100-disk-1 ", "ct:backup/vzdump-lxc-100.tar", "iso:iso/a.iso"],
+    [
+        "",
+        "/srv/media",
+        "/mnt/subvol-100-disk-1",
+        "ct:subvol-100-disk-1/../x",
+        "ct:subvol-100-disk-",
+        "ct:subvol--disk-1",
+        "ct:100-disk-1",
+        "ct:subvol-100-disk-1,size=1G",
+        "ct:subvol-100-disk-1 ",
+        "ct:backup/vzdump-lxc-100.tar",
+        "iso:iso/a.iso",
+    ],
 )
 def test_volumes_that_are_not_a_cts_own_disk(volume):
     assert not is_own_volume(volume, None)
+
+
+# --- the ID map of an unprivileged CT ----------------------------------------------------------
+
+
+def test_without_idmap_lines_the_default_range_is_used():
+    assert id_map("arch: amd64\n", 100) == DEFAULT_ID_MAP == (100000, 65536)
+
+
+def test_a_contiguous_idmap_gives_its_range():
+    text = "lxc.idmap: g 0 200000 65536\nlxc.idmap = u 0 200000 65536\n[snap]\nlxc.idmap: u 0 1 1\n"
+    assert id_map(text, 100) == (200000, 65536)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["u 0 100000 1000", "u 1000 1000 1", "g 0 100000 65536"],  # a hole for one user
+        ["u 0 100000 65536"],  # no group map
+        ["u 0 100000 65536", "g 0 200000 65536"],  # different ranges
+        ["u 1 100000 65536", "g 1 100000 65536"],  # not from 0
+        ["u 0 100000 65536", "u 0 100000 65536"],  # twice the users
+        ["u 0 100000 65536", "x y z"],  # not an ID map line
+    ],
+)
+def test_an_idmap_that_nspawn_cannot_express_is_an_error(lines):
+    text = "".join(f"lxc.idmap: {line}\n" for line in lines)
+    with pytest.raises(ValueError, match="CT 7 has its own ID map"):
+        id_map(text, 7)

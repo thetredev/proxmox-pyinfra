@@ -1,7 +1,6 @@
 import copy
 import re
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -21,10 +20,7 @@ from proxmox.pve_firewall_data import (
     PROTOCOL_NAMES,
     PROTOCOL_NUMBERS,
 )
-
 from samples import ALMALINUX_SAMPLE
-
-ALMALINUX_SAMPLE = Path(__file__).resolve().parent / "ct" / "almalinux.hcl"
 
 Mutation = Callable[[dict[str, Any]], object]
 
@@ -182,16 +178,12 @@ def test_features_nesting_valid(value):
 
 @pytest.mark.parametrize("value", ["yes", 1, None])
 def test_features_nesting_invalid(value):
-    assert_invalid(
-        lambda c: c["features"][0].update(nesting=value), "features: nesting must be true or false"
-    )
+    assert_invalid(lambda c: c["features"][0].update(nesting=value), "features: nesting must be true or false")
 
 
 @pytest.mark.parametrize("name", ["features", "cpu", "memory", "rootfs", "dns", "firewall"])
 def test_unknown_option_in_single_block_is_rejected(name):
-    assert_invalid(
-        lambda c: c[name][0].update(bogus=1), f"{name}: unknown option(s): bogus (allowed:"
-    )
+    assert_invalid(lambda c: c[name][0].update(bogus=1), f"{name}: unknown option(s): bogus (allowed:")
 
 
 @pytest.mark.parametrize("cores", [1, 2, 8192])
@@ -201,9 +193,7 @@ def test_cpu_cores_valid(cores):
 
 @pytest.mark.parametrize("cores", [0, -1, 8193, "2", True, 1.5, None])
 def test_cpu_cores_invalid(cores):
-    assert_invalid(
-        lambda c: c["cpu"][0].update(cores=cores), "cpu: cores must be an integer between 1 and 8192"
-    )
+    assert_invalid(lambda c: c["cpu"][0].update(cores=cores), "cpu: cores must be an integer between 1 and 8192")
 
 
 @pytest.mark.parametrize("options", [{}, {"dedicated": 512}, {"swap": 0}])
@@ -231,9 +221,7 @@ def test_memory_swap_valid(swap):
 
 @pytest.mark.parametrize("swap", [-1, "128", False, 1.5, None])
 def test_memory_swap_invalid(swap):
-    assert_invalid(
-        lambda c: c["memory"][0].update(swap=swap), "memory: swap must be an integer at least 0"
-    )
+    assert_invalid(lambda c: c["memory"][0].update(swap=swap), "memory: swap must be an integer at least 0")
 
 
 # --- rootfs ----------------------------------------------------------------------------
@@ -246,16 +234,12 @@ def test_storage_valid(storage):
 
 @pytest.mark.parametrize("storage", ["", "x", "1ct", "-ct", "ct-", "a b", "a/b", "ct:"])
 def test_storage_invalid(storage):
-    assert_invalid(
-        lambda c: c["rootfs"][0].update(storage=storage), "rootfs: storage must be a storage ID"
-    )
+    assert_invalid(lambda c: c["rootfs"][0].update(storage=storage), "rootfs: storage must be a storage ID")
 
 
 @pytest.mark.parametrize("value", [5, None, True])
 def test_storage_must_be_a_string(value):
-    assert_invalid(
-        lambda c: c["rootfs"][0].update(storage=value), "rootfs: storage must be a string"
-    )
+    assert_invalid(lambda c: c["rootfs"][0].update(storage=value), "rootfs: storage must be a string")
 
 
 @pytest.mark.parametrize("size", ["8G", "512M", "1T", "100K", "8", "1.5G", "0.5G"])
@@ -263,9 +247,7 @@ def test_size_valid(size):
     assert_valid(lambda c: c["rootfs"][0].update(size=size))
 
 
-@pytest.mark.parametrize(
-    "size", ["", "G", "0G", "0", "0.0G", "-1G", "8GB", "8 G", "1.5.5G", "8g", "+8G"]
-)
+@pytest.mark.parametrize("size", ["", "G", "0G", "0", "0.0G", "-1G", "8GB", "8 G", "1.5.5G", "8g", "+8G"])
 def test_size_invalid(size):
     assert_invalid(lambda c: c["rootfs"][0].update(size=size), "rootfs: size must be a positive size")
 
@@ -295,16 +277,12 @@ def test_mount_options_may_be_empty():
 
 @pytest.mark.parametrize("value", ["discard", None, {"a": 1}, 5])
 def test_mount_options_must_be_a_list(value):
-    assert_invalid(
-        lambda c: c["rootfs"][0].update(mount_options=value), "mount_options must be a list"
-    )
+    assert_invalid(lambda c: c["rootfs"][0].update(mount_options=value), "mount_options must be a list")
 
 
 @pytest.mark.parametrize("value", [[1], ["discard", None], [["discard"]]])
 def test_mount_options_must_be_strings(value):
-    assert_invalid(
-        lambda c: c["rootfs"][0].update(mount_options=value), "mount_options must be a list"
-    )
+    assert_invalid(lambda c: c["rootfs"][0].update(mount_options=value), "mount_options must be a list")
 
 
 @pytest.mark.parametrize("option", ["bogus", "ro", "Discard", ""])
@@ -347,9 +325,7 @@ def test_mount_point_may_be_absent_or_empty():
 
 
 def test_multiple_mount_points_are_valid():
-    assert_valid(
-        lambda c: c["mount_point"].append({"/data": {"storage": "vm", "size": "20G", "backup": False}})
-    )
+    assert_valid(lambda c: c["mount_point"].append({"/data": {"storage": "vm", "size": "20G", "backup": False}}))
 
 
 def test_duplicate_mount_point_is_rejected():
@@ -376,18 +352,12 @@ def test_mount_point_backup_valid(value):
 
 @pytest.mark.parametrize("value", ["yes", 1, None])
 def test_mount_point_backup_invalid(value):
-    assert_invalid(
-        lambda c: c["mount_point"][0]["/srv"].update(backup=value), "backup must be true or false"
-    )
+    assert_invalid(lambda c: c["mount_point"][0]["/srv"].update(backup=value), "backup must be true or false")
 
 
 def test_mount_point_validates_storage_size_and_options():
-    assert_invalid(
-        lambda c: c["mount_point"][0]["/srv"].update(storage="1x"), 'mount_point "/srv": storage'
-    )
-    assert_invalid(
-        lambda c: c["mount_point"][0]["/srv"].update(size="0G"), 'mount_point "/srv": size'
-    )
+    assert_invalid(lambda c: c["mount_point"][0]["/srv"].update(storage="1x"), 'mount_point "/srv": storage')
+    assert_invalid(lambda c: c["mount_point"][0]["/srv"].update(size="0G"), 'mount_point "/srv": size')
     assert_invalid(
         lambda c: c["mount_point"][0]["/srv"].update(mount_options=["x"]),
         'mount_point "/srv": mount_options entry',
@@ -404,9 +374,7 @@ def test_mount_point_rejects_unknown_option():
 # --- devices ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "devices", [[], ["/dev/net/tun"], ["/dev/net/tun", "/dev/fuse"], ["/dev/dri/renderD128"]]
-)
+@pytest.mark.parametrize("devices", [[], ["/dev/net/tun"], ["/dev/net/tun", "/dev/fuse"], ["/dev/dri/renderD128"]])
 def test_devices_valid(devices):
     assert_valid(lambda c: c.update(devices=devices))
 
@@ -473,9 +441,7 @@ def test_network_must_be_a_labelled_block(value):
 
 
 def test_duplicate_network_is_rejected():
-    assert_invalid(
-        lambda c: add_network(c, "net0", name="eth9", bridge="vmbr2"), 'duplicate network "net0"'
-    )
+    assert_invalid(lambda c: add_network(c, "net0", name="eth9", bridge="vmbr2"), 'duplicate network "net0"')
 
 
 @pytest.mark.parametrize("key", ["name", "bridge"])
@@ -501,7 +467,7 @@ def test_network_name_must_be_a_string(name):
 def test_network_names_must_be_unique():
     assert_invalid(
         lambda c: c["network"][1]["net1"].update(name="eth0"),
-        'name \'eth0\' is already used by network "net0"',
+        "name 'eth0' is already used by network \"net0\"",
     )
 
 
@@ -531,9 +497,7 @@ def test_network_firewall_invalid(value):
 
 
 def test_network_rejects_unknown_option():
-    assert_invalid(
-        lambda c: net0(c).update(bogus="x"), 'network "net0": unknown option(s): bogus'
-    )
+    assert_invalid(lambda c: net0(c).update(bogus="x"), 'network "net0": unknown option(s): bogus')
 
 
 @pytest.mark.parametrize(
@@ -594,9 +558,7 @@ def test_firewall_flags_valid(key, value):
 @pytest.mark.parametrize("key", ["enable", "radv"])
 @pytest.mark.parametrize("value", [1, "true", None])
 def test_firewall_flags_invalid(key, value):
-    assert_invalid(
-        lambda c: c["firewall"][0].update({key: value}), f"firewall: {key} must be true or false"
-    )
+    assert_invalid(lambda c: c["firewall"][0].update({key: value}), f"firewall: {key} must be true or false")
 
 
 @pytest.mark.parametrize("options", [{}, {"enable": True}, {"radv": False}])
@@ -653,9 +615,7 @@ def test_group_name_valid(group):
 # Proxmox API: security group names are 2-18 characters, [A-Za-z][A-Za-z0-9\-\_]+
 @pytest.mark.parametrize("group", ["", "a", "9http", "-a", "a b", "a/b", "a" * 19, "a.b"])
 def test_group_name_invalid(group):
-    assert_invalid(
-        lambda c: add_rule(c, type="group", action=group), "action must be a security group name"
-    )
+    assert_invalid(lambda c: add_rule(c, type="group", action=group), "action must be a security group name")
 
 
 @pytest.mark.parametrize("group", [5, None, ["http"]])
@@ -665,9 +625,7 @@ def test_group_name_must_be_a_string(group):
 
 @pytest.mark.parametrize("key", ["proto", "macro", "dest", "dport", "ipversion"])
 def test_group_rule_only_supports_iface_and_enable(key):
-    assert_invalid(
-        lambda c: add_rule(c, type="group", action="http", **{key: 6}), "unknown option(s)"
-    )
+    assert_invalid(lambda c: add_rule(c, type="group", action="http", **{key: 6}), "unknown option(s)")
 
 
 def test_group_rule_supports_enable():
@@ -680,14 +638,12 @@ def test_rule_iface_valid(iface):
 
 
 def test_rule_iface_is_optional():
-    assert_valid(lambda c: add_in_rule(c))
+    assert_valid(add_in_rule)
 
 
 @pytest.mark.parametrize("iface", ["net2", "eth0", "eth1", "", "NET0"])
 def test_rule_iface_must_be_a_declared_network(iface):
-    assert_invalid(
-        lambda c: add_in_rule(c, iface=iface), "is not a declared network (declared: net0, net1)"
-    )
+    assert_invalid(lambda c: add_in_rule(c, iface=iface), "is not a declared network (declared: net0, net1)")
 
 
 def test_rule_iface_without_any_network():
@@ -768,9 +724,7 @@ def test_rule_proto_unknown_number(proto):
 
 @pytest.mark.parametrize("proto", [None, True, False, 6.5, ["tcp"], {"a": 1}])
 def test_rule_proto_must_be_a_name_or_number(proto):
-    assert_invalid(
-        lambda c: add_in_rule(c, proto=proto), "proto must be a protocol name or number"
-    )
+    assert_invalid(lambda c: add_in_rule(c, proto=proto), "proto must be a protocol name or number")
 
 
 # --- firewall rule: dport --------------------------------------------------------------
@@ -858,7 +812,9 @@ def test_rule_dport_error_explains_the_problem():
     assert_invalid(lambda c: add_in_rule(c, proto="tcp", dport="70000"), "ports go from 0 to 65535")
     assert_invalid(lambda c: add_in_rule(c, proto="tcp", dport="80,"), "extraneous comma")
     assert_invalid(lambda c: add_in_rule(c, proto="tcp", dport="nope"), "known service name")
-    assert_invalid(lambda c: add_in_rule(c, proto="tcp", dport="1:2,3:4,5:6,7:8,9:10,11:12,13:14,15:16"), "too many port numbers")
+    assert_invalid(
+        lambda c: add_in_rule(c, proto="tcp", dport="1:2,3:4,5:6,7:8,9:10,11:12,13:14,15:16"), "too many port numbers"
+    )
 
 
 def test_rule_dport_requires_proto():
@@ -867,9 +823,7 @@ def test_rule_dport_requires_proto():
 
 @pytest.mark.parametrize("proto", ["icmp", "ipv6-icmp", "icmpv6", "gre", "esp", "ah", "ospf", "47", 1])
 def test_rule_dport_rejects_protocols_without_ports(proto):
-    assert_invalid(
-        lambda c: add_in_rule(c, proto=proto, dport=80), "does not support ports"
-    )
+    assert_invalid(lambda c: add_in_rule(c, proto=proto, dport=80), "does not support ports")
 
 
 # --- firewall rule: dest ---------------------------------------------------------------
@@ -902,7 +856,18 @@ def test_rule_dest_valid_addresses(dest):
 
 @pytest.mark.parametrize(
     "dest",
-    ["myalias", "ab", "dc/myalias", "guest/my-alias", "My_Alias1", "+myset", "+ab", "+dc/my_set", "+guest/set1", "+sdn/vnet1"],
+    [
+        "myalias",
+        "ab",
+        "dc/myalias",
+        "guest/my-alias",
+        "My_Alias1",
+        "+myset",
+        "+ab",
+        "+dc/my_set",
+        "+guest/set1",
+        "+sdn/vnet1",
+    ],
 )
 def test_rule_dest_valid_alias_and_ipset(dest):
     assert_valid(lambda c: add_in_rule(c, dest=dest))
@@ -1025,9 +990,7 @@ def test_rule_ip_versions_that_agree_are_valid(fields):
 
 
 def test_rule_rejects_unknown_option():
-    assert_invalid(
-        lambda c: add_in_rule(c, bogus=1234), "firewall rule #7: unknown option(s): bogus"
-    )
+    assert_invalid(lambda c: add_in_rule(c, bogus=1234), "firewall rule #7: unknown option(s): bogus")
 
 
 def test_rule_error_names_the_rule_position():
@@ -1103,9 +1066,7 @@ def test_environment_must_be_a_map(environment):
 
 @pytest.mark.parametrize("name", ["A-B", "", "A B", "A=B", "Ä"])
 def test_environment_variable_name_invalid(name):
-    assert_invalid(
-        lambda c: c.update(environment={name: "x"}), "environment: variable names must be"
-    )
+    assert_invalid(lambda c: c.update(environment={name: "x"}), "environment: variable names must be")
 
 
 @pytest.mark.parametrize("value", [5, None, True, ["x"], "x\ny", "x\x00y", "x\x7fy"])
@@ -1142,9 +1103,7 @@ def test_timezone_valid(timezone):
     assert_valid(lambda c: c.update(timezone=timezone))
 
 
-@pytest.mark.parametrize(
-    "timezone", ["", "utc", "Host", "Berlin", "Europe/", "/Europe/Berlin", "Europe Berlin", "GMT"]
-)
+@pytest.mark.parametrize("timezone", ["", "utc", "Host", "Berlin", "Europe/", "/Europe/Berlin", "Europe Berlin", "GMT"])
 def test_timezone_invalid(timezone):
     assert_invalid(lambda c: c.update(timezone=timezone), "timezone must be host, UTC or a zone")
 
@@ -1154,9 +1113,7 @@ def test_timezone_must_be_a_string(timezone):
     assert_invalid(lambda c: c.update(timezone=timezone), "timezone must be a string")
 
 
-@pytest.mark.parametrize(
-    "tags", [[], ["web"], ["web", "prod_1", "a.b", "a+b", "a-b", "_x", "9lives"], ["Web", "web"]]
-)
+@pytest.mark.parametrize("tags", [[], ["web"], ["web", "prod_1", "a.b", "a+b", "a-b", "_x", "9lives"], ["Web", "web"]])
 def test_tags_valid(tags):
     assert_valid(lambda c: c.update(tags=tags))
 
@@ -1177,9 +1134,7 @@ def test_tags_reject_duplicates():
 
 def test_description_length_is_limited():
     assert_valid(lambda c: c.update(description="x" * 8192))
-    assert_invalid(
-        lambda c: c.update(description="x" * 8193), "description must be at most 8192 characters"
-    )
+    assert_invalid(lambda c: c.update(description="x" * 8193), "description must be at most 8192 characters")
 
 
 # --- creation options ------------------------------------------------------------------
@@ -1192,9 +1147,7 @@ def test_vmid_valid(vmid):
 
 @pytest.mark.parametrize("vmid", [0, 99, -100, 1000000000, "200", True, 100.5, None])
 def test_vmid_invalid(vmid):
-    assert_invalid(
-        lambda c: c.update(vmid=vmid), "vmid must be an integer between 100 and 999999999"
-    )
+    assert_invalid(lambda c: c.update(vmid=vmid), "vmid must be an integer between 100 and 999999999")
 
 
 @pytest.mark.parametrize("node", ["pve", "pve-1", "a", "Node01", "0"])
@@ -1301,9 +1254,7 @@ def test_ostemplate_rejects_stdin():
 
 def test_ostemplate_accepts_the_official_almalinux_template():
     """Listed as Location: system/almalinux-9-default_20240911_amd64.tar.xz in Proxmox's index."""
-    assert_valid(
-        lambda c: c.update(ostemplate="local:vztmpl/almalinux-9-default_20240911_amd64.tar.xz")
-    )
+    assert_valid(lambda c: c.update(ostemplate="local:vztmpl/almalinux-9-default_20240911_amd64.tar.xz"))
 
 
 @pytest.mark.parametrize("template", [5, None])
@@ -1318,9 +1269,7 @@ def test_password_valid(password):
 
 @pytest.mark.parametrize("password", ["", "1234"])
 def test_password_too_short(password):
-    assert_invalid(
-        lambda c: c.update(password=password), "password must be at least 5 characters long"
-    )
+    assert_invalid(lambda c: c.update(password=password), "password must be at least 5 characters long")
 
 
 @pytest.mark.parametrize("password", [12345, None])
@@ -1369,9 +1318,7 @@ def test_ssh_public_keys_invalid(key):
 
 @pytest.mark.parametrize("keys", [ED25519_KEY, [5], None, {"a": "b"}])
 def test_ssh_public_keys_must_be_a_list_of_strings(keys):
-    assert_invalid(
-        lambda c: c.update(ssh_public_keys=keys), "ssh_public_keys must be a list of strings"
-    )
+    assert_invalid(lambda c: c.update(ssh_public_keys=keys), "ssh_public_keys must be a list of strings")
 
 
 def test_ssh_public_keys_reject_duplicates():
@@ -1393,9 +1340,7 @@ def test_feature_flags_valid(flag, value):
 @pytest.mark.parametrize("flag", ["force_rw_sys", "fuse", "keyctl", "mknod", "nesting"])
 @pytest.mark.parametrize("value", [1, "yes", None])
 def test_feature_flags_invalid(flag, value):
-    assert_invalid(
-        lambda c: c["features"][0].update({flag: value}), f"features: {flag} must be true or false"
-    )
+    assert_invalid(lambda c: c["features"][0].update({flag: value}), f"features: {flag} must be true or false")
 
 
 @pytest.mark.parametrize("mount", [[], ["nfs"], ["nfs", "cifs", "ext4", "fuse_x"]])
@@ -1413,9 +1358,7 @@ def test_features_mount_invalid_entry(fstype):
 
 @pytest.mark.parametrize("mount", ["nfs", [5], None])
 def test_features_mount_must_be_a_list_of_strings(mount):
-    assert_invalid(
-        lambda c: c["features"][0].update(mount=mount), "features: mount must be a list of strings"
-    )
+    assert_invalid(lambda c: c["features"][0].update(mount=mount), "features: mount must be a list of strings")
 
 
 def test_features_mount_rejects_duplicates():
@@ -1440,9 +1383,7 @@ def test_cpu_limit_valid(limit):
 
 @pytest.mark.parametrize("limit", [-1, -0.1, 8193, "2", True, None, float("nan"), float("inf")])
 def test_cpu_limit_invalid(limit):
-    assert_invalid(
-        lambda c: c["cpu"][0].update(limit=limit), "cpu: limit must be a number between 0 and 8192"
-    )
+    assert_invalid(lambda c: c["cpu"][0].update(limit=limit), "cpu: limit must be a number between 0 and 8192")
 
 
 @pytest.mark.parametrize("units", [0, 100, 1024, 500000])
@@ -1452,17 +1393,13 @@ def test_cpu_units_valid(units):
 
 @pytest.mark.parametrize("units", [-1, 500001, "100", 100.5, True, None])
 def test_cpu_units_invalid(units):
-    assert_invalid(
-        lambda c: c["cpu"][0].update(units=units), "cpu: units must be an integer between 0 and"
-    )
+    assert_invalid(lambda c: c["cpu"][0].update(units=units), "cpu: units must be an integer between 0 and")
 
 
 # --- startup ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "startup", [{}, {"order": 1}, {"order": 0, "up": 30, "down": 60}, {"up": 0}, {"down": 120}]
-)
+@pytest.mark.parametrize("startup", [{}, {"order": 1}, {"order": 0, "up": 30, "down": 60}, {"up": 0}, {"down": 120}])
 def test_startup_valid(startup):
     assert_valid(lambda c: c.update(startup=[startup]))
 
@@ -1470,9 +1407,7 @@ def test_startup_valid(startup):
 @pytest.mark.parametrize("key", ["order", "up", "down"])
 @pytest.mark.parametrize("value", [-1, "1", True, 1.5, None])
 def test_startup_invalid(key, value):
-    assert_invalid(
-        lambda c: c.update(startup=[{key: value}]), f"startup: {key} must be an integer at least 0"
-    )
+    assert_invalid(lambda c: c.update(startup=[{key: value}]), f"startup: {key} must be an integer at least 0")
 
 
 def test_startup_rejects_unknown_option():
@@ -1499,9 +1434,7 @@ VOLUME_BLOCKS = [pytest.param(rootfs, id="rootfs"), pytest.param(srv, id="mount_
 
 
 @pytest.mark.parametrize("block", VOLUME_BLOCKS)
-@pytest.mark.parametrize(
-    "volume", ["ct:subvol-100-disk-0", "local-lvm:vm-100-disk-0", "/mnt/data", "/srv/share"]
-)
+@pytest.mark.parametrize("volume", ["ct:subvol-100-disk-0", "local-lvm:vm-100-disk-0", "/mnt/data", "/srv/share"])
 def test_existing_volume_or_bind_mount_is_valid(block, volume):
     def mutate(c):
         target = block(c)
@@ -1617,9 +1550,7 @@ def test_rootfs_rejects_mount_point_only_flags(flag):
 
 def test_mount_point_can_bind_mount_a_host_directory():
     assert_valid(
-        lambda c: c["mount_point"].append(
-            {"/mnt/media": {"volume": "/srv/media", "read_only": True, "shared": True}}
-        )
+        lambda c: c["mount_point"].append({"/mnt/media": {"volume": "/srv/media", "read_only": True, "shared": True}})
     )
 
 
@@ -1642,23 +1573,17 @@ def test_device_block_valid(options):
 
 @pytest.mark.parametrize("path", ["fuse", "/etc/passwd", "/dev", "/dev/", "/dev/../x", "/dev/a b"])
 def test_device_block_label_invalid(path):
-    assert_invalid(
-        lambda c: c.update(device=[{path: {}}]), "device: label must be a path like /dev/net/tun"
-    )
+    assert_invalid(lambda c: c.update(device=[{path: {}}]), "device: label must be a path like /dev/net/tun")
 
 
 @pytest.mark.parametrize("mode", ["660", "0888", "07777", "0 66", "0660 ", ""])
 def test_device_mode_invalid(mode):
-    assert_invalid(
-        lambda c: c.update(device=[{"/dev/fuse": {"mode": mode}}]), "mode must be an octal mode"
-    )
+    assert_invalid(lambda c: c.update(device=[{"/dev/fuse": {"mode": mode}}]), "mode must be an octal mode")
 
 
 @pytest.mark.parametrize("mode", [660, None, True])
 def test_device_mode_must_be_a_string(mode):
-    assert_invalid(
-        lambda c: c.update(device=[{"/dev/fuse": {"mode": mode}}]), "mode must be a string"
-    )
+    assert_invalid(lambda c: c.update(device=[{"/dev/fuse": {"mode": mode}}]), "mode must be a string")
 
 
 @pytest.mark.parametrize("key", ["gid", "uid"])
@@ -1723,9 +1648,7 @@ def test_network_type_invalid(value):
     assert_invalid(lambda c: net0(c).update(type=value), "type must be one of veth")
 
 
-@pytest.mark.parametrize(
-    "ip", ["dhcp", "manual", "192.0.2.10/24", "10.0.0.1/8", "192.0.2.10/32", "192.0.2.0/24"]
-)
+@pytest.mark.parametrize("ip", ["dhcp", "manual", "192.0.2.10/24", "10.0.0.1/8", "192.0.2.10/32", "192.0.2.0/24"])
 def test_network_ip_valid(ip):
     assert_valid(lambda c: net0(c).update(ip=ip))
 
@@ -1755,9 +1678,7 @@ def test_network_ip_must_be_a_string(ip):
     assert_invalid(lambda c: net0(c).update(ip=ip), "ip must be a string")
 
 
-@pytest.mark.parametrize(
-    "ip6", ["auto", "dhcp", "manual", "2001:db8::10/64", "fd00::1/8", "2001:db8::10/128"]
-)
+@pytest.mark.parametrize("ip6", ["auto", "dhcp", "manual", "2001:db8::10/64", "fd00::1/8", "2001:db8::10/128"])
 def test_network_ip6_valid(ip6):
     assert_valid(lambda c: net0(c).update(ip6=ip6))
 
@@ -1776,9 +1697,7 @@ def test_network_ip6_valid(ip6):
     ],
 )
 def test_network_ip6_invalid(ip6):
-    assert_invalid(
-        lambda c: net0(c).update(ip6=ip6), "ip6 must be an IPv6 address with prefix length"
-    )
+    assert_invalid(lambda c: net0(c).update(ip6=ip6), "ip6 must be an IPv6 address with prefix length")
 
 
 @pytest.mark.parametrize("gateway", ["192.0.2.1", "10.0.0.254"])
@@ -1796,13 +1715,9 @@ def test_network_gateway6_valid(gateway6):
     assert_valid(lambda c: net0(c).update(gateway6=gateway6))
 
 
-@pytest.mark.parametrize(
-    "gateway6", ["192.0.2.1", "2001:db8::1/64", "fe80::1%eth0", "gw", "", "2001:db8::zz"]
-)
+@pytest.mark.parametrize("gateway6", ["192.0.2.1", "2001:db8::1/64", "fe80::1%eth0", "gw", "", "2001:db8::zz"])
 def test_network_gateway6_invalid(gateway6):
-    assert_invalid(
-        lambda c: net0(c).update(gateway6=gateway6), "gateway6 must be an IPv6 address"
-    )
+    assert_invalid(lambda c: net0(c).update(gateway6=gateway6), "gateway6 must be an IPv6 address")
 
 
 @pytest.mark.parametrize("key", ["gateway", "gateway6"])
@@ -1828,9 +1743,7 @@ def test_network_vlan_tag_valid(tag):
 
 @pytest.mark.parametrize("tag", [0, 4095, -1, "10", True, 10.5, None])
 def test_network_vlan_tag_invalid(tag):
-    assert_invalid(
-        lambda c: net0(c).update(vlan_tag=tag), "vlan_tag must be an integer between 1 and 4094"
-    )
+    assert_invalid(lambda c: net0(c).update(vlan_tag=tag), "vlan_tag must be an integer between 1 and 4094")
 
 
 @pytest.mark.parametrize("trunks", [[], [10], [10, 20, 30], [1, 4094]])
@@ -1845,15 +1758,11 @@ def test_network_trunks_must_be_a_list(trunks):
 
 @pytest.mark.parametrize("vlan", [0, 4095, "10", True, 1.5, None])
 def test_network_trunks_invalid_entry(vlan):
-    assert_invalid(
-        lambda c: net0(c).update(trunks=[10, vlan]), "trunks entry must be an integer between 1"
-    )
+    assert_invalid(lambda c: net0(c).update(trunks=[10, vlan]), "trunks entry must be an integer between 1")
 
 
 def test_network_trunks_reject_duplicates():
-    assert_invalid(
-        lambda c: net0(c).update(trunks=[10, 20, 10]), "trunks must not contain duplicates"
-    )
+    assert_invalid(lambda c: net0(c).update(trunks=[10, 20, 10]), "trunks must not contain duplicates")
 
 
 @pytest.mark.parametrize("rate", [0, 1, 12.5, 1000])
@@ -1910,9 +1819,7 @@ def test_firewall_extra_flags_valid(key, value):
 @pytest.mark.parametrize("key", ["dhcp", "ipfilter", "macfilter", "ndp"])
 @pytest.mark.parametrize("value", [1, "true", None])
 def test_firewall_extra_flags_invalid(key, value):
-    assert_invalid(
-        lambda c: c["firewall"][0].update({key: value}), f"firewall: {key} must be true or false"
-    )
+    assert_invalid(lambda c: c["firewall"][0].update({key: value}), f"firewall: {key} must be true or false")
 
 
 LOG_LEVEL_NAMES = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug", "nolog"]
@@ -1927,9 +1834,7 @@ def test_firewall_log_level_valid(key, level):
 @pytest.mark.parametrize("key", ["log_level_in", "log_level_out"])
 @pytest.mark.parametrize("level", ["INFO", "verbose", "", 5, None])
 def test_firewall_log_level_invalid(key, level):
-    assert_invalid(
-        lambda c: c["firewall"][0].update({key: level}), f"firewall: {key} must be one of"
-    )
+    assert_invalid(lambda c: c["firewall"][0].update({key: level}), f"firewall: {key} must be one of")
 
 
 @pytest.mark.parametrize("key", ["policy_in", "policy_out"])
@@ -1959,9 +1864,7 @@ def test_alias_name_valid(name):
 
 @pytest.mark.parametrize("name", ["", "a", "1lan", "la n", "a" * 65, "lan.x", "-lan"])
 def test_alias_name_invalid(name):
-    assert_invalid(
-        lambda c: add_alias(c, name, cidr="192.0.2.0/24"), "firewall alias: label must be a name"
-    )
+    assert_invalid(lambda c: add_alias(c, name, cidr="192.0.2.0/24"), "firewall alias: label must be a name")
 
 
 @pytest.mark.parametrize(
@@ -1994,9 +1897,7 @@ def test_alias_cidr_valid(cidr):
     ],
 )
 def test_alias_cidr_invalid(cidr):
-    assert_invalid(
-        lambda c: add_alias(c, "lan", cidr=cidr), "cidr must be an IP address or CIDR"
-    )
+    assert_invalid(lambda c: add_alias(c, "lan", cidr=cidr), "cidr must be an IP address or CIDR")
 
 
 def test_alias_cidr_must_be_a_string():
@@ -2156,14 +2057,10 @@ def test_rule_log_invalid(level):
 
 def test_group_rule_supports_comment_but_not_log():
     assert_valid(lambda c: add_rule(c, type="group", action="http", comment="web servers"))
-    assert_invalid(
-        lambda c: add_rule(c, type="group", action="http", log="info"), "unknown option(s): log"
-    )
+    assert_invalid(lambda c: add_rule(c, type="group", action="http", log="info"), "unknown option(s): log")
 
 
-@pytest.mark.parametrize(
-    "source", ["192.0.2.1", "192.0.2.0/24,198.51.100.7", "192.0.2.1-192.0.2.9", "lan", "+trusted"]
-)
+@pytest.mark.parametrize("source", ["192.0.2.1", "192.0.2.0/24,198.51.100.7", "192.0.2.1-192.0.2.9", "lan", "+trusted"])
 def test_rule_source_valid(source):
     assert_valid(lambda c: add_in_rule(c, source=source))
 
@@ -2241,15 +2138,11 @@ def test_rule_icmp_type_requires_an_icmp_protocol(proto):
     fields = {"icmp_type": "echo-request"}
     if proto is not None:
         fields["proto"] = proto
-    assert_invalid(
-        lambda c: add_in_rule(c, **fields), "icmp_type requires proto icmp, icmpv6 or ipv6-icmp"
-    )
+    assert_invalid(lambda c: add_in_rule(c, **fields), "icmp_type requires proto icmp, icmpv6 or ipv6-icmp")
 
 
 def test_rule_icmp_type_must_be_a_string():
-    assert_invalid(
-        lambda c: add_in_rule(c, proto="icmp", icmp_type=8), "icmp_type must be a string"
-    )
+    assert_invalid(lambda c: add_in_rule(c, proto="icmp", icmp_type=8), "icmp_type must be a string")
 
 
 def test_rule_icmp_type_cannot_be_combined_with_dport():
@@ -2273,8 +2166,24 @@ def test_lxc_cgroup2_device_rule_valid(rule):
 
 @pytest.mark.parametrize(
     "rule",
-    ["", "x", "c", "c 10:200", "c 10:200 ", "c 10:200 x", "c 10:200 rr", "c 10:200 rwmw",
-     "p 10:200 rwm", "c 10 rwm", "c a:b rwm", "c -1:0 rwm", "c *:*:* rwm", "a rwm", "A", " c 10:200 rwm"],
+    [
+        "",
+        "x",
+        "c",
+        "c 10:200",
+        "c 10:200 ",
+        "c 10:200 x",
+        "c 10:200 rr",
+        "c 10:200 rwmw",
+        "p 10:200 rwm",
+        "c 10 rwm",
+        "c a:b rwm",
+        "c -1:0 rwm",
+        "c *:*:* rwm",
+        "a rwm",
+        "A",
+        " c 10:200 rwm",
+    ],
 )
 @pytest.mark.parametrize("key", ["devices_allow", "devices_deny"])
 def test_lxc_cgroup2_device_rule_invalid(key, rule):
@@ -2310,9 +2219,7 @@ def test_lxc_block_may_be_empty_or_omitted():
 
 def test_lxc_rejects_unknown_options():
     assert_invalid(lambda c: c["lxc"][0].update(bogus=1), "lxc: unknown option(s): bogus")
-    assert_invalid(
-        lambda c: c["lxc"][0]["cgroup2"][0].update(bogus=1), "cgroup2: unknown option(s): bogus"
-    )
+    assert_invalid(lambda c: c["lxc"][0]["cgroup2"][0].update(bogus=1), "cgroup2: unknown option(s): bogus")
 
 
 def test_lxc_and_cgroup2_allow_only_one_block():
@@ -2342,3 +2249,28 @@ def test_boot_valid(value):
 @pytest.mark.parametrize("value", ["yes", 1, None])
 def test_boot_invalid(value):
     assert_invalid(lambda c: c.update(boot=value), "boot must be true or false")
+
+
+# --- the password, read when applying --------------------------------------------------------
+
+
+def test_password_env_and_password_file_are_valid():
+    assert_valid(lambda c: (c.pop("password", None), c.update(password_env="CT_ROOT_PW")))
+    assert_valid(lambda c: (c.pop("password", None), c.update(password_file="/run/secrets/pw")))
+    assert_valid(lambda c: (c.pop("password", None), c.update(password_file="~/pw")))
+
+
+@pytest.mark.parametrize("name", ["1ABC", "A-B", "", "A B", 5])
+def test_password_env_must_name_a_variable(name):
+    assert_invalid(lambda c: (c.pop("password", None), c.update(password_env=name)), "password_env must")
+
+
+@pytest.mark.parametrize("path", ["relative/pw", "pw", "/a\nb"])
+def test_password_file_must_be_an_absolute_path(path):
+    assert_invalid(
+        lambda c: (c.pop("password", None), c.update(password_file=path)), "password_file must be an absolute"
+    )
+
+
+def test_only_one_way_to_give_the_password():
+    assert_invalid(lambda c: c.update(password="hunter22", password_env="PW"), "set only one of password, password_env")

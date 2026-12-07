@@ -8,9 +8,19 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from proxmox.ct_model import Slots, gib, manages_lxc, touched_options
+from proxmox.ct_model import FIREWALL_OPTION_KEYS, Slots, gib, manages_lxc, touched_options
 from proxmox.ct_raw import DEVICES_KEY, RAW_KEYS, is_own_volume, raw_params
-from proxmox.plan_model import METHOD_DESTROY, METHOD_SSH, OP_REMOVE, VMID_PLACEHOLDER, Change, Step
+from proxmox.plan_model import (
+    METHOD_DESTROY,
+    METHOD_SSH,
+    OP_REMOVE,
+    SECRET_FROM_ENV,
+    SECRET_FROM_FILE,
+    VMID_PLACEHOLDER,
+    Change,
+    Step,
+    parse_change_path,
+)
 
 _SCALAR_PARAMS = {
     "hostname": "hostname",
@@ -76,7 +86,88 @@ _RULE_PARAMS = (
     "dport",
     "icmp_type",
 )
-_PATH = re.compile(r"(?P<name>[a-z_]+)\[(?P<label>.+?)\](?:\.(?P<key>[a-z_0-9]+))?")
+
+
+# --- what a step may contain (a plan file is untrusted data, see apply._validate_steps) ----
+
+_NUMBERED = re.compile(r"(?:mp|net|unused)[0-9]+")
+_DISK = re.compile(r"rootfs|mp[0-9]+")
+_CONFIG_KEYS = frozenset(
+    {
+        *_SCALAR_PARAMS.values(),
+        *_CPU_PARAMS.values(),
+        *_MEMORY_PARAMS.values(),
+        *("tags", "env", "features", "startup", "searchdomain", "nameserver", "rootfs"),
+    }
+)
+_CREATE_KEYS = _CONFIG_KEYS | {"vmid", "ostemplate", "password", "pool", "ssh-public-keys", "start", "ha-managed"}
+_RULE_KEYS = frozenset({*(key.replace("_", "-") for key in _RULE_PARAMS), "enable"})
+# (method, path below nodes/<node>/lxc/<vmid>, allowed parameters); "" is the path of a new CT,
+# nodes/<node>/lxc. A parameter "delete" lists options to remove: each must be allowed as well.
+_STEP_SHAPES: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
+    ("POST", re.compile(""), _CREATE_KEYS),
+    ("PUT", re.compile("config"), _CONFIG_KEYS | {"delete", "digest"}),
+    ("PUT", re.compile("resize"), frozenset({"disk", "size"})),
+    ("PUT", re.compile("firewall/options"), frozenset({*FIREWALL_OPTION_KEYS, "delete"})),
+    ("POST", re.compile("firewall/rules"), _RULE_KEYS),
+    ("PUT", re.compile("firewall/rules/[0-9]+"), _RULE_KEYS | {"delete"}),
+    ("DELETE", re.compile("firewall/rules/[0-9]+"), frozenset()),
+    ("POST", re.compile("firewall/aliases"), frozenset({"name", "cidr", "comment"})),
+    ("PUT", re.compile("firewall/aliases/[^/]+"), frozenset({"cidr", "comment"})),
+    ("DELETE", re.compile("firewall/aliases/[^/]+"), frozenset()),
+    ("POST", re.compile("firewall/ipset"), frozenset({"name", "comment", "rename"})),
+    ("DELETE", re.compile("firewall/ipset/[^/]+"), frozenset({"force"})),
+    ("POST", re.compile("firewall/ipset/[^/]+"), frozenset({"cidr", "nomatch", "comment"})),
+    # an entry's path ends with its CIDR, which has a slash of its own: ipset/lan/10.0.0.0/24
+    ("PUT", re.compile("firewall/ipset/[^/]+/[^/]+(?:/[0-9]+)?"), frozenset({"nomatch", "comment"})),
+    ("DELETE", re.compile("firewall/ipset/[^/]+/[^/]+(?:/[0-9]+)?"), frozenset()),
+)
+
+
+def step_problem(step: Step, node: str, vmid: int) -> str | None:
+    """Why ``step`` is not a call this tool makes on CT ``vmid`` (None: it is one).
+
+    The path must be the CT's (or, to create it, the node's ``lxc``), the parameters must be ones
+    the tool sets there, and their values plain text or numbers; only the root password of a new
+    CT may be a reference to a secret that is read when the plan is applied.
+    """
+    base = f"nodes/{node}/lxc"
+    if step.path == base:
+        below = ""
+    elif step.path.startswith(f"{base}/{vmid}/"):
+        below = step.path[len(f"{base}/{vmid}/") :]
+    else:
+        return f"unexpected API path {step.path!r}"
+    if ".." in below.split("/"):
+        return f"unexpected API path {step.path!r}"
+    allowed = next(
+        (keys for method, path, keys in _STEP_SHAPES if method == step.method and path.fullmatch(below)), None
+    )
+    if allowed is None:
+        return f"unexpected API path {step.path!r} for {step.method}"
+    numbered = below in ("", "config")
+    for key, value in step.params.items():
+        if key not in allowed and not (numbered and _NUMBERED.fullmatch(key)):
+            return f"unexpected parameter {key!r} for {step.method} {step.path}"
+        if key == "password" and below == "" and _is_secret_reference(value):
+            continue
+        if isinstance(value, bool) or not isinstance(value, str | int | float):
+            return f"parameter {key!r} for {step.method} {step.path} must be text or a number"
+    for name in str(step.params.get("delete", "")).split(",") if "delete" in step.params else ():
+        if name in ("delete", "digest") or (name not in allowed and not (numbered and _NUMBERED.fullmatch(name))):
+            return f"unexpected option {name!r} to delete for {step.method} {step.path}"
+    if below == "resize" and not _DISK.fullmatch(str(step.params.get("disk"))):
+        return f"unexpected disk {step.params.get('disk')!r} to resize"
+    return None
+
+
+def _is_secret_reference(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and len(value) == 1
+        and next(iter(value)) in (SECRET_FROM_ENV, SECRET_FROM_FILE)
+        and isinstance(next(iter(value.values())), str)
+    )
 
 
 # --- values ----------------------------------------------------------------------------
@@ -156,6 +247,10 @@ def create_steps(node: str, vmid: int | None, desired: Mapping[str, Any]) -> lis
     for key in ("ostemplate", "password", "pool"):
         if key in desired:
             params[key] = desired[key]
+    if "password_env" in desired:
+        params["password"] = {SECRET_FROM_ENV: desired["password_env"]}
+    if "password_file" in desired:
+        params["password"] = {SECRET_FROM_FILE: desired["password_file"]}
     if "ssh_public_keys" in desired:
         params["ssh-public-keys"] = "\n".join(desired["ssh_public_keys"])
     for key, api in (("start", "start"), ("ha_managed", "ha-managed")):
@@ -176,11 +271,11 @@ def removed_volumes(changes: list[Change]) -> dict[str, str]:
     """The disk of every mount point that the changes remove (bind mounts have none)."""
     removed = {}
     for change in changes:
-        match = _PATH.fullmatch(change.path)
-        if match and match["name"] == "mount_point" and match["key"] is None and change.op == OP_REMOVE:
+        item = parse_change_path(change.path)
+        if item is not None and item.name == "mount_point" and item.key is None and change.op == OP_REMOVE:
             volume = str((change.before or {}).get("volume", ""))
             if is_own_volume(volume, None):
-                removed[match["label"]] = volume
+                removed[item.label] = volume
     return removed
 
 
@@ -305,11 +400,7 @@ def update_steps(
     )
     if "lxc" in touched:
         raw = raw_params(desired["lxc"])
-        changed = {
-            RAW_KEYS[change.path.removeprefix("lxc.")]
-            for change in changes
-            if change.path.startswith("lxc.")
-        }
+        changed = {RAW_KEYS[change.path.removeprefix("lxc.")] for change in changes if change.path.startswith("lxc.")}
         steps.extend(_raw_lxc_steps(node, vmid, {key: raw[key] for key in raw if key in changed}))
     if "firewall" in desired and "firewall" in touched:
         options = {
@@ -317,11 +408,7 @@ def update_steps(
             for change in changes
             if change.path.startswith("firewall.") and "[" not in change.path
         }
-        steps.extend(
-            firewall_steps(
-                f"nodes/{node}/lxc/{vmid}/firewall", desired, current.get("firewall", {}), options
-            )
-        )
+        steps.extend(firewall_steps(f"nodes/{node}/lxc/{vmid}/firewall", desired, current.get("firewall", {}), options))
     return steps
 
 
@@ -385,10 +472,19 @@ def _set_or_delete(
 ) -> None:
     if not wanted:
         return
-    if value or (keep_zero and value == 0 and value is not None and not isinstance(value, bool)):
-        params[api] = value
-    else:
+    if _is_unset(value, keep_zero=keep_zero):
         delete.append(api)
+    else:
+        params[api] = value
+
+
+def _is_unset(value: Any, *, keep_zero: bool) -> bool:
+    """None, False and empty values remove an option; so does 0, unless ``keep_zero`` (a CPU limit of 0)."""
+    if value is None or value is False:
+        return True
+    if value == 0 and not isinstance(value, bool):
+        return not keep_zero
+    return not value
 
 
 def _update_rootfs(
@@ -426,10 +522,10 @@ def _update_items(
     used_mp = set(mount_slots.values())
 
     for change in changes:
-        match = _PATH.fullmatch(change.path)
-        if not match or match["name"] not in ("network", "mount_point"):
+        item = parse_change_path(change.path)
+        if item is None or item.name not in ("network", "mount_point"):
             continue
-        name, label, key = match["name"], match["label"], match["key"]
+        name, label, key = item
         removing = change.op == OP_REMOVE and key is None
 
         if name == "network":
@@ -490,30 +586,20 @@ def firewall_steps(
         for index, (new, old) in enumerate(zip(rules, current_rules, strict=False)):
             if new != old:
                 params = rule_params(new)
-                unset = sorted(
-                    key.replace("_", "-") for key in old if key in _RULE_PARAMS and key not in new
-                )
+                unset = sorted(key.replace("_", "-") for key in old if key in _RULE_PARAMS and key not in new)
                 if unset:
                     params["delete"] = ",".join(unset)
-                rule_updates.append(
-                    Step("PUT", f"{base}/rules/{index}", params, f"update rule #{index}")
-                )
+                rule_updates.append(Step("PUT", f"{base}/rules/{index}", params, f"update rule #{index}"))
         for position in reversed(range(len(rules), len(current_rules))):
-            deletions.append(
-                Step("DELETE", f"{base}/rules/{position}", {}, f"delete rule #{position}")
-            )
+            deletions.append(Step("DELETE", f"{base}/rules/{position}", {}, f"delete rule #{position}"))
         for index in range(len(current_rules), len(rules)):
-            additions.append(
-                Step("POST", f"{base}/rules", rule_params(rules[index]), f"add rule #{index}")
-            )
+            additions.append(Step("POST", f"{base}/rules", rule_params(rules[index]), f"add rule #{index}"))
 
     removals, updates = _alias_and_ipset_steps(base, wanted, current)
     return [*steps, *rule_updates, *deletions, *removals, *updates, *additions]
 
 
-def _option_steps(
-    base: str, wanted: Mapping[str, Any], options: set[str] | None
-) -> list[Step]:
+def _option_steps(base: str, wanted: Mapping[str, Any], options: set[str] | None) -> list[Step]:
     configured = wanted.get("options", {})
     changed = {key: value for key, value in configured.items() if options is None or key in options}
     if not changed:
@@ -539,15 +625,21 @@ def _alias_and_ipset_steps(
         for key, alias in wanted["aliases"].items():
             params = {"cidr": alias["cidr"], "comment": alias.get("comment", "")}
             if key not in have:
-                updates.append(Step("POST", f"{base}/aliases", {"name": alias["name"], **params}, f"add alias {alias['name']}"))
+                updates.append(
+                    Step("POST", f"{base}/aliases", {"name": alias["name"], **params}, f"add alias {alias['name']}")
+                )
             elif (alias["cidr"], alias.get("comment", "")) != (have[key]["cidr"], have[key].get("comment", "")):
-                updates.append(Step("PUT", f"{base}/aliases/{have[key]['name']}", params, f"update alias {alias['name']}"))
+                updates.append(
+                    Step("PUT", f"{base}/aliases/{have[key]['name']}", params, f"update alias {alias['name']}")
+                )
 
     if "ipsets" in wanted:
         have = current.get("ipsets", {})
         for key, old in have.items():
             if key not in wanted["ipsets"]:
-                removals.append(Step("DELETE", f"{base}/ipset/{old['name']}", {"force": 1}, f"delete IP set {old['name']}"))
+                removals.append(
+                    Step("DELETE", f"{base}/ipset/{old['name']}", {"force": 1}, f"delete IP set {old['name']}")
+                )
         for key, ipset in wanted["ipsets"].items():
             updates.extend(_ipset_steps(base, ipset, have.get(key)))
     return removals, updates
@@ -557,11 +649,18 @@ def _ipset_steps(base: str, ipset: Mapping[str, Any], old: Mapping[str, Any] | N
     name = ipset["name"]
     steps: list[Step] = []
     if old is None:
-        steps.append(Step("POST", f"{base}/ipset", {"name": name, "comment": ipset.get("comment", "")}, f"add IP set {name}"))
+        steps.append(
+            Step("POST", f"{base}/ipset", {"name": name, "comment": ipset.get("comment", "")}, f"add IP set {name}")
+        )
         old = {"entries": []}
     elif ipset.get("comment", "") != old.get("comment", ""):
         steps.append(
-            Step("POST", f"{base}/ipset", {"name": name, "rename": name, "comment": ipset.get("comment", "")}, f"update IP set {name}")
+            Step(
+                "POST",
+                f"{base}/ipset",
+                {"name": name, "rename": name, "comment": ipset.get("comment", "")},
+                f"update IP set {name}",
+            )
         )
     old_entries = {entry["cidr"]: entry for entry in old["entries"]}
     new_entries = {entry["cidr"]: entry for entry in ipset["entries"]}

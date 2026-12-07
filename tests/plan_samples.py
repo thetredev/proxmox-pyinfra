@@ -6,12 +6,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fake_pve import ALMA_RULES, FakeApi, FakeShell, alma_responses, alma_shell, node_responses
-from samples import ALMALINUX_SAMPLE
-
 from proxmox.ct import load_ct_config
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import build_plan
 from proxmox.plan_model import Plan
+from samples import ALMALINUX_SAMPLE
 
 NOW = datetime(2026, 12, 6, 12, 30, 45, tzinfo=UTC)
 
@@ -55,8 +54,9 @@ def drifted_responses() -> dict[str, Any]:
     config["mp1"] = "ct:subvol-100-disk-2,mp=/data,size=2G"
     config["searchdomain"] = "old.example.com"
     responses["nodes/pve/lxc/100/firewall/options"] = {"enable": 0, "radv": 0, "digest": "x"}
-    responses["nodes/pve/lxc/100/firewall/rules"] = copy.deepcopy(ALMA_RULES[:3]) + [
-        {"pos": 3, "type": "in", "action": "DROP", "iface": "net0", "enable": 1, "digest": "x"}
+    responses["nodes/pve/lxc/100/firewall/rules"] = [
+        *copy.deepcopy(ALMA_RULES[:3]),
+        {"pos": 3, "type": "in", "action": "DROP", "iface": "net0", "enable": 1, "digest": "x"},
     ]
     return responses
 

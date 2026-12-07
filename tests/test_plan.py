@@ -1,11 +1,9 @@
 import pytest
+
 from fake_pve import ALMA_CONF, FakeApi, FakeShell, alma_responses, alma_shell, forbidden
 from hcl_helpers import parse
-from samples import ALMALINUX_SAMPLE
 from plan_samples import alma_config, build, drifted_responses, new_ct_responses
-
 from proxmox.plan import PlanError
-from proxmox.ssh import ShellError
 from proxmox.plan_model import (
     ACTION_CREATE,
     ACTION_NONE,
@@ -17,15 +15,19 @@ from proxmox.plan_model import (
     VMID_PLACEHOLDER,
     state_digest,
 )
+from proxmox.ssh import ShellError
+from samples import ALMALINUX_SAMPLE
 
 FULL_ALMA = ALMALINUX_SAMPLE.read_text(encoding="utf-8")  # matches CT 100 exactly
-ALMA_HCL = 'hostname = "alma"\nrootfs {\n  storage = "ct"\n  size = "8G"\n  mount_options = ["discard", "lazytime", "noatime", "nosuid"]\n}\n'
+ALMA_HCL = (
+    'hostname = "alma"\nrootfs {\n  storage = "ct"\n  size = "8G"\n'
+    '  mount_options = ["discard", "lazytime", "noatime", "nosuid"]\n}\n'
+)
 
 
 def guests(*items: tuple[int, str, str]) -> list[dict[str, object]]:
     return [
-        {"type": kind, "vmid": vmid, "name": name, "node": "pve", "status": "running"}
-        for vmid, name, kind in items
+        {"type": kind, "vmid": vmid, "name": name, "node": "pve", "status": "running"} for vmid, name, kind in items
     ]
 
 
@@ -90,6 +92,9 @@ def test_a_firewall_that_cannot_be_read_is_skipped_if_the_config_has_none():
 
     assert not any(c.path.startswith("firewall") for c in plan.changes)
     assert "firewall" not in plan.prior
+    (check,) = [check for check in plan.checks if check.subject == "firewall"]
+    assert check.status == "unchecked"  # said, never silently treated as fine
+    assert check.detail.startswith("could not be read: 403 Forbidden (does the token have VM.Audit?)")
 
 
 def test_a_firewall_that_cannot_be_read_is_an_error_if_the_config_has_one():
@@ -367,9 +372,7 @@ def test_a_matching_ct_has_its_raw_options_checked_over_ssh():
     assert plan.action == ACTION_NONE and plan.ok
     (check,) = [check for check in plan.checks if check.subject == "lxc"]
     assert "written over SSH as root@pve" in check.detail
-    assert plan.prior["lxc"] == {
-        "cgroup2": {"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}
-    }
+    assert plan.prior["lxc"] == {"cgroup2": {"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}}
 
 
 def test_raw_options_that_differ_are_changed_over_ssh():
@@ -420,7 +423,7 @@ def test_a_new_ct_with_raw_options_needs_an_ssh_login():
 
 
 def test_a_new_ct_with_devices_needs_an_ssh_login():
-    with pytest.raises(PlanError, match="devices, which only root@pam may set through the API.*PROXMOX_SSH_PUBKEY"):
+    with pytest.raises(PlanError, match=r"devices, which only root@pam may set through the API.*PROXMOX_SSH_PUBKEY"):
         plan_without_ssh(new_ct_responses())
 
 
@@ -445,9 +448,7 @@ def test_a_device_change_is_planned_as_an_ssh_step_and_the_login_is_checked():
     plan, _ = build(alma_responses(), config)
 
     assert [(c.path, c.op) for c in plan.changes] == [("device[/dev/fuse]", OP_ADD)]
-    assert [(s.method, s.params) for s in plan.steps] == [
-        ("SSH", {"devices": ["/dev/net/tun", "/dev/fuse"]})
-    ]
+    assert [(s.method, s.params) for s in plan.steps] == [("SSH", {"devices": ["/dev/net/tun", "/dev/fuse"]})]
     assert any(check.subject == "lxc" and check.status == "ok" for check in plan.checks)
 
 
@@ -547,7 +548,9 @@ def test_an_existing_ct_is_found_by_its_hostname_alone():
 
 
 def test_an_existing_ct_does_not_need_a_complete_rootfs():
-    config = alma_config() | {"rootfs": [{"quota": True, "mount_options": ["discard", "lazytime", "noatime", "nosuid"]}]}
+    config = alma_config() | {
+        "rootfs": [{"quota": True, "mount_options": ["discard", "lazytime", "noatime", "nosuid"]}]
+    }
 
     plan, _ = build(alma_responses(), config)
 
@@ -569,19 +572,26 @@ def test_a_configuration_that_names_no_ct_is_an_error():
         ('hostname = "new"\nrootfs {\n  storage = "ct"\n}\n', "rootfs.storage and rootfs.size"),
         (
             'hostname = "new"\nrootfs {\n  storage = "ct"\n  size = "8G"\n}\nmount_point "/srv" {\n  size = "1G"\n}\n',
-            'mount_point[/srv].storage and size (or volume)',
+            "mount_point[/srv].storage and size (or volume)",
         ),
     ],
 )
 def test_a_new_ct_needs_hostname_and_a_complete_rootfs(hcl, missing):
-    config = parse('vmid = 300\n' + hcl)
+    config = parse("vmid = 300\n" + hcl)
 
-    with pytest.raises(PlanError, match="does not exist yet, so the configuration must set: .*" + missing.replace("[", r"\[").replace("(", r"\(").replace(")", r"\)")):
+    with pytest.raises(
+        PlanError,
+        match="does not exist yet, so the configuration must set: .*"
+        + missing.replace("[", r"\[").replace("(", r"\(").replace(")", r"\)"),
+    ):
         build(new_ct_responses(), config)
 
 
 def test_a_new_ct_may_use_an_existing_volume_for_its_rootfs():
-    config = parse('hostname = "new"\nrootfs {\n  volume = "ct:subvol-300-disk-0"\n}\nostemplate = "local:vztmpl/almalinux-10-default_20250930_amd64.tar.xz"\n')
+    config = parse(
+        'hostname = "new"\nrootfs {\n  volume = "ct:subvol-300-disk-0"\n}\n'
+        'ostemplate = "local:vztmpl/almalinux-10-default_20250930_amd64.tar.xz"\n'
+    )
 
     plan, _ = build(new_ct_responses(), config)
 

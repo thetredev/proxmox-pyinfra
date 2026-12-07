@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ import paramiko
 import pytest
 
 from proxmox import ssh
-from proxmox.config import PveConfig, SshConfig
+from proxmox.config import Settings, SshConfig
 from proxmox.plan_model import CHECK_FAILED, CHECK_OK
 from proxmox.ssh import NodeShell, PublicKeySession, ShellError
 
@@ -53,27 +54,81 @@ class FakeAgent:
 
 
 class FakeChannel:
-    def __init__(self, stdout: bytes, stderr: bytes, status: int) -> None:
-        self._stdout, self._stderr, self._status = stdout, stderr, status
+    """A paramiko channel whose output arrives in ``chunks`` of ("stdout"|"stderr", bytes).
+
+    One chunk becomes readable per look (``recv_ready`` / ``recv_stderr_ready``); the exit status
+    is ready once every chunk has arrived (``exit_after``: after that many looks, even earlier).
+    """
+
+    def __init__(self, stdout: bytes, stderr: bytes, status: int, chunks=None, exit_after=None) -> None:
+        self.pending = list(chunks) if chunks is not None else [("stdout", stdout), ("stderr", stderr)]
+        self.pending = [(stream, data) for stream, data in self.pending if data]
+        self.arrived: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+        self._status = status
+        self._exit_after = exit_after
+        self.looks = 0
         self.command = None
+        self.timeout = "unset"
+        self.sent = b""
+        self.write_shut = False
+        self.closed = False
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
 
     def exec_command(self, command):
         self.command = command
 
-    def makefile(self, mode, size):
-        return SimpleNamespace(read=lambda: self._stdout)
+    def sendall(self, data):
+        assert not self.write_shut
+        self.sent += data
 
-    def makefile_stderr(self, mode, size):
-        return SimpleNamespace(read=lambda: self._stderr)
+    def shutdown_write(self):
+        self.write_shut = True
+
+    def _arrive(self):
+        if self.pending:
+            stream, data = self.pending.pop(0)
+            self.arrived[stream] += data
+
+    def exit_status_ready(self):
+        self.looks += 1
+        if self._exit_after is not None and self.looks > self._exit_after:
+            while self.pending:  # the exit status comes after all output: it has all arrived
+                self._arrive()
+            return True
+        self._arrive()
+        return not self.pending
+
+    def recv_ready(self):
+        return bool(self.arrived["stdout"])
+
+    def recv_stderr_ready(self):
+        return bool(self.arrived["stderr"])
+
+    def recv(self, size):
+        data = bytes(self.arrived["stdout"][:size])
+        del self.arrived["stdout"][:size]
+        return data
+
+    def recv_stderr(self, size):
+        data = bytes(self.arrived["stderr"][:size])
+        del self.arrived["stderr"][:size]
+        return data
 
     def recv_exit_status(self):
         return self._status
 
+    def close(self):
+        self.closed = True
+
 
 class FakeSshClient:
-    instances: list["FakeSshClient"] = []
+    instances: list[FakeSshClient] = []
     connect_error: Exception | None = None
     reply = (b"ok\n", b"", 0)
+    channel: FakeChannel | None = None  # used instead of one made from `reply`
+    closed_transport = False
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple, dict]] = []
@@ -94,10 +149,10 @@ class FakeSshClient:
         self.calls.append(("connect", args, kwargs))
 
     def get_transport(self):
-        return SimpleNamespace(open_session=self._open)
+        return None if self.closed_transport else SimpleNamespace(open_session=self._open)
 
     def _open(self):
-        channel = FakeChannel(*self.reply)
+        channel = self.channel or FakeChannel(*self.reply)
         self.channels.append(channel)
         return channel
 
@@ -107,6 +162,8 @@ def fake_paramiko(monkeypatch):
     FakeSshClient.instances = []
     FakeSshClient.connect_error = None
     FakeSshClient.reply = (b"ok\n", b"", 0)
+    FakeSshClient.channel = None
+    FakeSshClient.closed_transport = False
     FakeAgent.keys = [FakeAgentKey(b"another key"), FakeAgentKey(BLOB)]
     FakeAgent.closed = 0
     FakeAgent.open_now = 0
@@ -160,10 +217,105 @@ def test_a_command_is_quoted_and_its_result_returned(fake_paramiko, pubkey):
     fake_paramiko.reply = (b"out\n", b"err\n", 3)
     session = PublicKeySession("pve.example.invalid", "root", pubkey, 22, 5)
 
-    result = session.run(["printf", "%s", "a b'c"])
+    result = session.run(["printf", "%s", "a b'c"], sleep=pytest.fail)
 
     assert result == ("out\n", "err\n", 3)
-    assert fake_paramiko.instances[0].channels[0].command == "printf %s 'a b'\"'\"'c'"
+    channel = fake_paramiko.instances[0].channels[0]
+    assert channel.command == "printf %s 'a b'\"'\"'c'"
+    assert channel.timeout == ssh.DEFAULT_TIMEOUT
+    assert channel.sent == b"" and channel.write_shut  # nothing waits for input
+    assert channel.closed
+
+
+def session_with(fake_paramiko, pubkey, channel: FakeChannel) -> PublicKeySession:
+    fake_paramiko.channel = channel
+    return PublicKeySession("pve.example.invalid", "root", pubkey, 22, 5)
+
+
+def test_stdin_is_sent_and_then_closed(fake_paramiko, pubkey):
+    channel = FakeChannel(b"", b"", 0)
+    session = session_with(fake_paramiko, pubkey, channel)
+
+    session.run(["cat"], stdin=b"the script\n")
+
+    assert channel.sent == b"the script\n" and channel.write_shut
+
+
+def test_both_streams_are_read_as_they_arrive(fake_paramiko, pubkey):
+    chunks = [("stderr", b"e1\n"), ("stdout", b"o1\no"), ("stderr", b"e2\n"), ("stdout", b"2\n"), ("stdout", b"tail")]
+    channel = FakeChannel(b"", b"", 0, chunks=chunks)
+    session = session_with(fake_paramiko, pubkey, channel)
+    lines = []
+
+    stdout, stderr, status = session.run(["x"], on_output=lines.append, sleep=lambda seconds: None)
+
+    assert (stdout, stderr, status) == ("o1\no2\ntail", "e1\ne2\n", 0)
+    assert lines == ["e1", "o1", "e2", "o2", "tail"]  # in the order they arrived; the rest at the end
+
+
+def test_output_that_arrives_with_the_exit_status_is_not_lost(fake_paramiko, pubkey):
+    # the exit status is ready before the last chunks were read
+    channel = FakeChannel(b"", b"", 0, chunks=[("stdout", b"a"), ("stdout", b"b"), ("stderr", b"c")], exit_after=1)
+    session = session_with(fake_paramiko, pubkey, channel)
+
+    assert session.run(["x"], sleep=lambda seconds: None) == ("ab", "c", 0)
+
+
+def test_a_quiet_channel_is_waited_for_without_spinning(fake_paramiko, pubkey):
+    channel = FakeChannel(b"", b"", 0, chunks=[("stdout", b""), ("stdout", b"late")])
+    channel.pending = [("stdout", b"")] * 3 + [("stdout", b"late")]
+    session = session_with(fake_paramiko, pubkey, channel)
+    sleeps = []
+
+    assert session.run(["x"], sleep=sleeps.append)[0] == "late"
+    assert sleeps and set(sleeps) == {ssh.READ_INTERVAL}
+
+
+def test_a_command_that_takes_too_long_is_abandoned(fake_paramiko, pubkey):
+    channel = FakeChannel(b"", b"", 0, chunks=[("stdout", b"")] * 100)
+    channel.pending = [("stdout", b"")] * 100  # never finishes
+    session = session_with(fake_paramiko, pubkey, channel)
+    clock = iter(range(1000))
+
+    with pytest.raises(ShellError, match=r"`sleep 99` did not finish within 3 seconds; it was abandoned"):
+        session.run(["sleep", "99"], timeout=3, sleep=lambda seconds: None, monotonic=lambda: next(clock))
+
+    assert channel.closed and channel.timeout == 3
+
+
+def test_without_a_timeout_a_command_may_take_as_long_as_it_needs(fake_paramiko, pubkey):
+    channel = FakeChannel(b"done", b"", 0)
+    session = session_with(fake_paramiko, pubkey, channel)
+
+    assert session.run(["x"], timeout=None, monotonic=pytest.fail)[0] == "done"
+    assert channel.timeout is None
+
+
+def test_a_long_command_is_shortened_in_the_timeout_message(fake_paramiko, pubkey):
+    channel = FakeChannel(b"", b"", 0)
+    channel.pending = [("stdout", b"")] * 10
+    session = session_with(fake_paramiko, pubkey, channel)
+    clock = iter(range(1000))
+
+    with pytest.raises(ShellError, match=r"`echo a{72}\.\.\.` did not finish"):
+        session.run(["echo", "a" * 200], timeout=1, sleep=lambda seconds: None, monotonic=lambda: next(clock))
+
+
+def test_a_closed_connection_is_an_ssh_error(fake_paramiko, pubkey):
+    session = PublicKeySession("pve.example.invalid", "root", pubkey, 22, 5)
+    fake_paramiko.closed_transport = True
+
+    with pytest.raises(paramiko.SSHException, match="the connection is closed"):
+        session.run(["true"])
+
+
+def test_output_that_is_not_utf8_is_still_shown(fake_paramiko, pubkey):
+    channel = FakeChannel(b"caf\xe9\n", b"", 0)
+    session = session_with(fake_paramiko, pubkey, channel)
+    lines = []
+
+    assert session.run(["x"], on_output=lines.append)[0] == "caf\ufffd\n"
+    assert lines == ["caf\ufffd"]
 
 
 # --- the shell -------------------------------------------------------------------------
@@ -175,9 +327,11 @@ class FakeSession:
     def __init__(self, *replies: tuple[str, str, int]) -> None:
         self.replies = list(replies)
         self.commands: list[list[str]] = []
+        self.options: list[dict] = []
 
-    def run(self, command):
+    def run(self, command, **options):
         self.commands.append(command)
+        self.options.append(options)
         return self.replies.pop(0)
 
 
@@ -202,6 +356,22 @@ def test_the_connection_is_made_once_and_only_when_needed(ssh_config):
     assert connections == [ssh_config]
 
 
+def test_the_shell_passes_stdin_timeout_and_output_on_and_logs_the_command(ssh_config, caplog):
+    caplog.set_level("DEBUG", logger="proxmox")
+    session = FakeSession(("", "", 0), ("", "", 5))
+    shell, _ = shell_with(session, ssh_config)
+
+    shell.run(["sh", "-s"], stdin=b"echo hi\n", timeout=7, on_output=print)
+    shell.run(["true"])
+
+    assert session.options == [
+        {"stdin": b"echo hi\n", "timeout": 7, "on_output": print},
+        {"stdin": None, "timeout": ssh.DEFAULT_TIMEOUT, "on_output": None},
+    ]
+    assert "ssh sh -s <8 bytes>: exit status 0" in caplog.text
+    assert "ssh true: exit status 5" in caplog.text
+
+
 @pytest.mark.parametrize("error", [paramiko.SSHException("bad host key"), OSError("no route"), EOFError()])
 def test_connection_errors_are_shell_errors_and_the_next_call_reconnects(ssh_config, error):
     attempts = []
@@ -222,7 +392,7 @@ def test_connection_errors_are_shell_errors_and_the_next_call_reconnects(ssh_con
 
 def test_a_dropped_connection_is_a_shell_error(ssh_config):
     class Broken(FakeSession):
-        def run(self, command):
+        def run(self, command, **options):
             raise paramiko.SSHException("session closed")
 
     shell, _ = shell_with(Broken(), ssh_config)
@@ -287,8 +457,8 @@ def test_writing_a_ct_config_sends_the_digest_of_what_was_read(ssh_config):
         "/etc/pve/nodes/pve/lxc/100.conf",
         "/run/lock/lxc/pve-config-100.lock",
         hashlib.sha256(b"old\n").hexdigest(),
-        "new\n",
     ]
+    assert session.options[0]["stdin"] == b"new\n"  # the content is never an argument
 
 
 def test_a_config_that_changed_is_reported_as_such(ssh_config):
@@ -301,7 +471,7 @@ def test_a_config_that_changed_is_reported_as_such(ssh_config):
 def test_a_failing_write_is_an_error(ssh_config):
     shell, _ = shell_with(FakeSession(("", "cannot lock the CT config\n", 4)), ssh_config)
 
-    with pytest.raises(ShellError, match="cannot write .*100.conf: cannot lock the CT config"):
+    with pytest.raises(ShellError, match=r"cannot write .*100.conf: cannot lock the CT config"):
         shell.write_ct_config("pve", 100, "old", "new")
 
 
@@ -320,7 +490,8 @@ def run_script(tmp_path: Path, conf: Path, expected: str, text: str) -> subproce
     lock = tmp_path / "locks" / "pve-config-100.lock"
     script = ssh.WRITE_SCRIPT.format(timeout=1)
     return subprocess.run(
-        ["sh", "-c", script, "sh", str(conf), str(lock), digest, text],
+        ["sh", "-c", script, "sh", str(conf), str(lock), digest],
+        input=text,
         capture_output=True,
         text=True,
         check=False,
@@ -336,6 +507,45 @@ def test_the_script_replaces_a_file_that_is_as_expected(tmp_path):
     assert result.returncode == 0, result.stderr
     assert conf.read_text(encoding="utf-8") == "a: 1\nlxc.x: $y 'z' \"q\"\n\n"
     assert (tmp_path / "locks" / "pve-config-100.lock").exists()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["100.conf", "locks"]  # no temporary file left
+
+
+def test_the_script_replaces_the_file_instead_of_rewriting_it(tmp_path):
+    conf = tmp_path / "100.conf"
+    conf.write_text("a: 1\n", encoding="utf-8")
+    before = conf.stat().st_ino
+
+    assert run_script(tmp_path, conf, "a: 1\n", "b: 2\n").returncode == 0
+
+    assert conf.stat().st_ino != before  # a new file was renamed into place
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write into a read-only directory")
+def test_a_write_that_fails_keeps_the_old_file(tmp_path):
+    folder = tmp_path / "nodes"
+    folder.mkdir()
+    conf = folder / "100.conf"
+    conf.write_text("a: 1\n", encoding="utf-8")
+    folder.chmod(0o555)  # the temporary file cannot be created
+    try:
+        result = run_script(tmp_path, conf, "a: 1\n", "b: 2\n")
+    finally:
+        folder.chmod(0o755)
+
+    assert result.returncode != 0
+    assert conf.read_text(encoding="utf-8") == "a: 1\n"
+    assert sorted(path.name for path in folder.iterdir()) == ["100.conf"]
+
+
+def test_a_script_from_stdin_runs_and_commands_in_it_do_not_eat_the_rest(tmp_path):
+    script = 'read line || true\necho "after: [$line]"\nfalse\necho never\n'
+
+    result = subprocess.run(
+        ["sh", "-e", "-c", ssh.STDIN_SCRIPT], input=script, capture_output=True, text=True, check=False
+    )
+
+    assert result.stdout == "after: []\n"  # `read` got end-of-file, not the next line of the script
+    assert result.returncode == 1  # `sh -e` stops at the first failing command
 
 
 def test_the_script_refuses_a_file_that_changed(tmp_path):
@@ -371,20 +581,22 @@ def test_the_script_does_not_wait_forever_for_the_lock(tmp_path):
 
 
 def test_create_shell_is_none_without_a_public_key(pve_env):
-    assert ssh.create_shell(PveConfig.from_env()) is None
+    assert ssh.create_shell(Settings.from_env().ssh) is None
 
 
 def test_create_shell_uses_the_configured_login(pve_env, pubkey, monkeypatch):
     monkeypatch.setenv("PROXMOX_SSH_PUBKEY", str(pubkey))
 
-    shell = ssh.create_shell(PveConfig.from_env())
+    shell = ssh.create_shell(Settings.from_env().ssh)
 
     assert isinstance(shell, NodeShell)
     assert shell._config == SshConfig(host="pve.example.invalid", user="root", port=22, public_key=pubkey)
 
 
 def test_connect_with_public_key_uses_the_login(fake_paramiko, ssh_config):
-    session = ssh.connect_with_public_key(SshConfig(host="h", user="admin", port=2200, public_key=ssh_config.public_key))
+    session = ssh.connect_with_public_key(
+        SshConfig(host="h", user="admin", port=2200, public_key=ssh_config.public_key)
+    )
 
     assert isinstance(session, PublicKeySession)
     _, args, kwargs = fake_paramiko.instances[0].calls[-1]

@@ -4,9 +4,7 @@ Importing pyinfra here is fine: only ``pyinfra_cli`` monkey-patches with gevent.
 """
 
 import io
-import os
 from importlib.metadata import entry_points
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -17,7 +15,8 @@ from pyinfra.connectors.util import CommandOutput, OutputLine
 from proxmox import pyinfra_connector
 from proxmox.pyinfra_connector import PveLxcConnector, parse_name
 
-NODE_TEMP = "/tmp/pyinfra-node-temp"
+NODE_DIR = "/tmp/tmp.private"  # what `mktemp -d` answers on the node
+NODE_TEMP = f"{NODE_DIR}/file"
 
 
 def output(stdout: str = "", stderr: str = "") -> CommandOutput:
@@ -51,10 +50,13 @@ class FakeSsh:
         for prefix, result in self.results.items():
             if text.startswith(prefix):
                 return result
+        if text == "mktemp -d":
+            return True, output(NODE_DIR + "\n")
         return True, output()
 
-    def put_file(self, local_filename, remote_filename) -> bool:
-        self.uploads.append((remote_filename, Path(local_filename).read_bytes()))
+    def put_file(self, filename_or_io, remote_filename) -> bool:
+        data = filename_or_io.read()  # streamed as it is: no local copy
+        self.uploads.append((remote_filename, data.encode() if isinstance(data, str) else data))
         return self.put_ok
 
     def get_file(self, remote_filename, filename_or_io) -> bool:
@@ -124,9 +126,7 @@ def test_pyinfra_resolves_pve_lxc_hosts():
 
 
 def test_override_data_wins_over_the_node_name():
-    inventory = Inventory(
-        (["@pve_lxc/pve/100"], {}), override_data={"ssh_hostname": "pve.example.invalid"}
-    )
+    inventory = Inventory((["@pve_lxc/pve/100"], {}), override_data={"ssh_hostname": "pve.example.invalid"})
     assert inventory.get_host("@pve_lxc/pve/100").data.ssh_hostname == "pve.example.invalid"
 
 
@@ -148,7 +148,7 @@ def test_connect_fails_if_pct_fails(connector, ssh):
 
 def test_connect_fails_without_output(connector, ssh):
     ssh.results["pct status"] = (False, output())
-    with pytest.raises(ConnectError, match="no output$"):
+    with pytest.raises(ConnectError, match=r"no output$"):
         connector.connect()
 
 
@@ -178,9 +178,7 @@ def test_commands_run_in_the_ct_through_pct_exec(connector, ssh):
 
 
 def test_control_arguments_go_to_the_node_connection(connector, ssh):
-    connector.run_shell_command(
-        StringCommand("true"), _timeout=5, _success_exit_codes=[0, 1], _env={"A": "b"}
-    )
+    connector.run_shell_command(StringCommand("true"), _timeout=5, _success_exit_codes=[0, 1], _env={"A": "b"})
     text, arguments = ssh.commands[0]
     assert arguments == {"_timeout": 5, "_success_exit_codes": [0, 1]}
     assert text.startswith("pct exec 100 -- sh -c ")
@@ -204,38 +202,49 @@ def test_failures_are_returned(connector, ssh):
 
 
 @pytest.mark.parametrize("source", [io.BytesIO(b"data\n"), io.StringIO("data\n")])
-def test_put_file_pushes_through_a_temporary_file_on_the_node(connector, ssh, source, monkeypatch):
-    temps = []
-    real_mkstemp = pyinfra_connector.mkstemp
-    monkeypatch.setattr(pyinfra_connector, "mkstemp", lambda: temps.append(real_mkstemp()) or temps[-1])
-
+def test_put_file_pushes_through_a_private_directory_on_the_node(connector, ssh, source):
     assert connector.put_file(source, "/etc/my file") is True
 
     assert ssh.uploads == [(NODE_TEMP, b"data\n")]
     assert commands(ssh) == [
+        "mktemp -d",  # mode 0700: no other user of the node can read the file
         f"pct push 100 {NODE_TEMP} '/etc/my file'",
-        f"rm -f {NODE_TEMP}",
+        f"rm -rf -- {NODE_DIR}",
     ]
-    assert not os.path.exists(temps[0][1])  # the local temporary file is gone
 
 
-def test_put_file_uses_the_given_temporary_name(connector, ssh):
-    connector.put_file(io.BytesIO(b"x"), "/etc/x", remote_temp_filename="/tmp/given")
-    assert ssh.uploads[0][0] == "/tmp/given"
+@pytest.mark.parametrize(("given", "name"), [("/tmp/given", "given"), ("..", "file"), ("/", "file")])
+def test_a_suggested_temporary_name_is_used_inside_the_private_directory(connector, ssh, given, name):
+    connector.put_file(io.BytesIO(b"x"), "/etc/x", remote_temp_filename=given)
+    assert ssh.uploads[0][0] == f"{NODE_DIR}/{name}"
+
+
+@pytest.mark.parametrize("answer", [(False, output(stderr="No space left\n")), (True, output("garbage\n"))])
+def test_no_private_directory_no_transfer(connector, ssh, answer):
+    ssh.results["mktemp"] = answer
+    with pytest.raises(OSError, match="cannot create a temporary directory on the node"):
+        connector.put_file(io.BytesIO(b"x"), "/etc/x")
+    assert ssh.uploads == []
+
+
+def test_no_private_directory_without_any_output(connector, ssh):
+    ssh.results["mktemp"] = (False, output())
+    with pytest.raises(OSError, match="no output"):
+        connector.get_file("/x", io.BytesIO())
 
 
 def test_put_file_fails_if_the_upload_fails(connector, ssh):
     ssh.put_ok = False
     with pytest.raises(OSError, match="cannot upload /etc/x to the node"):
         connector.put_file(io.BytesIO(b"x"), "/etc/x")
-    assert commands(ssh) == []
+    assert commands(ssh) == ["mktemp -d", f"rm -rf -- {NODE_DIR}"]
 
 
 def test_put_file_fails_if_pct_push_fails_and_cleans_up(connector, ssh):
     ssh.results["pct push"] = (False, output(stderr="no such directory\n"))
     with pytest.raises(OSError, match="pct push to /missing/x failed: no such directory"):
         connector.put_file(io.BytesIO(b"x"), "/missing/x")
-    assert commands(ssh)[-1] == f"rm -f {NODE_TEMP}"
+    assert commands(ssh)[-1] == f"rm -rf -- {NODE_DIR}"
 
 
 def test_get_file_pulls_through_a_temporary_file_on_the_node(connector, ssh):
@@ -245,24 +254,34 @@ def test_get_file_pulls_through_a_temporary_file_on_the_node(connector, ssh):
     assert connector.get_file("/etc/hostname", target) is True
 
     assert target.getvalue() == b"content"
-    assert commands(ssh) == [f"pct pull 100 /etc/hostname {NODE_TEMP}", f"rm -f {NODE_TEMP}"]
+    assert commands(ssh) == ["mktemp -d", f"pct pull 100 /etc/hostname {NODE_TEMP}", f"rm -rf -- {NODE_DIR}"]
 
 
 def test_get_file_fails_if_pct_pull_fails(connector, ssh):
     ssh.results["pct pull"] = (False, output(stderr="not found\n"))
     with pytest.raises(OSError, match="pct pull of /x failed: not found"):
         connector.get_file("/x", io.BytesIO())
-    assert commands(ssh)[-1] == f"rm -f {NODE_TEMP}"
+    assert commands(ssh)[-1] == f"rm -rf -- {NODE_DIR}"
 
 
 def test_get_file_fails_if_the_download_fails(connector, ssh):
     ssh.get_ok = False
     with pytest.raises(OSError, match="cannot download /x from the node"):
         connector.get_file("/x", io.BytesIO(), remote_temp_filename="/tmp/given")
-    assert commands(ssh) == ["pct pull 100 /x /tmp/given", "rm -f /tmp/given"]
+    assert commands(ssh) == ["mktemp -d", f"pct pull 100 /x {NODE_DIR}/given", f"rm -rf -- {NODE_DIR}"]
 
 
 def test_a_temporary_file_that_cannot_be_removed_is_an_error(connector, ssh):
-    ssh.results["rm -f"] = (False, output(stderr="read-only file system\n"))
-    with pytest.raises(OSError, match="cannot remove .* on the node: read-only file system"):
+    ssh.results["rm -rf"] = (False, output(stderr="read-only file system\n"))
+    with pytest.raises(OSError, match=r"cannot remove .* on the node: read-only file system"):
         connector.get_file("/x", io.BytesIO())
+
+
+def test_a_failed_removal_does_not_hide_why_the_transfer_failed(connector, ssh, caplog):
+    ssh.results["pct push"] = (False, output(stderr="no such directory\n"))
+    ssh.results["rm -rf"] = (False, output(stderr="read-only file system\n"))
+
+    with pytest.raises(OSError, match="pct push to /missing/x failed: no such directory"):
+        connector.put_file(io.BytesIO(b"x"), "/missing/x")
+
+    assert f"cannot remove {NODE_DIR} on the node: read-only file system" in caplog.text

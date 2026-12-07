@@ -1,9 +1,12 @@
+import hashlib
+
 import pytest
+
 from fake_pve import alma_responses
 from hcl_helpers import parse
 from plan_samples import build, drifted_responses, new_ct_responses
-
 from proxmox.plan_model import (
+    ACTION_UPDATE,
     CHECK_FAILED,
     CHECK_OK,
     CHECK_UNCHECKED,
@@ -12,6 +15,7 @@ from proxmox.plan_model import (
     OP_REMOVE,
     Change,
     Check,
+    Plan,
 )
 from proxmox.plan_render import format_value, headline, render_plan, shown, summary
 
@@ -210,8 +214,7 @@ def test_every_change_line_is_colored_by_its_kind():
     plan, _ = build(drifted_responses())
 
     lines = [
-        line for line in render_plan(plan, color=True).split("Checks:")[0].splitlines()
-        if line.startswith("  \033[")
+        line for line in render_plan(plan, color=True).split("Checks:")[0].splitlines() if line.startswith("  \033[")
     ]
 
     assert len(lines) == len(plan.changes)
@@ -354,3 +357,67 @@ def test_a_plan_without_checks_has_no_checks_section():
 
     assert "Checks:" not in text
     assert "Changes:" in text and "Warnings:" in text
+
+
+# --- secrets anywhere, and text that must not drive the terminal --------------------------------
+
+
+def test_a_secret_in_a_nested_path_or_value_is_hidden():
+    assert shown("network[net0].token", "abc") == "(sensitive)"
+    assert shown("api_secret", "abc") == "(sensitive)"
+    assert shown("bootstrap", {"api_token": "abc", "x": 1}) == '{api_token = "(sensitive)", x = 1}'
+
+
+def test_values_from_the_node_cannot_send_escape_sequences():
+    assert format_value("ok\x1b]0;owned\x07") == '"ok\\x1b]0;owned\\x07"'
+    assert format_value({"k\x1b": "v"}) == '{k\\x1b = "v"}'
+    assert format_value(b"\x1b") == "b'\\x1b'"  # anything else is shown through str() (repr of bytes)
+
+
+def test_the_rendered_plan_shows_escape_sequences_instead_of_sending_them():
+    plan = Plan(
+        action=ACTION_UPDATE,
+        hostname="alma\x1b[2J",
+        node="pve",
+        vmid=100,
+        config_file="ct\x07.hcl",
+        config_sha256="0" * 64,
+        created="2025-01-01T00:00:00Z",
+        desired={},
+        prior={},
+        prior_digest=None,
+        api_digest=None,
+        changes=[Change("description", OP_CHANGE, "a", "b\x1b[31m", note="n\x1b")],
+        checks=[Check("storage\x1b", CHECK_OK, "fine\x9b")],
+        warnings=["careful\x1b"],
+    )
+
+    text = render_plan(plan, color=True)
+
+    assert "\x1b[2J" not in text and "\x07" not in text and "\x9b" not in text
+    assert "\\x1b[2J" in text and "ct\\x07.hcl" in text and "careful\\x1b" in text
+    assert "\x1b[33m" in text  # the colours stay
+
+
+# --- what a bootstrap block will run --------------------------------------------------------
+
+
+def test_the_plan_lists_the_bootstrap_scripts_with_their_digests():
+    plan = build(new_ct_responses())[0]
+    plan.desired["bootstrap"] = {"initial": ["\n  dnf -y install x\n  echo done\n"], "booted": ["true"]}
+
+    text = render_plan(plan)
+
+    digest = hashlib.sha256(b"\n  dnf -y install x\n  echo done\n").hexdigest()
+    assert "Bootstrap scripts (run as root on the node, after the CT is created):" in text
+    assert f"  initial 1/1: dnf -y install x ...  (3 line(s), sha256 {digest})" in text
+    assert "  booted 1/1: true  (1 line(s)," in text
+
+
+def test_an_existing_ct_lists_its_bootstrap_scripts_as_run_only_on_request():
+    plan = build(alma_responses())[0]
+    plan.desired["bootstrap"] = {"initial": [], "booted": []}
+
+    text = render_plan(plan)
+
+    assert "Bootstrap scripts (run as root on the node, only with --apply --bootstrap):\n  (none)" in text

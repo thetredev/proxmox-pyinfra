@@ -15,7 +15,9 @@ def assert_uses_every_schema_option(data: dict[str, Any]) -> None:
     Fails when an option is added to ``ct_validation`` but a config that is meant to be
     exhaustive does not use it yet.
     """
-    assert set(data) == set(validation._TOP_LEVEL_KEYS)
+    # password, password_env and password_file are three ways to give one value: one is used
+    assert set(data) | set(validation.PASSWORD_KEYS) == set(validation._TOP_LEVEL_KEYS)
+    assert len(set(data) & set(validation.PASSWORD_KEYS)) == 1
 
     single_blocks = {
         "features": validation._FEATURES_KEYS,
@@ -32,12 +34,12 @@ def assert_uses_every_schema_option(data: dict[str, Any]) -> None:
     assert set(data["rootfs"][0]) | {"volume"} == set(validation._ROOTFS_KEYS)
     mount_points = _union(body for item in data["mount_point"] for body in item.values())
     assert mount_points == set(validation._MOUNT_POINT_KEYS)
-    assert _union(body for item in data["device"] for body in item.values()) == set(
-        validation._DEVICE_KEYS
-    )
-    assert _union(body for item in data["network"] for body in item.values()) == set(
-        validation._NETWORK_KEYS
-    )
+    assert _union(body for item in data["device"] for body in item.values()) == set(validation._DEVICE_KEYS)
+    assert _union(body for item in data["network"] for body in item.values()) == set(validation._NETWORK_KEYS)
+
+    (bootstrap,) = data["bootstrap"]
+    assert set(bootstrap) == set(validation._BOOTSTRAP_KEYS)
+    assert set(bootstrap["internet"][0]) == set(validation._INTERNET_KEYS)
 
     (lxc,) = data["lxc"]
     assert set(lxc) == set(validation._LXC_KEYS)
@@ -45,11 +47,7 @@ def assert_uses_every_schema_option(data: dict[str, Any]) -> None:
 
     firewall = data["firewall"][0]
     assert _union(firewall["rule"]) == set(validation._RULE_KEYS)
-    assert _union(body for item in firewall["alias"] for body in item.values()) == set(
-        validation._ALIAS_KEYS
-    )
+    assert _union(body for item in firewall["alias"] for body in item.values()) == set(validation._ALIAS_KEYS)
     ipsets = [body for item in firewall["ipset"] for body in item.values()]
     assert _union(ipsets) == set(validation._IPSET_KEYS)
-    assert _union(entry for ipset in ipsets for entry in ipset["entry"]) == set(
-        validation._IPSET_ENTRY_KEYS
-    )
+    assert _union(entry for ipset in ipsets for entry in ipset["entry"]) == set(validation._IPSET_ENTRY_KEYS)

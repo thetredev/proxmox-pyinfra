@@ -1,6 +1,6 @@
 import pytest
-from fake_pve import FakeApi, alma_responses, alma_shell, forbidden
 
+from fake_pve import FakeApi, alma_responses, alma_shell, forbidden
 from proxmox.ct_state import Guest, PveReader
 from proxmox.ssh import ShellError
 
@@ -133,9 +133,7 @@ def test_read_ct_reads_the_raw_lxc_options_over_ssh():
 
     current = PveReader(FakeApi(alma_responses()), shell).read_ct(ALMA, with_firewall=False, with_lxc=True)
 
-    assert current.canonical["lxc"] == {
-        "cgroup2": {"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}
-    }
+    assert current.canonical["lxc"] == {"cgroup2": {"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}}
     assert shell.reads == [("pve", 100)]
 
 

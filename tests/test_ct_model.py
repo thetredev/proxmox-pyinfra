@@ -1,15 +1,14 @@
 import copy
 
 import pytest
-from fake_pve import ALMA_CONFIG, ALMA_RULES
-from hcl_helpers import FULL_CT, canon, parse
 
+from fake_pve import ALMA_CONFIG, ALMA_RULES
+from hcl_helpers import canon
 from proxmox.ct_model import (
     canonical_address_spec,
     canonical_cidr,
     canonical_domains,
     canonical_rule,
-    canonicalize,
     complete_with_defaults,
     config_from_api,
     diff_config,
@@ -219,15 +218,12 @@ def test_canonicalize_dns_list_and_null():
 
 def test_canonicalize_volumes_sort_options_and_normalise_sizes():
     out = canon(
-        'mount_point "/srv" {\n  storage = "ct"\n  size = "1024M"\n'
-        '  mount_options = ["noatime", "discard"]\n}\n',
+        'mount_point "/srv" {\n  storage = "ct"\n  size = "1024M"\n  mount_options = ["noatime", "discard"]\n}\n',
         base='hostname = "app"\nrootfs {\n  storage = "ct"\n  size = "8192M"\n}\n',
     )
 
     assert out["rootfs"] == {"storage": "ct", "size": "8G"}
-    assert out["mount_points"] == {
-        "/srv": {"storage": "ct", "size": "1G", "mount_options": ["discard", "noatime"]}
-    }
+    assert out["mount_points"] == {"/srv": {"storage": "ct", "size": "1G", "mount_options": ["discard", "noatime"]}}
 
 
 def test_canonicalize_devices_merges_the_list_and_the_blocks():
@@ -278,7 +274,7 @@ def test_canonicalize_keeps_unparsable_addresses_as_typed():
 
 def test_canonicalize_firewall():
     out = canon(
-        "firewall {\n  enable = true\n  policy_in = \"DROP\"\n"
+        'firewall {\n  enable = true\n  policy_in = "DROP"\n'
         '  alias "Lan" {\n    cidr = "192.0.2.5/24"\n    comment = "the LAN"\n  }\n'
         '  alias "plain" {\n    cidr = "198.51.100.7"\n  }\n'
         '  ipset "Trusted" {\n    comment = "ok"\n'
@@ -427,9 +423,7 @@ def test_config_from_api_every_option():
     }
     assert out["mount_points"]["/data"]["keepattrs"] is True
     assert slots.mount_points == {"/mnt/media": "mp3", "/data": "mp0"}
-    assert out["devices"] == {
-        "/dev/fuse": {"deny_write": True, "gid": 100, "mode": "0660", "uid": 200}
-    }
+    assert out["devices"] == {"/dev/fuse": {"deny_write": True, "gid": 100, "mode": "0660", "uid": 200}}
     assert out["networks"]["net0"] == {
         "name": "eth0",
         "bridge": "vmbr0",
@@ -613,9 +607,7 @@ def test_diff_dns_adds_servers():
 
 
 def test_diff_rootfs_size_grows_or_shrinks():
-    grow = diff_config(
-        {"rootfs": {"size": "16G"}}, alma_current(), existing=True
-    )
+    grow = diff_config({"rootfs": {"size": "16G"}}, alma_current(), existing=True)
     shrink = diff_config({"rootfs": {"size": "4G"}}, alma_current(), existing=True)
 
     assert grow == [Change("rootfs.size", OP_CHANGE, "8G", "16G", "grow")]
@@ -728,15 +720,13 @@ def test_diff_mac_address_change():
 
 def alma_firewall_current():
     current = alma_current()
-    current["firewall"] = firewall_from_api(
-        {"enable": 1, "radv": 0}, copy.deepcopy(ALMA_RULES), [], {}
-    )
+    current["firewall"] = firewall_from_api({"enable": 1, "radv": 0}, copy.deepcopy(ALMA_RULES), [], {})
     return current
 
 
 def test_diff_firewall_options():
     changes = alma_diff(
-        'firewall {\n  enable = false\n  radv = false\n  ndp = true\n  macfilter = false\n'
+        "firewall {\n  enable = false\n  radv = false\n  ndp = true\n  macfilter = false\n"
         '  policy_in = "DROP"\n  log_level_in = "nolog"\n}\n',
         alma_firewall_current(),
     )
@@ -774,10 +764,10 @@ def test_diff_firewall_rules_append_change_and_remove():
         desired["firewall"] = {"rules": new_rules}
         return diff_config(desired, current, existing=True)
 
-    appended = with_rules(rules + [{"type": "out", "action": "DROP"}])
+    appended = with_rules([*rules, {"type": "out", "action": "DROP"}])
     assert [(c.path, c.op) for c in appended] == [("firewall.rule[6]", OP_ADD)]
 
-    changed = with_rules(rules[:2] + [{"type": "out", "action": "DROP"}] + rules[3:])
+    changed = with_rules([*rules[:2], {"type": "out", "action": "DROP"}, *rules[3:]])
     assert [(c.path, c.op) for c in changed] == [("firewall.rule[2]", OP_CHANGE)]
 
     removed = with_rules(rules[:4])
@@ -984,7 +974,9 @@ def lxc_diff(extra: str, current=None, **options):
 
 
 def test_canonical_lxc_options_are_sorted():
-    out = canon('lxc {\n  cgroup2 {\n    devices_allow = ["c 226:128 rw", "c 10:200 rwm"]\n    devices_deny = []\n  }\n}\n')
+    out = canon(
+        'lxc {\n  cgroup2 {\n    devices_allow = ["c 226:128 rw", "c 10:200 rwm"]\n    devices_deny = []\n  }\n}\n'
+    )
 
     assert out["lxc"] == {"cgroup2": {"devices_allow": ["c 10:200 rwm", "c 226:128 rw"], "devices_deny": []}}
 
@@ -1059,8 +1051,14 @@ def test_a_network_without_ip6_resets_it():
     current = {
         "networks": {
             "net0": {
-                "name": "eth0", "bridge": "vmbr0", "ip6": "2001:db8::10/64", "gateway6": "2001:db8::2",
-                "mtu": 1400, "firewall": True, "mac_address": "BC:24:11:00:00:01", "type": "veth",
+                "name": "eth0",
+                "bridge": "vmbr0",
+                "ip6": "2001:db8::10/64",
+                "gateway6": "2001:db8::2",
+                "mtu": 1400,
+                "firewall": True,
+                "mac_address": "BC:24:11:00:00:01",
+                "type": "veth",
             }
         }
     }
@@ -1068,7 +1066,12 @@ def test_a_network_without_ip6_resets_it():
     wanted = complete('network "net0" {\n  name = "eth0"\n  bridge = "vmbr0"\n}\n', current)
 
     assert wanted["networks"]["net0"] == {
-        "name": "eth0", "bridge": "vmbr0", "firewall": False, "mtu": None, "ip6": None, "gateway6": None,
+        "name": "eth0",
+        "bridge": "vmbr0",
+        "firewall": False,
+        "mtu": None,
+        "ip6": None,
+        "gateway6": None,
     }  # the MAC address and the type are not reset
     assert [(c.path, c.op) for c in diff_config(wanted, current, existing=True)] == [
         ("network[net0].firewall", OP_CHANGE),
@@ -1088,10 +1091,17 @@ def test_options_the_ct_has_at_their_default_are_not_touched():
 
 def test_what_the_file_does_not_mention_is_reset_or_removed():
     current = {
-        "description": "x", "tags": ["a"], "start_on_boot": True, "cpu": {"cores": 4},
-        "features": {"nesting": True}, "memory": {"dedicated": 1024}, "dns": {"domain": "a.example"},
-        "rootfs": {"quota": True}, "networks": {"net0": {"name": "eth0", "bridge": "vmbr0"}},
-        "devices": {"/dev/fuse": {}}, "mount_points": {"/srv": {"backup": True}},
+        "description": "x",
+        "tags": ["a"],
+        "start_on_boot": True,
+        "cpu": {"cores": 4},
+        "features": {"nesting": True},
+        "memory": {"dedicated": 1024},
+        "dns": {"domain": "a.example"},
+        "rootfs": {"quota": True},
+        "networks": {"net0": {"name": "eth0", "bridge": "vmbr0"}},
+        "devices": {"/dev/fuse": {}},
+        "mount_points": {"/srv": {"backup": True}},
         "firewall": {"options": {"enable": True}},
     }
 
@@ -1130,7 +1140,14 @@ def test_blocks_reset_the_options_they_leave_out():
 
 def test_rootfs_mount_points_and_devices_reset_their_options():
     current = {
-        "rootfs": {"storage": "ct", "size": "8G", "quota": True, "acl": True, "mount_options": ["noatime"], "replicate": False},
+        "rootfs": {
+            "storage": "ct",
+            "size": "8G",
+            "quota": True,
+            "acl": True,
+            "mount_options": ["noatime"],
+            "replicate": False,
+        },
         "mount_points": {"/srv": {"storage": "ct", "size": "1G", "backup": True, "keepattrs": True, "read_only": True}},
         "devices": {"/dev/fuse": {"deny_write": True, "gid": 100, "mode": "0660", "uid": 100}},
     }
@@ -1143,10 +1160,19 @@ def test_rootfs_mount_points_and_devices_reset_their_options():
     wanted = complete(extra, current)
 
     assert wanted["rootfs"] == {
-        "storage": "ct", "size": "8G", "acl": None, "mount_options": None, "quota": False, "replicate": True,
+        "storage": "ct",
+        "size": "8G",
+        "acl": None,
+        "mount_options": None,
+        "quota": False,
+        "replicate": True,
     }
     assert wanted["mount_points"]["/srv"] == {
-        "storage": "ct", "size": "1G", "read_only": False, "backup": False, "keepattrs": False,
+        "storage": "ct",
+        "size": "1G",
+        "read_only": False,
+        "backup": False,
+        "keepattrs": False,
     }
     assert wanted["devices"]["/dev/fuse"] == {"deny_write": False, "gid": None, "mode": None, "uid": None}
 
@@ -1160,12 +1186,18 @@ def test_an_item_that_is_not_on_the_ct_has_nothing_to_reset():
 
 
 def test_a_firewall_block_resets_the_options_it_leaves_out():
-    current = {"firewall": {"options": {"enable": True, "macfilter": False, "policy_in": "DROP", "log_level_in": "info"}}}
+    current = {
+        "firewall": {"options": {"enable": True, "macfilter": False, "policy_in": "DROP", "log_level_in": "info"}}
+    }
 
     wanted = complete("firewall {\n  radv = true\n}\n", current)
 
     assert wanted["firewall"]["options"] == {
-        "radv": True, "enable": False, "macfilter": True, "log_level_in": "nolog", "policy_in": None,
+        "radv": True,
+        "enable": False,
+        "macfilter": True,
+        "log_level_in": "nolog",
+        "policy_in": None,
     }
 
 
@@ -1210,3 +1242,45 @@ def test_boot_is_kept_in_the_configuration_but_never_compared():
     assert desired["boot"] is True
     assert all(change.path != "boot" for change in diff_config(desired, alma_current(), existing=True))
     assert all(change.path != "boot" for change in diff_config(desired, {}, existing=False))
+
+
+# --- the model's option tables agree with the validation schema ------------------------------
+# A new option has to be known in both places; this turns drift into a failing test.
+
+
+def test_every_scalar_option_is_either_compared_with_a_default_or_says_which_ct_is_meant():
+    from proxmox import ct_model as model
+
+    identity = {"hostname", "ostype"}  # never reset, no default: they name the CT and its system
+    assert set(model.SCALAR_OPTIONS) | identity == set(model.SCALAR_KEYS)
+
+
+def test_the_block_tables_know_exactly_the_options_of_each_block():
+    from proxmox import ct_model as model
+    from proxmox import ct_validation as validation
+
+    assert set(model.BLOCK_OPTIONS["features"]) == set(validation._FEATURES_KEYS)
+    assert set(model.BLOCK_OPTIONS["cpu"]) == set(validation._CPU_KEYS)
+    assert set(model.BLOCK_OPTIONS["memory"]) == set(validation._MEMORY_KEYS)
+    assert set(model.BLOCK_OPTIONS["startup"]) == set(validation._STARTUP_KEYS)
+    assert set(model.BLOCK_OPTIONS["dns"]) == set(validation._DNS_KEYS)
+    volume = {"volume", "storage", "size"}  # where the disk is: never reset
+    assert set(model.VOLUME_OPTIONS) | volume == set(validation._ROOTFS_KEYS)
+    assert set(model.ITEM_OPTIONS["mount_point"]) | volume == set(validation._MOUNT_POINT_KEYS)
+    assert set(model.ITEM_OPTIONS["device"]) == set(validation._DEVICE_KEYS)
+    network = {"name", "bridge", "mac_address"}  # which interface it is: never reset
+    assert set(model.ITEM_OPTIONS["network"]) | network == set(validation._NETWORK_KEYS)
+    assert set(model.FIREWALL_OPTIONS) == set(model.FIREWALL_OPTION_KEYS)
+    assert set(model.FIREWALL_OPTION_KEYS) <= set(validation._FIREWALL_KEYS)
+
+
+def test_the_reset_tables_are_derived_from_the_option_tables():
+    from proxmox import ct_model as model
+
+    assert model._RESET_SCALARS["entrypoint"] is None  # removed, although Proxmox assumes /sbin/init
+    assert model._SCALAR_DEFAULTS["entrypoint"] == "/sbin/init"
+    assert "architecture" not in model._RESET_SCALARS and model._SCALAR_DEFAULTS["architecture"] == "amd64"
+    assert "hookscript" not in model._SCALAR_DEFAULTS and model._RESET_SCALARS["hookscript"] is None
+    assert model._RESET_MOUNT_POINT == {**model._RESET_VOLUME, "backup": False, "keepattrs": False}
+    assert model._RESET_FIREWALL == {**model._FIREWALL_DEFAULTS, "policy_in": None, "policy_out": None}
+    assert "type" not in model._RESET_NETWORK and model._ITEM_DEFAULTS["network"]["type"] == "veth"

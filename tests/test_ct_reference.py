@@ -8,9 +8,9 @@ import re
 from pathlib import Path
 
 import pytest
-from schema_helpers import assert_uses_every_schema_option
 
 from proxmox.ct import load_ct_config
+from schema_helpers import assert_uses_every_schema_option
 
 REFERENCE = Path(__file__).resolve().parents[1] / "configs" / "ct.hcl"
 

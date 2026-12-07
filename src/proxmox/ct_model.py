@@ -7,10 +7,11 @@ Both the HCL configuration and Proxmox's API view of a container are converted t
 - ``network``, ``mount_points`` and ``devices`` are dicts keyed by label, label and path;
 - ``firewall`` holds ``options``, ``rules`` (an ordered list), ``aliases`` and ``ipsets``.
 
-Only what the configuration sets is managed: an option that is not in the file is left alone, so
-values Proxmox generates itself (a MAC address, the volume name, ...) never show up as changes.
-Collections (networks, mount points, devices, firewall rules, aliases and IP sets) are managed
-as a whole once the file mentions them: entries that are not in the file are reported as removed.
+For a CT that exists, the configuration is the whole truth (``complete_with_defaults``): an
+option it leaves out is reset to the Proxmox default, or removed, if the CT has it set to
+something else, and networks, mount points, devices, firewall rules, aliases, IP sets and raw LXC
+rules that are not in the file are removed. Values Proxmox generates itself (a MAC address, the
+volume name, ...) are never reset (see the ``_RESET_*`` tables) and never show up as changes.
 """
 
 import copy
@@ -20,6 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from proxmox.ct_validation import ALIAS_REFERENCE
 from proxmox.plan_model import OP_ADD, OP_CHANGE, OP_REMOVE, Change
 from proxmox.pve_firewall_data import MACRO_NAMES
 
@@ -30,6 +32,8 @@ CREATE_ONLY_KEYS = (
     "pool",
     "ostemplate",
     "password",
+    "password_env",
+    "password_file",
     "ssh_public_keys",
     "start",
     "ha_managed",
@@ -69,136 +73,122 @@ FIREWALL_OPTION_KEYS = (
     "policy_out",
 )
 
-# What Proxmox assumes when an option is not in a CT's config. An option the file sets to one of
-# these values is not a change.
-_SCALAR_DEFAULTS: dict[str, Any] = {
-    "description": "",
-    "tags": [],
-    "architecture": "amd64",
-    "unprivileged": False,
-    "start_on_boot": False,
-    "protection": False,
-    "template": False,
-    "debug": False,
-    "console": True,
-    "console_mode": "tty",
-    "tty": 2,
-    "entrypoint": "/sbin/init",
-    "environment": {},
+# --- defaults and resets: one table per kind of option ------------------------------------
+#
+# For each option: what Proxmox assumes when it is not in a CT's config (``default``; a value the
+# file sets to it is no change), and what it is set back to on an existing CT when the file leaves
+# it out (``reset``: the default, None to remove the option, or NEVER: left alone, because it cannot
+# change after creation or says which CT is meant). The ``_*_DEFAULTS`` and ``_RESET_*`` tables
+# below are derived from these.
+
+MISSING: Any = object()
+_SAME: Any = object()  # reset to the default
+NEVER: Any = object()  # never reset
+
+
+@dataclass(frozen=True, slots=True)
+class _Option:
+    default: Any = MISSING
+    reset: Any = _SAME
+
+
+def _kept(default: Any) -> _Option:
+    """An option with a default that is never reset."""
+    return _Option(default, NEVER)
+
+
+_REMOVED = _Option(reset=None)  # no default; reset by removing it
+
+SCALAR_OPTIONS: dict[str, _Option] = {
+    "description": _Option(""),
+    "tags": _Option([]),
+    "architecture": _kept("amd64"),
+    "unprivileged": _kept(False),
+    "start_on_boot": _Option(False),
+    "protection": _Option(False),
+    "template": _kept(False),
+    "debug": _Option(False),
+    "console": _Option(True),
+    "console_mode": _Option("tty"),
+    "tty": _Option(2),
+    "entrypoint": _Option("/sbin/init", reset=None),
+    "environment": _Option({}),
+    "hookscript": _REMOVED,
+    "timezone": _REMOVED,
 }
-_BLOCK_DEFAULTS: dict[str, dict[str, Any]] = {
-    "features": {
-        "force_rw_sys": False,
-        "fuse": False,
-        "keyctl": False,
-        "mknod": False,
-        "nesting": False,
-        "mount": [],
+_FEATURE_OPTIONS = {
+    **dict.fromkeys(("force_rw_sys", "fuse", "keyctl", "mknod", "nesting"), _Option(False)),
+    "mount": _Option([]),
+}
+VOLUME_OPTIONS: dict[str, _Option] = {
+    "acl": _REMOVED,
+    "idmap": _REMOVED,
+    "mount_options": _REMOVED,
+    "quota": _Option(False),
+    "replicate": _Option(True),
+    "read_only": _Option(False),
+    "shared": _Option(False),
+}
+BLOCK_OPTIONS: dict[str, dict[str, _Option]] = {
+    "features": _FEATURE_OPTIONS,
+    "cpu": {"cores": _REMOVED, "limit": _Option(0), "units": _REMOVED},
+    "memory": {"dedicated": _Option(512), "swap": _Option(512)},
+    "startup": dict.fromkeys(("order", "up", "down"), _REMOVED),
+    "dns": {"domain": _REMOVED, "servers": _REMOVED},
+}
+ITEM_OPTIONS: dict[str, dict[str, _Option]] = {
+    "mount_point": {**VOLUME_OPTIONS, "backup": _Option(False), "keepattrs": _Option(False)},
+    "device": {"deny_write": _Option(False), "gid": _REMOVED, "mode": _REMOVED, "uid": _REMOVED},
+    "network": {
+        **dict.fromkeys(("firewall", "link_down", "host_managed"), _Option(False)),
+        "type": _kept("veth"),
+        **dict.fromkeys(("mtu", "ip", "gateway", "ip6", "gateway6", "vlan_tag", "trunks", "rate_limit"), _REMOVED),
     },
-    "cpu": {"limit": 0},
-    "memory": {"dedicated": 512, "swap": 512},
-    "rootfs": {"replicate": True, "shared": False, "read_only": False, "quota": False},
 }
-_ITEM_DEFAULTS: dict[str, dict[str, Any]] = {
-    "mount_point": {
-        "backup": False,
-        "keepattrs": False,
-        "replicate": True,
-        "shared": False,
-        "read_only": False,
-        "quota": False,
-    },
-    "device": {"deny_write": False},
-    "network": {"firewall": False, "link_down": False, "host_managed": False, "type": "veth"},
-}
-_FIREWALL_DEFAULTS: dict[str, Any] = {
-    "enable": False,
-    "radv": False,
-    "dhcp": False,
-    "ipfilter": False,
-    "macfilter": True,
-    "ndp": True,
-    "log_level_in": "nolog",
-    "log_level_out": "nolog",
+FIREWALL_OPTIONS: dict[str, _Option] = {
+    **dict.fromkeys(("enable", "radv", "dhcp", "ipfilter"), _Option(False)),
+    "macfilter": _Option(True),
+    "ndp": _Option(True),
+    "log_level_in": _Option("nolog"),
+    "log_level_out": _Option("nolog"),
+    "policy_in": _REMOVED,
+    "policy_out": _REMOVED,
 }
 
-# What an option that the configuration leaves out is set back to on an existing CT: the value
-# Proxmox assumes, or None when the option is simply removed. Left alone are what cannot change
-# after creation or says which CT is meant (hostname, ostype, architecture, unprivileged,
-# template, the volume itself, a network's name, bridge, type and MAC address).
-_RESET_SCALARS: dict[str, Any] = {
-    "description": "",
-    "tags": [],
-    "start_on_boot": False,
-    "protection": False,
-    "debug": False,
-    "console": True,
-    "console_mode": "tty",
-    "tty": 2,
-    "entrypoint": None,
-    "environment": {},
-    "hookscript": None,
-    "timezone": None,
-}
-_RESET_BLOCKS: dict[str, dict[str, Any]] = {
-    "features": {
-        "force_rw_sys": False,
-        "fuse": False,
-        "keyctl": False,
-        "mknod": False,
-        "nesting": False,
-        "mount": [],
-    },
-    "cpu": {"cores": None, "limit": 0, "units": None},
-    "memory": {"dedicated": 512, "swap": 512},
-    "startup": {"order": None, "up": None, "down": None},
-    "dns": {"domain": None, "servers": None},
-}
-_RESET_VOLUME: dict[str, Any] = {
-    "acl": None,
-    "idmap": None,
-    "mount_options": None,
-    "quota": False,
-    "replicate": True,
-    "read_only": False,
-    "shared": False,
-}
-_RESET_MOUNT_POINT = {**_RESET_VOLUME, "backup": False, "keepattrs": False}
-_RESET_NETWORK: dict[str, Any] = {
-    "firewall": False,
-    "link_down": False,
-    "host_managed": False,
-    "mtu": None,
-    "ip": None,
-    "gateway": None,
-    "ip6": None,
-    "gateway6": None,
-    "vlan_tag": None,
-    "trunks": None,
-    "rate_limit": None,
-}
-_RESET_DEVICE: dict[str, Any] = {"deny_write": False, "gid": None, "mode": None, "uid": None}
-_RESET_FIREWALL: dict[str, Any] = {
-    "enable": False,
-    "radv": False,
-    "dhcp": False,
-    "ipfilter": False,
-    "macfilter": True,
-    "ndp": True,
-    "log_level_in": "nolog",
-    "log_level_out": "nolog",
-    "policy_in": None,
-    "policy_out": None,
-}
 
-_VOLUME_FLAGS = ("acl", "quota", "replicate", "read_only", "shared", "backup", "keepattrs")
-_NETWORK_FLAGS = ("firewall", "link_down", "host_managed")
+def _defaults(options: dict[str, _Option]) -> dict[str, Any]:
+    return {key: option.default for key, option in options.items() if option.default is not MISSING}
+
+
+def _resets(options: dict[str, _Option]) -> dict[str, Any]:
+    return {
+        key: option.default if option.reset is _SAME else option.reset
+        for key, option in options.items()
+        if option.reset is not NEVER
+    }
+
+
+_SCALAR_DEFAULTS = _defaults(SCALAR_OPTIONS)
+_BLOCK_DEFAULTS = {name: _defaults(options) for name, options in {**BLOCK_OPTIONS, "rootfs": VOLUME_OPTIONS}.items()}
+_ITEM_DEFAULTS = {name: _defaults(options) for name, options in ITEM_OPTIONS.items()}
+_FIREWALL_DEFAULTS = _defaults(FIREWALL_OPTIONS)
+# What an option that the configuration leaves out is set back to on an existing CT. Left alone
+# are, besides the NEVER options, the volume itself and a network's name, bridge and MAC address.
+_RESET_SCALARS = _resets(SCALAR_OPTIONS)
+_RESET_BLOCKS = {name: _resets(options) for name, options in BLOCK_OPTIONS.items()}
+_RESET_VOLUME = _resets(VOLUME_OPTIONS)
+_RESET_MOUNT_POINT = _resets(ITEM_OPTIONS["mount_point"])
+_RESET_NETWORK = _resets(ITEM_OPTIONS["network"])
+_RESET_DEVICE = _resets(ITEM_OPTIONS["device"])
+_RESET_FIREWALL = _resets(FIREWALL_OPTIONS)
+
+# The flags of a volume as the API returns them (backup and keepattrs only exist for mount points;
+# ct_validation's _VOLUME_FLAGS are what the configuration of either may set).
+_API_VOLUME_FLAGS = ("acl", "quota", "replicate", "read_only", "shared", "backup", "keepattrs")
 _IP_KEYWORDS = frozenset({"dhcp", "manual", "auto"})
-_ALIAS_NAME = re.compile(r"(?:dc/|guest/)?[A-Za-z][A-Za-z0-9_-]+")
 _MACROS_BY_LOWERCASE = {name.lower(): name for name in MACRO_NAMES}
 _SIZE = re.compile(r"([0-9]+(?:\.[0-9]+)?)([KMGT](?:iB)?)?")
 _UNITS = (("T", 1024**4), ("G", 1024**3), ("M", 1024**2), ("K", 1024))
-MISSING: Any = object()
 
 # Options that Proxmox cannot apply to a running CT: a change takes effect after a reboot. Growing
 # a volume (``size``) is the exception and happens live. Networks, CPU, memory and the like are
@@ -289,18 +279,19 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
             devices.update({path: dict(body) for path, body in item.items()})
         out["devices"] = devices
     if "network" in config:
-        out["networks"] = {
-            label: canonical_network(body) for item in config["network"] for label, body in item.items()
-        }
+        out["networks"] = {label: canonical_network(body) for item in config["network"] for label, body in item.items()}
     if "firewall" in config:
         out["firewall"] = _canonical_firewall(config["firewall"][0])
     if "lxc" in config:
         out["lxc"] = _canonical_lxc(config["lxc"][0])
     if "bootstrap" in config:
         body = config["bootstrap"][0]
-        out["bootstrap"] = {key: list(body.get(key, [])) for key in ("initial", "booted")}
+        bootstrap: dict[str, Any] = {key: list(body.get(key, [])) for key in ("initial", "booted")}
+        if "timeout" in body:
+            bootstrap["timeout"] = body["timeout"]
         if "internet" in body:
-            out["bootstrap"]["internet"] = dict(body["internet"][0])
+            bootstrap["internet"] = dict(body["internet"][0])
+        out["bootstrap"] = bootstrap
     return out
 
 
@@ -322,8 +313,6 @@ def canonical_domains(domains: list[str] | str | None) -> list[str] | str | None
     if isinstance(domains, list) and len(domains) == 1:
         return domains[0]
     return copy.deepcopy(domains)
-
-
 
 
 def canonical_volume(body: Mapping[str, Any]) -> dict[str, Any]:
@@ -368,7 +357,7 @@ def _canonical_ip(value: str) -> str:
 
 def canonical_cidr(value: str) -> str:
     """An IP address or network as ``address/prefix`` (host bits cleaned); aliases unchanged."""
-    if _ALIAS_NAME.fullmatch(value):
+    if ALIAS_REFERENCE.fullmatch(value):
         return value
     try:
         return str(ipaddress.ip_network(value, strict=False))
@@ -378,7 +367,7 @@ def canonical_cidr(value: str) -> str:
 
 def canonical_address_spec(spec: str) -> str:
     """Normalise a rule's ``source``/``dest``: IP sets and aliases stay, addresses are compressed."""
-    if spec.startswith("+") or _ALIAS_NAME.fullmatch(spec):
+    if spec.startswith("+") or ALIAS_REFERENCE.fullmatch(spec):
         return spec
     parts = []
     for element in spec.split(","):
@@ -394,12 +383,13 @@ def canonical_address_spec(spec: str) -> str:
 def canonical_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
     """A firewall rule without what Proxmox derives or defaults (position, digest, ipversion)."""
     out: dict[str, Any] = {}
-    for raw_key, value in rule.items():
+    for raw_key, raw_value in rule.items():
         key = raw_key.replace("-", "_")
+        value = raw_value
         if key in ("pos", "digest", "ipversion"):
             continue
         if key == "enable":
-            if not _to_bool(value):
+            if not _api_bool(value):
                 out["enable"] = False
             continue
         if key == "log" and value == "nolog":
@@ -425,9 +415,7 @@ def _canonical_firewall(block: Mapping[str, Any]) -> dict[str, Any]:
         out["rules"] = [canonical_rule(rule) for rule in block["rule"]]
     if "alias" in block:
         out["aliases"] = {
-            name.lower(): _canonical_alias(name, body)
-            for item in block["alias"]
-            for name, body in item.items()
+            name.lower(): _canonical_alias(name, body) for item in block["alias"] for name, body in item.items()
         }
     if "ipset" in block:
         out["ipsets"] = {
@@ -471,7 +459,12 @@ class Slots:
     devices: dict[str, str] = field(default_factory=dict)
 
 
-def _to_bool(value: Any) -> bool:
+def _api_bool(value: Any) -> bool:
+    """A flag as the API returns it (1, "1", "on", ...); anything else is false.
+
+    Lenient on purpose, unlike ``config._parse_bool`` (which rejects what it does not know): this
+    reads what Proxmox wrote, not what a user typed.
+    """
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
@@ -482,8 +475,8 @@ def _split_list(text: str) -> list[str]:
 def parse_property_string(text: str, default_key: str | None = None) -> dict[str, str]:
     """Parse ``key=value,key=value`` (a bare first value is stored under ``default_key``)."""
     result: dict[str, str] = {}
-    for part in text.split(","):
-        part = part.strip()
+    for raw_part in text.split(","):
+        part = raw_part.strip()
         if not part:
             continue
         key, equals, value = part.partition("=")
@@ -510,9 +503,9 @@ def _volume_from_api(props: Mapping[str, str]) -> dict[str, Any]:
         out["storage"] = storage
     if "size" in props:
         out["size"] = format_size(parse_size(props["size"]))
-    for api_key, key in (("ro", "read_only"), *((k, k) for k in _VOLUME_FLAGS if k != "read_only")):
+    for api_key, key in (("ro", "read_only"), *((k, k) for k in _API_VOLUME_FLAGS if k != "read_only")):
         if api_key in props:
-            out[key] = _to_bool(props[api_key])
+            out[key] = _api_bool(props[api_key])
     if "idmap" in props:
         out["idmap"] = props["idmap"]
     if "mountoptions" in props:
@@ -528,7 +521,7 @@ def _network_from_api(text: str) -> dict[str, Any]:
             out[key] = props[api_key]
     for api_key in ("firewall", "link_down", "host-managed"):
         if api_key in props:
-            out[api_key.replace("-", "_")] = _to_bool(props[api_key])
+            out[api_key.replace("-", "_")] = _api_bool(props[api_key])
     if "hwaddr" in props:
         out["mac_address"] = props["hwaddr"].upper()
     for api_key, key in (("mtu", "mtu"), ("tag", "vlan_tag")):
@@ -548,7 +541,7 @@ def _device_from_api(text: str) -> tuple[str, dict[str, Any]]:
     props = parse_property_string(text, "path")
     body: dict[str, Any] = {}
     if "deny-write" in props:
-        body["deny_write"] = _to_bool(props["deny-write"])
+        body["deny_write"] = _api_bool(props["deny-write"])
     for key in ("gid", "uid"):
         if key in props:
             body[key] = int(props[key])
@@ -559,9 +552,7 @@ def _device_from_api(text: str) -> tuple[str, dict[str, Any]]:
 
 def _features_from_api(text: str) -> dict[str, Any]:
     props = parse_property_string(text)
-    out: dict[str, Any] = {
-        key: _to_bool(value) for key, value in props.items() if key not in ("mount",)
-    }
+    out: dict[str, Any] = {key: _api_bool(value) for key, value in props.items() if key not in ("mount",)}
     if "mount" in props:
         out["mount"] = sorted(_split_list(props["mount"]))
     return out
@@ -587,7 +578,7 @@ def config_from_api(api: Mapping[str, Any]) -> tuple[dict[str, Any], Slots]:
         ("console", "console"),
     ):
         if api_key in api:
-            out[key] = _to_bool(api[api_key])
+            out[key] = _api_bool(api[api_key])
     if "tty" in api:
         out["tty"] = int(api["tty"])
     if "description" in api:
@@ -599,16 +590,18 @@ def config_from_api(api: Mapping[str, Any]) -> tuple[dict[str, Any], Slots]:
     if "features" in api:
         out["features"] = _features_from_api(api["features"])
 
-    cpu = {key: _number(api[api_key]) for key, api_key in (("cores", "cores"), ("limit", "cpulimit"), ("units", "cpuunits")) if api_key in api}
+    cpu = {
+        key: _number(api[api_key])
+        for key, api_key in (("cores", "cores"), ("limit", "cpulimit"), ("units", "cpuunits"))
+        if api_key in api
+    }
     if cpu:
         out["cpu"] = cpu
     memory = {key: int(api[key]) for key in ("memory", "swap") if key in api}
     if memory:
         out["memory"] = {("dedicated" if key == "memory" else key): value for key, value in memory.items()}
     if "startup" in api:
-        out["startup"] = {
-            key: int(value) for key, value in parse_property_string(api["startup"], "order").items()
-        }
+        out["startup"] = {key: int(value) for key, value in parse_property_string(api["startup"], "order").items()}
 
     dns: dict[str, Any] = {}
     if "searchdomain" in api:
@@ -649,13 +642,11 @@ def firewall_from_api(
     for key in FIREWALL_OPTION_KEYS:
         if key in options:
             flag = key in ("enable", "radv", "dhcp", "ipfilter", "macfilter", "ndp")
-            out_options[key] = _to_bool(options[key]) if flag else options[key]
+            out_options[key] = _api_bool(options[key]) if flag else options[key]
     return {
         "options": out_options,
         "rules": [canonical_rule(rule) for rule in rules],
-        "aliases": {
-            alias["name"].lower(): _canonical_alias(alias["name"], alias) for alias in aliases
-        },
+        "aliases": {alias["name"].lower(): _canonical_alias(alias["name"], alias) for alias in aliases},
         "ipsets": {
             name.lower(): _canonical_ipset(name, entry.get("comment"), entries)
             for name, (entry, entries) in ipsets.items()
@@ -775,13 +766,11 @@ def complete_with_defaults(desired: Mapping[str, Any], current: Mapping[str, Any
     return out
 
 
-def diff_config(
-    desired: Mapping[str, Any], current: Mapping[str, Any], *, existing: bool
-) -> list[Change]:
+def diff_config(desired: Mapping[str, Any], current: Mapping[str, Any], *, existing: bool) -> list[Change]:
     """The changes that bring ``current`` to ``desired`` (everything is an addition if new)."""
     changes: list[Change] = []
-    cur: Mapping[str, Any] = current if existing else {}
-    use_defaults = existing
+    cur = current  # callers pass {} for a new CT
+    use_defaults = existing  # what Proxmox assumes for a missing option only applies to a CT that exists
 
     keys = SCALAR_KEYS if existing else (*CREATE_ONLY_KEYS, *SCALAR_KEYS)
     for key in keys:
@@ -854,9 +843,7 @@ def _diff_firewall(
         _diff_ipsets(changes, desired["ipsets"], current.get("ipsets", {}))
 
 
-def _diff_aliases(
-    changes: list[Change], desired: Mapping[str, Mapping[str, Any]], current: Mapping[str, Any]
-) -> None:
+def _diff_aliases(changes: list[Change], desired: Mapping[str, Mapping[str, Any]], current: Mapping[str, Any]) -> None:
     for key, alias in desired.items():
         old = current.get(key)
         path = f"firewall.alias[{alias['name']}]"
@@ -870,9 +857,7 @@ def _diff_aliases(
             changes.append(Change(f"firewall.alias[{old['name']}]", OP_REMOVE, dict(old), None))
 
 
-def _diff_ipsets(
-    changes: list[Change], desired: Mapping[str, Mapping[str, Any]], current: Mapping[str, Any]
-) -> None:
+def _diff_ipsets(changes: list[Change], desired: Mapping[str, Mapping[str, Any]], current: Mapping[str, Any]) -> None:
     for key, ipset in desired.items():
         old = current.get(key)
         path = f"firewall.ipset[{ipset['name']}]"

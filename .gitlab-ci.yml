@@ -1,6 +1,31 @@
 variables:
   UV_LINK_MODE: copy
 
+.changes: &changes
+  - if: $CI_COMMIT_TAG
+    when: always
+  - if: $CI_SERVER_HOST == "gitlab.com" && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+    when: never
+  - if: $CI_SERVER_HOST == "gitlab.com" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    when: always
+  - if: $CI_SERVER_HOST != "gitlab.com"
+    changes:
+      paths:
+        - 'configs/*'
+        - 'src/proxmox/**/*'
+        - 'tests/**/*'
+        - 'pyproject.toml'
+        - 'uv.lock'
+        - '.gitlab-ci.yml'
+
+lint:
+  stage: test
+  image: astral/uv:python3.15-alpine3.23
+  script:
+    - uv run ruff check
+    - uv run ruff format --check
+    - uv run ty check
+  rules: *changes
 
 test:
   stage: test
@@ -12,22 +37,7 @@ test:
       - coverage
     name: ${CI_PROJECT_NAME}__${CI_JOB_NAME}__coverage
   coverage: '/TOTAL.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
-  rules:
-    - if: $CI_COMMIT_TAG
-      when: always
-    - if: $CI_SERVER_HOST == "gitlab.com" && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
-      when: never
-    - if: $CI_SERVER_HOST == "gitlab.com" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      when: always
-    - if: $CI_SERVER_HOST != "gitlab.com"
-      changes:
-        paths:
-          - 'configs/*'
-          - 'src/proxmox/**/*'
-          - 'tests/**/*'
-          - 'pyproject.toml'
-          - 'uv.lock'
-          - '.gitlab-ci.yml'
+  rules: *changes
 
 # This will generate/download docs etc. in the future as well,
 # hence why we're collecting everything to deploy to pages here.

@@ -5,7 +5,6 @@ answer could not be found through the API (a missing permission, or the question
 the node, like whether a device file exists); it is reported, never silently treated as fine.
 """
 
-import re
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -13,6 +12,7 @@ from proxmoxer import ResourceException
 
 from proxmox.ct_model import touched_options
 from proxmox.ct_state import PveReader
+from proxmox.ct_validation import ALIAS_REFERENCE
 from proxmox.plan_model import (
     CHECK_FAILED,
     CHECK_OK,
@@ -21,11 +21,11 @@ from proxmox.plan_model import (
     OP_CHANGE,
     Change,
     Check,
+    Op,
+    parse_change_path,
 )
 
 _BRIDGE_TYPES = ("bridge", "OVSBridge")
-_ALIAS_NAME = re.compile(r"(?:(dc|guest)/)?([A-Za-z][A-Za-z0-9_-]+)")
-_PATH = re.compile(r"(?P<name>[a-z_]+)\[(?P<label>.+?)\](?:\.(?P<key>[a-z_0-9]+))?")
 _SHELL = "needs shell access to the node"
 
 
@@ -224,32 +224,28 @@ def _check_hookscript(volume: str, probe: Probe) -> list[Check]:
     return _guarded("hookscript", lookup)
 
 
-def _new_items(
-    changes: list[Change], name: str, items: Mapping[str, Any], create: bool
-) -> list[str]:
+def _new_items(changes: list[Change], name: str, items: Mapping[str, Any], create: bool) -> list[str]:
     """Labels of collection items that are being added (all of them for a new CT)."""
     if create:
         return list(items)
     labels = []
     for change in changes:
-        match = _PATH.fullmatch(change.path)
-        if match and match["name"] == name and match["key"] is None and change.op == OP_ADD:
-            labels.append(match["label"])
+        item = parse_change_path(change.path)
+        if item is not None and item.name == name and item.key is None and change.op == OP_ADD:
+            labels.append(item.label)
     return labels
 
 
-def _bridge_changes(
-    changes: list[Change], networks: Mapping[str, Any], create: bool
-) -> list[str]:
+def _bridge_changes(changes: list[Change], networks: Mapping[str, Any], create: bool) -> list[str]:
     if create:
         return [label for label, body in networks.items() if "bridge" in body]
     labels = []
     for change in changes:
-        match = _PATH.fullmatch(change.path)
-        if not match or match["name"] != "network" or change.op not in (OP_ADD, OP_CHANGE):
+        item = parse_change_path(change.path)
+        if item is None or item.name != "network" or change.op not in (OP_ADD, OP_CHANGE):
             continue
-        if (match["key"] is None and "bridge" in networks[match["label"]]) or match["key"] == "bridge":
-            labels.append(match["label"])
+        if (item.key is None and "bridge" in networks[item.label]) or item.key == "bridge":
+            labels.append(item.label)
     return list(dict.fromkeys(labels))
 
 
@@ -259,20 +255,18 @@ def _check_immutable(changes: list[Change]) -> list[Check]:
     for change in changes:
         if change.path == "unprivileged":
             checks.append(_failed(change.path, "cannot be changed after the CT was created"))
-        match = _PATH.fullmatch(change.path)
-        is_disk = change.path.startswith("rootfs.") or (match and match["name"] == "mount_point")
-        key = change.path.rsplit(".", 1)[-1]
-        if is_disk and key in ("storage", "volume") and change.op == OP_CHANGE:
-            checks.append(
-                _failed(
-                    change.path,
-                    "moving or replacing a volume is not part of this plan (use pct move-volume)",
-                )
-            )
-        if is_disk and key == "size" and change.note == "shrink":
-            checks.append(_failed(change.path, f"cannot shrink {change.before} to {change.after}"))
-        elif is_disk and key == "size":
-            checks.append(_ok(change.path, f"grows from {change.before} to {change.after}"))
+        item = parse_change_path(change.path)
+        is_disk = change.path.startswith("rootfs.") or (item is not None and item.name == "mount_point")
+        if not is_disk:
+            continue
+        match (change.path.rsplit(".", 1)[-1], change.op, change.note):
+            case ("storage" | "volume", Op.CHANGE, _):
+                detail = "moving or replacing a volume is not part of this plan (use pct move-volume)"
+                checks.append(_failed(change.path, detail))
+            case ("size", _, "shrink"):
+                checks.append(_failed(change.path, f"cannot shrink {change.before} to {change.after}"))
+            case ("size", _, _):
+                checks.append(_ok(change.path, f"grows from {change.before} to {change.after}"))
     return checks
 
 
@@ -281,15 +275,13 @@ def _reference(spec: str) -> tuple[str, str | None, str] | None:
     if spec.startswith("+"):
         scope, _, name = spec[1:].rpartition("/")
         return ("ipset", scope or None, name.lower())
-    match = _ALIAS_NAME.fullmatch(spec)  # IP addresses never match: they have digits or ':' first
+    match = ALIAS_REFERENCE.fullmatch(spec)
     if match:
-        return ("alias", match.group(1), match.group(2).lower())
+        return ("alias", match["scope"], match["name"].lower())
     return None
 
 
-def _check_firewall_references(
-    desired: Mapping[str, Any], current: Mapping[str, Any], probe: Probe
-) -> list[Check]:
+def _check_firewall_references(desired: Mapping[str, Any], current: Mapping[str, Any], probe: Probe) -> list[Check]:
     wanted = desired.get("firewall", {})
     have = current.get("firewall", {})
     local = {

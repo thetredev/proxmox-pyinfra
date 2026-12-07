@@ -21,7 +21,7 @@ option by option, `network "net0"` / `mount_point "/srv"` blocks are merged by l
 rules are appended. Included files may be partial and may include others. A plan made from files
 with includes also notices when an included file changes. Details in [configs/ct.hcl](configs/ct.hcl).
 
-See [configs/ct.hcl](configs/ct.hcl) for documentation of all avalable options. Read this one carefully.
+See [configs/ct.hcl](configs/ct.hcl) for documentation of all available options. Read this one carefully.
 
 See https://gitlab.com/thetre.dev/cli/proxmox/examples for more examples.
 
@@ -48,19 +48,31 @@ something was left):
 
 1. `initial`: the CT is stopped (shut down first if it runs), its volumes are mounted with
    `pct mount`, and each script runs on the PVE host in that root file system with
-   `systemd-nspawn` (not booted), as `sh -e`. The volumes are unmounted afterwards.
+   `systemd-nspawn` (not booted), as `sh -e`. The volumes are unmounted afterwards, also after a
+   failed script.
 2. The CT is started, whatever `boot` says.
 3. `booted`: `pct exec` is tried until it gets in (up to 2 minutes; the CT's address is not
    checked), then `Bootstrapping CT ... ` is printed and each script runs inside the CT as `sh -e`.
    Internet access is not checked either, unless you ask for it (see below).
 
-A failing script stops the apply with an error. The scripts run on the node over the SSH login of
-`PROXMOX_SSH_PUBKEY` (as root), and `systemd-container` has to be installed there. The block runs
-only for a CT that the apply created, never for an existing one, unless you pass `--bootstrap`.
-`--configure` follows after the bootstrap. For an unprivileged CT, `systemd-nspawn` gets the CT's
-ID range (`--private-users=100000:65536`, no ownership change). Script output is shown when a script
-ends, not while it runs. The block is not part of the CT's configuration and is never compared with
-the node.
+A failing script stops the apply with an error, and so does a script that runs longer than
+`timeout` seconds (`bootstrap { timeout = 1800 }`, the default; the script may go on running on
+the node). The scripts run on the node over the SSH login of `PROXMOX_SSH_PUBKEY` (as root), and
+`systemd-container` has to be installed there. The block runs only for a CT that the apply
+created, never for an existing one, unless you pass `--bootstrap`. `--configure` follows after the
+bootstrap.
+
+- Each script is sent to `sh` on its standard input, never as a command-line argument (which every
+  user of the node could read with `ps`). A command in a script that reads standard input gets
+  end-of-file.
+- Script output is shown line by line while the script runs.
+- For an unprivileged CT, `systemd-nspawn` gets the CT's ID range, without changing any owner:
+  `--private-users=100000:65536`, or the range of the CT's own `lxc.idmap` lines if it has them
+  (they must map users and groups from 0 to one contiguous range; anything else is refused).
+- The plan lists every script (its first line, its number of lines and its SHA-256), and the same
+  list is printed again right before the scripts run.
+
+The block is not part of the CT's configuration and is never compared with the node.
 
 ### Waiting for internet access before `booted`
 
@@ -100,7 +112,15 @@ what is never reset.
 
 The PVE API login is read from the environment or from a `.env` file in the working directory
 (the file wins): `PROXMOX_HOST`, `PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`, and
-optionally `PROXMOX_VERIFY_SSL`.
+optionally `PROXMOX_VERIFY_SSL` and `PROXMOX_CA_BUNDLE`.
+
+- `PROXMOX_HOST` and `PROXMOX_TOKEN_VALUE` must come from the same place: both from `.env`, or both
+  from the environment. Otherwise the command stops with an error, so that a `.env` file in a
+  directory you happen to be in cannot send the token of your environment to a host of its own.
+- A `.env` file that other users can read (or write) is warned about: `chmod 600 .env`.
+- The node's certificate is verified. PVE signs it with its own CA: copy the node's
+  `/etc/pve/pve-root-ca.pem` and set `PROXMOX_CA_BUNDLE` to that file. `PROXMOX_VERIFY_SSL=false`
+  turns verification off (a warning says so every time); use it only as a last resort.
 
 Two things cannot be done with an API token, so they are read and written over SSH, with
 proxmoxer's `ssh_paramiko` session:
@@ -145,16 +165,22 @@ pveum acl modify /storage/<storage name> --users 'pyinfra@pve' --tokens 'pyinfra
 pveum acl modify /sdn/zones/localnetwork --users 'pyinfra@pve' --tokens 'pyinfra@pve!proxmox-cli' --roles PVESDNUser
 ```
 
-Create a `.env` file for authentication with PVE API + SSH:
+Fetch the node's CA certificate, so the API's certificate can be verified:
+```
+scp root@my-proxmox-host:/etc/pve/pve-root-ca.pem ~/.config/proxmox/pve-root-ca.pem
+```
+
+Create a `.env` file for authentication with PVE API + SSH (readable by you only):
 ```
 cat > .env <<EOF
 PROXMOX_HOST=my-proxmox-host:8006
-PROXMOX_VERIFY_SSL=false
+PROXMOX_CA_BUNDLE=~/.config/proxmox/pve-root-ca.pem
 PROXMOX_USER=pyinfra@pve
 PROXMOX_TOKEN_NAME=proxmox-cli
 PROXMOX_TOKEN_VALUE=<API token value>
 PROXMOX_SSH_PUBKEY=~/.ssh/my-ssh-key.pub
 EOF
+chmod 600 .env
 ```
 
 Create a CT from an HCL2 config file:
@@ -288,11 +314,24 @@ proxmox ct /tmp/my-ct.hcl --apply
 
 ## CLI commands
 
+Standard output carries only a command's result: the plan, the JSON of `--json`, the version, or a
+binary plan with `--store -`. Everything else (progress, questions, warnings, script output) goes to
+standard error, so `proxmox ct x.hcl --apply > log.txt` no longer captures the progress; use `2>&1`.
+
+Every command takes `-v`/`--verbose` (also show every API call and SSH command, secrets hidden),
+`-q`/`--quiet` (only warnings and errors, and the result), `--debug` (like `-v`, and where an error
+was raised; an unexpected error shows its traceback) and `--log-file PATH` (also write everything,
+with timestamps, to that file: a record of what was done to the node).
+
+Exit status: 0 success, 1 an error (`error: ...`), 2 an internal error (a bug: `internal error: ...`;
+`--debug` shows the details), 130 interrupted (Ctrl-C; an interrupted apply says which steps ran).
+
 ```
 # Print the currently running PVE version.
 proxmox version
 
-# Parse and validate `<config file>` and print it as JSON. Does not talk to PVE.
+# Parse and validate `<config file>` and print it as JSON. Does not talk to PVE. The root password
+# is shown as (sensitive), unless you add --show-sensitive.
 proxmox ct <config file> --json
 
 # Answer yes when asked whether an existing CT with the same hostname is the one meant (needed when there is no terminal). Set `vmid` in the config file to name the CT explicitly.
@@ -304,8 +343,11 @@ proxmox ct <config file>
 # Same as above but store a plan file to disk instead of printing it. A plan that cannot be applied (a failed check) is printed instead and not stored.
 proxmox ct <config file> --store <output plan file>
 
-# Apply a stored plan. Like `git push`, it does nothing if the node changed since the plan was made. Waits for Proxmox tasks, stops at the first failing step and then checks that the CT matches the configuration
+# Apply a stored plan. Like `git push`, it does nothing if the node changed since the plan was made. Waits for Proxmox tasks, stops at the first failing step and then checks that the CT matches the configuration. The plan must be signed with this machine's plan key (see "Plan files" below).
 proxmox ct --apply <plan file>
+
+# Apply a stored plan that is not signed with this machine's plan key (one stored on another machine). Only for plan files you trust.
+proxmox ct --apply <plan file> --trust-plan
 
 # Apply even though the node changed: the stored configuration is planned again against the node as it is now and that plan is applied (like `git push -f`). Never creates a CT over an ID that is already in use.
 proxmox ct --apply <plan file> --force
@@ -317,7 +359,7 @@ proxmox ct --apply <plan file> --force
 # destroyed, so the data is gone. Like the web UI's dialog you must type the CT's ID to confirm
 # (`--yes` skips that and the "is this the CT you mean?" question). `--prune` also purges the CT from
 # job configurations (backup, replication, HA) and destroys the unreferenced disks it owns.
-$ proxmox ct destroy <config file> [--prune] [--yes]
+proxmox ct destroy <config file> [--prune] [--yes]
 
 # Power commands for the CT with the given ID. Each waits until the CT is in the state asked for, and
 # succeeds without doing anything if it already is. `shutdown` is clean (the CT's init shuts down),
@@ -327,10 +369,10 @@ proxmox ct shutdown <id>
 proxmox ct stop <id>
 proxmox ct restart <id>
 
-# Plan and apply in one go, nothing written to disk (like `--store -` piped into `--apply -`). Shows the plan, then applies it; a plan with a failed check is not applied. `-` is standard output (the binary plan; all messages go to standard error) / standard input. E.g. `proxmox ct app.hcl --store - \| proxmox ct --apply -`.
-proxmox ct <config file> --store - \| proxmox ct --apply -
+# Store the plan to standard output and apply it from standard input (`-`). The plan is binary; all messages go to standard error.
+proxmox ct <config file> --store - | proxmox ct --apply -
 
-# Same as the `--store - \| --apply -` combo above.
+# Plan and apply in one go, nothing written to disk, like the `--store - | --apply -` combo above. Shows the plan, then applies it; a plan with a failed check is not applied.
 proxmox ct <config file> --apply
 
 # After the apply, boot the CT whatever `boot` in the config file says. Works with a stored plan too.
@@ -359,6 +401,25 @@ proxmox ct <config file> --apply --configure <infra dir>
 proxmox ct configure [--id <id> | --hostname <name>] [--via auto|ssh|pct] [--address <host>] [--ssh-user <user>] [--ssh-port <port>] [--wait-timeout <seconds>] <infra dir> [-- <pyinfra args>]
 ```
 
+## Plan files
+
+A stored plan (`--store`) is executable data: applying it changes the node and can run the bootstrap
+scripts as root on it. So:
+
+- A plan file is signed (HMAC-SHA256) with this machine's plan key, `~/.config/proxmox/plan.key`
+  (`$XDG_CONFIG_HOME/proxmox/plan.key`). The key is made on the first `--store`: 32 random bytes,
+  readable by you only; nothing to type. `--apply <plan file>` refuses a plan that was changed
+  after it was stored or that was signed with another key. To apply a plan on another machine (or
+  in CI), copy the key there with mode 600, or pass `--trust-plan` for a file you trust.
+- Signed or not, a loaded plan is checked: its stored configuration must be valid and must be what
+  its desired state was made from (that is what `--force` plans again from, and where the bootstrap
+  scripts come from), and every step must be an API call this tool makes, on this CT, with
+  parameters it sets. At apply time the plan's node must be a node of the cluster.
+- A plan file is at most 64 MiB, and it is written readable by you only. It contains the root
+  password if the configuration sets `password`; `password_env` and `password_file` (see
+  `configs/ct.hcl`) keep the password out of the plan: it is read when the plan is applied.
+- The plan shows the bootstrap scripts it would run (first line, size and SHA-256 of each).
+
 ## Configuring the inside of a CT with pyinfra
 
 `proxmox ct <file>` manages the CT itself through the PVE API. `proxmox ct configure` manages what
@@ -385,7 +446,9 @@ proxmox ct configure --id 100 ~/myinfras/infra -- --dry   # a pyinfra flag, pass
 ```
 
 **Security:** `deploy.py` and `inventories/host.py` are arbitrary Python scripts that run on your machine (that is what pyinfra does; the inventory is also read once by an isolated `python -I` process to count its hosts). Only point `configure` at directories you trust. The PVE API credentials
-(`PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`) are removed from pyinfra's environment.
+(`PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`, `PROXMOX_CA_BUNDLE`, and any variable
+named `PROXMOX_TOKEN*` or `*_TOKEN_VALUE`) are removed from pyinfra's environment; other variables
+stay, so a deploy can read its own.
 
 ### Which CT, and waiting for it
 
@@ -418,8 +481,9 @@ seconds (default 300; `0` looks once). Reading the CT's interfaces needs the `VM
     (default `22`). Authentication is pyinfra's default SSH behaviour (SSH agent, default keys,
     `~/.ssh/config`); the CT must run an SSH server that accepts your key.
   - `pct`: the host `@pve_lxc/<node>/<vmid>`. pyinfra logs in to the **PVE node** over SSH and
-    runs every command with `pct exec <vmid> -- sh -c '...'`; files go through a temporary file on
-    the node and `pct push` / `pct pull`. No SSH server and no network are needed in the CT.
+    runs every command with `pct exec <vmid> -- sh -c '...'`; files go through a private temporary
+    directory on the node (`mktemp -d`, removed afterwards) and `pct push` / `pct pull`. No SSH
+    server and no network are needed in the CT.
   - `auto` (default): `ssh` to the first address of the CT on which an SSH server answers the SSH
     port (it must send its `SSH-` banner within 5 seconds; nothing is sent and no login is tried).
     Every address of every interface with one is tried in turn (`eth0` first, IPv4 before IPv6),

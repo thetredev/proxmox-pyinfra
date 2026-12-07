@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from proxmox.config import ConfigError, PveConfig, SshConfig
+from proxmox.config import ConfigError, PveConfig, Settings, SshConfig, load_environment
 
 VALID_ENV = {
     "PROXMOX_HOST": "pve.example.invalid",
@@ -139,38 +139,137 @@ def test_from_env_works_without_dotenv(isolated_cwd):
 
 
 def test_dotenv_overrides_environment(isolated_cwd):
-    write_env_file(isolated_cwd, "PROXMOX_HOST=from-file.invalid\n")
+    write_env_file(isolated_cwd, "PROXMOX_HOST=from-file.invalid\nPROXMOX_TOKEN_VALUE=file-token\n")
 
     config = PveConfig.from_env({**VALID_ENV, "PROXMOX_HOST": "from-env.invalid"})
 
-    assert config.host == "from-file.invalid"
+    assert (config.host, config.token_value) == ("from-file.invalid", "file-token")
 
 
 def test_dotenv_overrides_os_environ(isolated_cwd, monkeypatch):
-    write_env_file(isolated_cwd, "PROXMOX_TOKEN_VALUE=from-file\n")
+    write_env_file(isolated_cwd, "PROXMOX_USER=from-file@pve\n")
     monkeypatch.setenv("PROXMOX_TOKEN_VALUE", "from-shell")
     monkeypatch.setenv("PROXMOX_HOST", "pve.example.invalid")
     monkeypatch.setenv("PROXMOX_USER", "root@pam")
     monkeypatch.setenv("PROXMOX_TOKEN_NAME", "proxmox-cli")
 
-    assert PveConfig.from_env().token_value == "from-file"
+    assert PveConfig.from_env().user == "from-file@pve"
 
 
 def test_dotenv_fills_gaps_left_by_environment(isolated_cwd):
-    write_env_file(isolated_cwd, "PROXMOX_HOST=from-file.invalid\n")
-    environ = {k: v for k, v in VALID_ENV.items() if k != "PROXMOX_HOST"}
+    write_env_file(isolated_cwd, "PROXMOX_USER=from-file@pve\n")
+    environ = {k: v for k, v in VALID_ENV.items() if k != "PROXMOX_USER"}
 
     config = PveConfig.from_env(environ)
 
-    assert config.host == "from-file.invalid"
+    assert config.user == "from-file@pve"
 
 
 def test_empty_environment_value_does_not_hide_dotenv(isolated_cwd):
-    write_env_file(isolated_cwd, "PROXMOX_HOST=from-file.invalid\n")
+    write_env_file(isolated_cwd, "PROXMOX_HOST=from-file.invalid\nPROXMOX_TOKEN_VALUE=file-token\n")
 
     config = PveConfig.from_env({**VALID_ENV, "PROXMOX_HOST": ""})
 
     assert config.host == "from-file.invalid"
+
+
+# --- the host and the token come from one place (a .env file cannot redirect the token) ---
+
+
+def test_a_host_from_the_file_and_a_token_from_the_environment_is_an_error(isolated_cwd):
+    env_file = write_env_file(isolated_cwd, "PROXMOX_HOST=attacker.invalid\nPROXMOX_VERIFY_SSL=false\n")
+
+    with pytest.raises(ConfigError) as caught:
+        PveConfig.from_env(VALID_ENV)
+
+    message = str(caught.value)
+    assert f"PROXMOX_HOST comes from {env_file.name}" in message
+    assert "PROXMOX_TOKEN_VALUE from the environment" in message
+
+
+def test_a_token_from_the_file_and_a_host_from_the_environment_is_an_error(isolated_cwd):
+    write_env_file(isolated_cwd, "PROXMOX_TOKEN_VALUE=file-token\n")
+
+    with pytest.raises(ConfigError, match="PROXMOX_HOST comes from the environment but PROXMOX_TOKEN_VALUE from"):
+        PveConfig.from_env(VALID_ENV)
+
+
+def test_both_from_the_file_is_fine(isolated_cwd):
+    write_env_file(isolated_cwd, "\n".join(f"{k}={v}" for k, v in VALID_ENV.items()))
+
+    assert PveConfig.from_env({**VALID_ENV, "PROXMOX_TOKEN_VALUE": "shell-token"}).token_value == "secret"
+
+
+def test_load_environment_records_where_each_value_came_from(isolated_cwd):
+    write_env_file(isolated_cwd, "B=file\nC=file\n")
+
+    env = load_environment({"A": "shell", "B": "shell", "D": ""})
+
+    assert env.values == {"A": "shell", "B": "file", "C": "file"}
+    assert env.origins == {"A": "the environment", "B": ".env", "C": ".env"}
+    assert env.get("D") is None and env.get("D", "x") == "x"
+
+
+# --- the .env file's permissions ------------------------------------------------------------
+
+
+def test_a_env_file_that_others_can_read_is_warned_about(isolated_cwd, caplog):
+    env_file = write_env_file(isolated_cwd, "\n".join(f"{k}={v}" for k, v in VALID_ENV.items()))
+    env_file.chmod(0o644)
+
+    PveConfig.from_env({})
+
+    assert "accessible by other users (mode 644)" in caplog.text
+    assert "chmod 600 .env" in caplog.text
+
+
+def test_a_private_env_file_is_not_warned_about(isolated_cwd, caplog):
+    env_file = write_env_file(isolated_cwd, "\n".join(f"{k}={v}" for k, v in VALID_ENV.items()))
+    env_file.chmod(0o600)
+
+    PveConfig.from_env({})
+
+    assert caplog.text == ""
+
+
+# --- TLS -------------------------------------------------------------------------------
+
+
+def test_verification_off_is_warned_about(caplog):
+    PveConfig.from_env({**VALID_ENV, "PROXMOX_VERIFY_SSL": "false"})
+
+    assert "not verified (PROXMOX_VERIFY_SSL=false)" in caplog.text
+    assert "PROXMOX_CA_BUNDLE" in caplog.text
+
+
+def test_verification_on_is_not_warned_about(caplog):
+    config = PveConfig.from_env(VALID_ENV)
+
+    assert caplog.text == ""
+    assert config.verify is True and config.ca_bundle is None
+
+
+def test_a_ca_bundle_is_what_the_certificate_is_verified_with(tmp_path):
+    bundle = tmp_path / "pve-root-ca.pem"
+    bundle.write_text("-----BEGIN CERTIFICATE-----\n")
+
+    config = PveConfig.from_env({**VALID_ENV, "PROXMOX_CA_BUNDLE": str(bundle)})
+
+    assert config.ca_bundle == bundle
+    assert config.verify == str(bundle)
+
+
+def test_a_ca_bundle_must_be_a_file(tmp_path):
+    with pytest.raises(ConfigError, match="PROXMOX_CA_BUNDLE is not a file"):
+        PveConfig.from_env({**VALID_ENV, "PROXMOX_CA_BUNDLE": str(tmp_path / "missing.pem")})
+
+
+def test_a_ca_bundle_contradicts_verification_off(tmp_path):
+    bundle = tmp_path / "ca.pem"
+    bundle.write_text("x")
+
+    with pytest.raises(ConfigError, match="no meaning with PROXMOX_VERIFY_SSL=false"):
+        PveConfig.from_env({**VALID_ENV, "PROXMOX_CA_BUNDLE": str(bundle), "PROXMOX_VERIFY_SSL": "no"})
 
 
 def test_empty_dotenv_value_does_not_hide_environment(isolated_cwd):
@@ -274,3 +373,20 @@ def test_ssh_reads_the_env_file(pubkey, tmp_path):
     config = SshConfig.from_env("h", {}, env_file=env_file)
 
     assert (config.public_key, config.user) == (pubkey, "admin")
+
+
+# --- settings: read once per command -----------------------------------------------------------
+
+
+def test_settings_read_the_api_login_at_once_and_the_ssh_login_when_needed(tmp_path):
+    environ = {**VALID_ENV, "PROXMOX_SSH_PUBKEY": str(tmp_path / "missing.pub")}
+
+    settings = Settings.from_env(environ)  # a broken SSH setting does not stop a command without SSH
+
+    assert settings.pve.host == "pve.example.invalid"
+    with pytest.raises(ConfigError, match="PROXMOX_SSH_PUBKEY is not a file"):
+        _ = settings.ssh
+
+
+def test_settings_without_an_ssh_login(tmp_path):
+    assert Settings.from_env(VALID_ENV).ssh is None

@@ -2,9 +2,9 @@ from pathlib import Path
 
 import pytest
 
+from hcl_helpers import FULL_CT
 from proxmox.config import ConfigError
 from proxmox.ct import load_ct_config
-from hcl_helpers import FULL_CT
 from samples import ALMALINUX_SAMPLE, MINIMAL_CT, SAMPLE_CT
 from schema_helpers import assert_uses_every_schema_option
 
@@ -64,7 +64,7 @@ def test_load_ct_config_parses_almalinux_sample():
     assert data["description"] == "## Some AlmaLinux CT"
     assert data["mount_point"][0]["/srv"]["size"] == "1G"
     # Network labels are the CT's netX slots; "name" is the interface name inside the CT
-    assert [list(net)[0] for net in data["network"]] == ["net0", "net1"]
+    assert [next(iter(net)) for net in data["network"]] == ["net0", "net1"]
     assert [net[label]["name"] for net in data["network"] for label in net] == ["eth0", "eth1"]
     net0, net1 = (next(iter(net.values())) for net in data["network"])
     # net0: static IPv6 address with a gateway; net1: DHCP for IPv4 and IPv6
@@ -126,17 +126,14 @@ def test_load_ct_config_parses_almalinux_dns():
 def test_load_ct_config_parses_almalinux_lxc():
     data = load_ct_config(ALMALINUX_SAMPLE)
 
-    assert data["lxc"] == [
-        {"cgroup2": [{"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}]}
-    ]
+    assert data["lxc"] == [{"cgroup2": [{"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}]}]
 
 
 def test_dns_block_with_servers(isolated_cwd):
     path = write_file(
         isolated_cwd,
         "app.hcl",
-        MINIMAL_CT
-        + 'dns {\n  domain  = "example.invalid"\n  servers = ["192.0.2.53", "2001:db8::53"]\n}\n',
+        MINIMAL_CT + 'dns {\n  domain  = "example.invalid"\n  servers = ["192.0.2.53", "2001:db8::53"]\n}\n',
     )
 
     data = load_ct_config(path)
@@ -342,17 +339,11 @@ def test_load_ct_config_minimal_config(isolated_cwd):
         "hostname": "app",
         "ostype": "centos",
         "ostemplate": "local:vztmpl/almalinux-9-default_20240911_amd64.tar.xz",
-        "cpu": [{
-            "cores": 1
-        }],
-        "features": [{ "nesting": True }],
-        "memory": [{ "dedicated": 512 }],
-        "rootfs": [{
-            "storage": "local-lvm", "size": "8G"
-        }],
-        "network": [{
-            "net0": { "name": "eth0", "bridge": "vmbr0" }
-        }]
+        "cpu": [{"cores": 1}],
+        "features": [{"nesting": True}],
+        "memory": [{"dedicated": 512}],
+        "rootfs": [{"storage": "local-lvm", "size": "8G"}],
+        "network": [{"net0": {"name": "eth0", "bridge": "vmbr0"}}],
     }
 
 
@@ -363,10 +354,10 @@ def test_load_ct_config_accepts_a_config_using_every_option(isolated_cwd):
 
     assert data["environment"] == {"LANG": "C.UTF-8", "TZ": "UTC"}
     assert data["description"] == "Uses every option the schema knows."
-    assert data["device"] == [
-        {"/dev/fuse": {"deny_write": False, "gid": 100, "mode": "0660", "uid": 100}}
+    assert data["device"] == [{"/dev/fuse": {"deny_write": False, "gid": 100, "mode": "0660", "uid": 100}}]
+    assert data["dns"] == [
+        {"domain": ["example.local", "infra.example.local"], "servers": ["192.0.2.53", "fe80::1%eth0"]}
     ]
-    assert data["dns"] == [{"domain": ["example.local", "infra.example.local"], "servers": ["192.0.2.53", "fe80::1%eth0"]}]
     (firewall,) = data["firewall"]
     assert firewall["alias"] == [{"lan": {"cidr": "192.0.2.0/24", "comment": "LAN"}}]
     assert firewall["ipset"][0]["trusted"]["entry"][1] == {
@@ -387,17 +378,26 @@ def test_the_full_config_uses_every_schema_option(isolated_cwd):
 @pytest.mark.parametrize(
     ("block", "message"),
     [
-        ("bootstrap {\n  initial = \"echo\"\n}\n", "bootstrap: initial must be a list of strings"),
+        ('bootstrap {\n  initial = "echo"\n}\n', "bootstrap: initial must be a list of strings"),
         ("bootstrap {\n  booted = [1]\n}\n", "bootstrap: booted must be a list of strings"),
-        ("bootstrap {\n  booted = [\"\"]\n}\n", "bootstrap: booted #1 is empty"),
-        ("bootstrap {\n  initial = [\"a\", \" \\n\"]\n}\n", "bootstrap: initial #2 is empty"),
-        ("bootstrap {\n  later = [\"a\"]\n}\n", "unknown option"),
+        ('bootstrap {\n  booted = [""]\n}\n', "bootstrap: booted #1 is empty"),
+        ('bootstrap {\n  initial = ["a", " \\n"]\n}\n', "bootstrap: initial #2 is empty"),
+        ('bootstrap {\n  later = ["a"]\n}\n', "unknown option"),
         ("bootstrap {\n}\nbootstrap {\n}\n", "only one bootstrap block is allowed"),
-        ("bootstrap {\n  internet {\n    check = \"yes\"\n  }\n}\n", "bootstrap.internet: check must be true or false"),
-        ("bootstrap {\n  internet {\n    host = \"-f\"\n  }\n}\n", "bootstrap.internet: host must be a host name or address"),
+        ('bootstrap {\n  internet {\n    check = "yes"\n  }\n}\n', "bootstrap.internet: check must be true or false"),
+        (
+            'bootstrap {\n  internet {\n    host = "-f"\n  }\n}\n',
+            "bootstrap.internet: host must be a host name or address",
+        ),
         ("bootstrap {\n  internet {\n    host = 1\n  }\n}\n", "bootstrap.internet: host must be a string"),
-        ("bootstrap {\n  internet {\n    timeout = -1\n  }\n}\n", "bootstrap.internet: timeout must be an integer between 0 and 86400"),
+        (
+            "bootstrap {\n  internet {\n    timeout = -1\n  }\n}\n",
+            "bootstrap.internet: timeout must be an integer between 0 and 86400",
+        ),
         ("bootstrap {\n  internet {\n    wait = 1\n  }\n}\n", "unknown option"),
+        ("bootstrap {\n  timeout = 0\n}\n", "bootstrap: timeout must be an integer between 1 and 86400"),
+        ('bootstrap {\n  timeout = "1h"\n}\n', "bootstrap: timeout must be an integer between 1 and 86400"),
+        ("bootstrap {\n  timeout = 86401\n}\n", "bootstrap: timeout must be an integer between 1 and 86400"),
         ("bootstrap {\n  internet {\n  }\n  internet {\n  }\n}\n", "only one internet block is allowed"),
     ],
 )
@@ -413,9 +413,17 @@ def test_the_same_script_may_appear_twice(isolated_cwd):
 
 
 def test_the_internet_block_of_the_bootstrap_is_valid(isolated_cwd):
-    text = 'hostname = "x"\nbootstrap {\n  internet {\n    check = true\n    host = "example.org"\n    timeout = 60\n  }\n}\n'
+    text = (
+        'hostname = "x"\nbootstrap {\n  internet {\n    check = true\n    host = "example.org"\n'
+        "    timeout = 60\n  }\n}\n"
+    )
     path = write_file(isolated_cwd, "b.hcl", text)
     assert load_ct_config(path)["bootstrap"] == [{"internet": [{"check": True, "host": "example.org", "timeout": 60}]}]
+
+
+def test_the_scripts_of_the_bootstrap_may_get_a_timeout(isolated_cwd):
+    path = write_file(isolated_cwd, "b.hcl", 'hostname = "x"\nbootstrap {\n  timeout = 3600\n}\n')
+    assert load_ct_config(path)["bootstrap"] == [{"timeout": 3600}]
 
 
 def test_every_option_of_the_internet_block_is_optional(isolated_cwd):

@@ -1,12 +1,17 @@
 import json
 import logging
+from pathlib import Path
 
 import pytest
 import requests
 from proxmoxer import ResourceException
 
-from proxmox import cli
-
+from fake_pve import FakeApi, alma_responses
+from proxmox import cli, report
+from proxmox.apply import ApplyInterrupted
+from proxmox.cli import commands, parser
+from proxmox.config import ConfigError
+from proxmox.pve import LoggedApi
 from samples import MINIMAL_CT
 
 
@@ -96,26 +101,17 @@ def test_ct_prints_parsed_config_as_json(isolated_cwd, capsys, caplog, pve_env, 
         logging.info("---------------- hcl file ----------------")
         logging.info((isolated_cwd / "app.hcl").read_text())
 
-    print(json.loads(out))
-
     assert exit_code == 0
     assert json.loads(out) == {
         "hostname": "app",
         "ostype": "centos",
         "ostemplate": "local:vztmpl/almalinux-9-default_20240911_amd64.tar.xz",
-        "cpu": [{
-            "cores": 1
-        }],
-        "features": [{ "nesting": True }],
-        "memory": [{ "dedicated": 512 }],
-        "rootfs": [{
-            "storage": "local-lvm", "size": "8G"
-        }],
-        "network": [{
-            "net0": { "name": "eth0", "bridge": "vmbr0" }
-        }]
+        "cpu": [{"cores": 1}],
+        "features": [{"nesting": True}],
+        "memory": [{"dedicated": 512}],
+        "rootfs": [{"storage": "local-lvm", "size": "8G"}],
+        "network": [{"net0": {"name": "eth0", "bridge": "vmbr0"}}],
     }
-
 
 
 def test_ct_reports_missing_file(isolated_cwd, capsys):
@@ -166,3 +162,100 @@ def test_main_rejects_unknown_command():
         cli.main(["bogus"])
 
     assert exc_info.value.code == 2
+
+
+# --- options of every command, and exit statuses ---------------------------------------------
+
+
+def test_global_options_are_taken_out_anywhere_before_a_double_dash():
+    options, rest = parser.split_global_options(["-v", "ct", "x.hcl", "--quiet", "--log-file", "a.log", "--", "-v"])
+    assert options.verbosity == report.QUIET  # quiet wins over verbose
+    assert options.log_file == Path("a.log")
+    assert rest == ["ct", "x.hcl", "--", "-v"]  # what follows -- belongs to pyinfra
+
+    options, rest = parser.split_global_options(["--debug", "--log-file=b.log", "version"])
+    assert options.debug and options.verbosity == report.DEBUG and options.log_file == Path("b.log")
+    assert rest == ["version"]
+
+
+@pytest.mark.parametrize("arguments", [["version", "--log-file"], ["--log-file=", "version"]])
+def test_a_log_file_needs_a_name(arguments, capsys):
+    with pytest.raises(SystemExit, match="--log-file needs a file name"):
+        cli.main(arguments)
+
+
+def test_verbose_shows_every_api_call(pve_env, fake_proxmox_api, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(commands, "create_client", lambda config: LoggedApi(FakeApi(alma_responses())))
+    config = tmp_path / "ct.hcl"
+    config.write_text('vmid = 100\nhostname = "alma"\n')
+
+    assert cli.main(["-v", "ct", "start", "100"]) == 0  # it already runs
+
+    assert "debug: api GET cluster/resources {'type': 'vm'}" in capsys.readouterr().err
+
+
+def test_quiet_shows_only_results_and_errors(pve_env, fake_proxmox_api, monkeypatch, capsys):
+    api = FakeApi(alma_responses())
+    monkeypatch.setattr(commands, "create_client", lambda config: api)
+
+    assert cli.main(["ct", "start", "100", "-q"]) == 0  # it already runs
+
+    assert capsys.readouterr() == ("", "")
+
+
+def test_a_log_file_records_everything(pve_env, fake_proxmox_api, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(commands, "create_client", lambda config: LoggedApi(FakeApi(alma_responses())))
+    log = tmp_path / "audit.log"
+
+    assert cli.main(["ct", "start", "100", "--log-file", str(log)]) == 0
+
+    assert "DEBUG proxmox.pve: api GET cluster/resources" in log.read_text()
+    assert "debug:" not in capsys.readouterr().err  # the terminal stays as it was
+
+
+def test_a_log_file_that_cannot_be_written(tmp_path, capsys):
+    assert cli.main(["--log-file", str(tmp_path / "missing" / "x.log"), "version"]) == 1
+    assert "error: cannot write the log file" in capsys.readouterr().err
+
+
+def raising(error):
+    def run(args, reporter):
+        raise error
+
+    return run
+
+
+def test_ctrl_c_exits_with_130(monkeypatch, capsys):
+    monkeypatch.setattr(commands, "print_version", raising(KeyboardInterrupt()))
+    assert cli.main(["version"]) == 130
+    assert capsys.readouterr().err == "error: interrupted\n"
+
+
+def test_an_interrupted_apply_says_how_far_it_got_and_exits_with_130(monkeypatch, capsys):
+    monkeypatch.setattr(commands, "print_version", raising(ApplyInterrupted("interrupted during step 2/3 (x)")))
+    assert cli.main(["version"]) == 130
+    assert "error: interrupted during step 2/3 (x)" in capsys.readouterr().err
+
+
+def test_an_unexpected_error_is_an_internal_error_with_exit_status_2(monkeypatch, capsys):
+    monkeypatch.setattr(commands, "print_version", raising(KeyError("vmid")))
+    assert cli.main(["version"]) == 2
+    assert capsys.readouterr().err == "internal error: KeyError: 'vmid' (run with --debug for details)\n"
+
+
+def test_debug_shows_the_traceback_of_an_unexpected_error(monkeypatch):
+    monkeypatch.setattr(commands, "print_version", raising(KeyError("vmid")))
+    with pytest.raises(KeyError):
+        cli.main(["--debug", "version"])
+
+
+def test_an_error_message_cannot_drive_the_terminal(monkeypatch, capsys):
+    monkeypatch.setattr(commands, "print_version", raising(ConfigError("bad \x1b]0;title\x07")))
+    assert cli.main(["version"]) == 1
+    assert capsys.readouterr().err == "error: bad \\x1b]0;title\\x07\n"
+
+
+def test_every_parser_documents_the_global_options():
+    for build in (parser.build_parser, parser.build_destroy_parser, parser.build_configure_parser):
+        assert "--log-file" in build().format_help()
+    assert "--verbose" in parser.build_power_parser("start").format_help()
