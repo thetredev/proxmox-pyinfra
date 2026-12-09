@@ -8,6 +8,7 @@ from plan_samples import build, drifted_responses, new_ct_responses
 from proxmox.plan_model import (
     ACTION_UPDATE,
     CHECK_FAILED,
+    CHECK_HINT,
     CHECK_OK,
     CHECK_UNCHECKED,
     OP_ADD,
@@ -17,7 +18,7 @@ from proxmox.plan_model import (
     Check,
     Plan,
 )
-from proxmox.plan_render import format_value, headline, render_plan, shown, summary
+from proxmox.plan_render import format_value, headline, render_checks, render_plan, shown, summary
 
 
 @pytest.mark.parametrize(
@@ -337,6 +338,14 @@ def test_checks_are_green_when_ok_red_when_failed_and_yellow_when_unchecked():
     assert "\n  \033[32m[ok] network[net0].bridge: bridge 'vmbr0' exists\033[0m\n" in text
     assert "\n  \033[31m[FAILED] ostemplate: not found\033[0m\n" in text
     assert "\n  \033[33m[unchecked] device[/dev/net/tun]: cannot be checked on a new CT\033[0m\n" in text
+
+
+def test_a_hint_is_light_blue_and_is_not_a_failure():
+    plan, _ = build(alma_responses())
+    plan.checks = [Check("kvm", CHECK_HINT, "not usable")]
+
+    assert "\n  \033[94m[hint] kvm: not usable\033[0m\n" in render_plan(plan, color=True)
+    assert render_checks([Check("kvm", CHECK_HINT, "not usable")]) == "  [hint] kvm: not usable"
 
 
 def test_checks_have_no_color_by_default():

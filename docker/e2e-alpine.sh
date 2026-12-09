@@ -1,0 +1,30 @@
+#!/bin/sh
+
+set -xeu
+
+root_dir=$(git rev-parse --show-toplevel)
+
+docker build -t proxmox-cli-e2e ${root_dir}/docker
+
+get_env_value () {
+    local env_var=${1}
+    grep -v '^#' ${root_dir}/.env | grep "^${1}=" | cut -d= -f2-
+}
+
+# /dev/null over /src/.env below: the tool lets a .env win over the -e values, and its key path does not exist here
+docker run --rm \
+  --device /dev/kvm \
+  --group-add keep-groups \
+  -e UV_LINK_MODE=copy \
+  -e UV_PROJECT_ENVIRONMENT=/opt/venv \
+  -e PROXMOX_E2E_TOKEN_VALUE=$(get_env_value 'PROXMOX_E2E_TOKEN_VALUE') \
+  -e PROXMOX_E2E_SSH_PRIVKEY_BASE64=$(get_env_value 'PROXMOX_E2E_SSH_PRIVKEY_BASE64') \
+  -e PROXMOX_E2E_IMAGE=$(get_env_value 'PROXMOX_E2E_IMAGE') \
+  -e PROXMOX_E2E_USER=$(get_env_value 'PROXMOX_E2E_USER') \
+  -e PROXMOX_E2E_TOKEN_NAME=$(get_env_value 'PROXMOX_E2E_TOKEN_NAME') \
+  -e PROXMOX_E2E_TEMPLATE=$(get_env_value 'PROXMOX_E2E_TEMPLATE') \
+  -e PROXMOX_E2E_STORAGE=$(get_env_value 'PROXMOX_E2E_STORAGE') \
+  -v $(pwd):/src \
+  -v /dev/null:/src/.env:ro \
+  -v /var/lib/pve-lab:/var/lib/pve-lab:ro \
+  -it proxmox-cli-e2e

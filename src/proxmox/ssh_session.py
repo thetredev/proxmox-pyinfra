@@ -5,11 +5,13 @@ A separate module so that paramiko is only imported when a command actually runs
 """
 
 import base64
+import hashlib
+import os
 import shlex
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Never
 
 import paramiko
 from proxmoxer.backends.ssh_paramiko import SshParamikoSession
@@ -25,29 +27,68 @@ def _real_sleep(seconds: float) -> None:
     time.sleep(seconds)  # looked up when called: the test suite replaces time.sleep
 
 
-class PublicKeySession(SshParamikoSession):
-    """proxmoxer's paramiko session, logging in with the agent key that matches a public key."""
+class _RefuseUnknownHost(paramiko.RejectPolicy):
+    """``RejectPolicy`` that says what is wrong (paramiko's own message is only "not found in known_hosts")."""
 
-    def __init__(self, host: str, user: str, public_key: Path, port: int, timeout: int):
+    def missing_host_key(self, client: paramiko.SSHClient, hostname: str, key: paramiko.PKey) -> Never:
+        raise ShellError(
+            f"the host key of {hostname} is not in ~/.ssh/known_hosts: unknown hosts are refused "
+            "(log in once with ssh, or add the key with ssh-keyscan)"
+        )
+
+
+class PublicKeySession(SshParamikoSession):
+    """proxmoxer's paramiko session, logging in with the agent key that matches a public key.
+
+    ``accept_unknown_host_keys`` (``proxmox check --prepare-e2e`` only: the lab VM has a new host key on every
+    boot): the host key is not checked against known_hosts. Nothing is saved either; the login is still by key.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        user: str,
+        public_key: Path,
+        port: int,
+        timeout: int,
+        *,
+        accept_unknown_host_keys: bool = False,
+    ):
         self.public_key_file = public_key
+        self.accept_unknown_host_keys = accept_unknown_host_keys
         super().__init__(host, user, port=port, timeout=timeout)  # connects
 
     def _connect(self) -> paramiko.SSHClient:
         client = paramiko.SSHClient()
-        client.load_system_host_keys()
-        client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        if self.accept_unknown_host_keys:
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # noqa: S507 - the lab only, in memory
+        else:
+            client.load_system_host_keys()
+            client.set_missing_host_key_policy(_RefuseUnknownHost())
         agent = paramiko.Agent()
         try:
-            # The key signs the login through the agent, so the agent stays open until connected.
-            client.connect(
-                self.host,
-                username=self.user,
-                pkey=self._agent_key(agent),
-                allow_agent=False,
-                look_for_keys=False,
-                timeout=self.timeout,
-                port=self.port,
-            )
+            key = self._agent_key(agent)
+            try:
+                # The key signs the login through the agent, so the agent stays open until connected.
+                client.connect(
+                    self.host,
+                    username=self.user,
+                    pkey=key,
+                    allow_agent=False,
+                    look_for_keys=False,
+                    timeout=self.timeout,
+                    port=self.port,
+                )
+            except paramiko.BadAuthenticationType as exc:  # the host key was accepted before this
+                offered = ", ".join(exc.allowed_types) or "nothing"
+                raise ShellError(
+                    f"{self.host} does not allow a login with a key as {self.user}: it offers {offered}"
+                ) from exc
+            except paramiko.AuthenticationException as exc:
+                raise ShellError(
+                    f"{self.host} rejected the SSH key {fingerprint(key)} ({self.public_key_file}) "
+                    f"for {self.user}: {exc}"
+                ) from exc
         finally:
             agent.close()
         return client
@@ -149,6 +190,11 @@ def _short(command: list[str]) -> str:
     return f"`{text}`" if len(text) <= 80 else f"`{text[:77]}...`"
 
 
+def fingerprint(key: paramiko.PKey) -> str:
+    """The key's SHA-256 fingerprint as ``ssh-add -l`` and ``ssh-keygen -l`` print it."""
+    return "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode("ascii").rstrip("=")
+
+
 def find_agent_key(agent: paramiko.Agent, public_key_file: Path) -> paramiko.AgentKey:
     """The agent's private key that belongs to the public key file; ShellError if there is none."""
     try:
@@ -165,13 +211,40 @@ def find_agent_key(agent: paramiko.Agent, public_key_file: Path) -> paramiko.Age
 
 
 def agent_has_key(public_key_file: Path) -> None:
-    """Return if the SSH agent holds the private key of the public key file; else raise ShellError."""
+    """Return if the SSH agent holds the private key of the public key file and signs correctly with it.
+
+    The login is a signature by the agent, so the agent is asked for one over random data, which is verified
+    with the public key. Otherwise ShellError.
+    """
     agent = paramiko.Agent()
     try:
-        find_agent_key(agent, public_key_file)
+        key = find_agent_key(agent, public_key_file)
+        _check_signature(key, public_key_file)
     finally:
         agent.close()
 
 
-def connect_with_public_key(config: SshConfig) -> PublicKeySession:
-    return PublicKeySession(config.host, config.user, config.public_key, config.port, CONNECT_TIMEOUT)
+def _check_signature(key: paramiko.AgentKey, public_key_file: Path) -> None:
+    data = os.urandom(32)
+    try:
+        signature = key.sign_ssh_data(data, "rsa-sha2-256" if key.get_name() == "ssh-rsa" else None)
+    except paramiko.SSHException as exc:
+        raise ShellError(f"the SSH agent would not sign with the key {fingerprint(key)}: {exc}") from exc
+    raw: Any = signature  # the agent's reply: bytes (paramiko's stub says Message)
+    public = paramiko.PKey.from_type_string(key.get_name(), key.asbytes())
+    if not public.verify_ssh_sig(data, paramiko.Message(raw)):
+        raise ShellError(
+            f"the SSH agent signed with the key {fingerprint(key)}, but the signature does not verify with "
+            f"{public_key_file}: a login with it would be rejected"
+        )
+
+
+def connect_with_public_key(config: SshConfig, *, accept_unknown_host_keys: bool = False) -> PublicKeySession:
+    return PublicKeySession(
+        config.host,
+        config.user,
+        config.public_key,
+        config.port,
+        CONNECT_TIMEOUT,
+        accept_unknown_host_keys=accept_unknown_host_keys,
+    )

@@ -1,6 +1,6 @@
 """pytest plugin: the end-to-end tests (``tests/e2e/``), a developer-only option.
 
-``pytest --end-to-end`` boots the Proxmox lab VM (see ``e2e_lab``) once, runs the tests of ``tests/e2e/`` against
+``pytest --end-to-end`` boots the Proxmox lab VM (see ``proxmox.lab``) once, runs the tests of ``tests/e2e/`` against
 it as the last tests of the run, and shuts the VM down. Without the option they are skipped and the VM never
 starts. They call ``proxmox.cli.main`` in this process, so they are part of the coverage results.
 
@@ -12,10 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from e2e_lab import LabConfig, e2e_environment, prerequisites
+from e2e_lab import ENV_FILE
+from proxmox.lab import LabConfig, e2e_environment, prerequisites
 
 OPTION = "--end-to-end"
 ONLY_OPTION = "--end-to-end-only"
+SOFTWARE_OPTION = "--software"
 E2E_DIR = Path(__file__).parent / "e2e"
 MARKER = "end_to_end"
 END_TO_END_COVERAGE = 80  # the coverage gate of a run with --end-to-end-only (the whole suite: 98, see pyproject)
@@ -24,6 +26,15 @@ END_TO_END_COVERAGE = 80  # the coverage gate of a run with --end-to-end-only (t
 def enabled(config: pytest.Config) -> bool:
     """Whether the end-to-end tests run (``--end-to-end`` or ``--end-to-end-only``)."""
     return bool(config.getoption("end_to_end") or config.getoption("end_to_end_only"))
+
+
+def software(config: pytest.Config) -> bool:
+    """Whether the lab runs without KVM (``--software``: QEMU's TCG accelerator)."""
+    return bool(config.getoption("software"))
+
+
+def lab_config(config: pytest.Config) -> LabConfig:
+    return LabConfig.from_env(e2e_environment(ENV_FILE), software=software(config))
 
 
 def only(config: pytest.Config) -> bool:
@@ -44,6 +55,17 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         ),
     )
     group.addoption(
+        SOFTWARE_OPTION,
+        action="store_true",
+        default=False,
+        dest="software",
+        help=(
+            "run the end-to-end lab without KVM (-accel tcg -cpu max): the guest is emulated, so it is much slower "
+            f"and the boot and shutdown timeouts are longer. Only matters when the end-to-end tests run ({OPTION} "
+            f"or {ONLY_OPTION}); on its own it does nothing"
+        ),
+    )
+    group.addoption(
         ONLY_OPTION,
         action="store_true",
         default=False,
@@ -58,7 +80,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", f"{MARKER}: runs against the Proxmox lab VM (only with {OPTION})")
     if enabled(config):
-        problems = prerequisites(LabConfig.from_env(e2e_environment()))
+        problems = prerequisites(lab_config(config))
         if problems:
             option = ONLY_OPTION if only(config) else OPTION
             raise pytest.UsageError(f"{option}: " + "; ".join(problems))

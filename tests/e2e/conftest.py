@@ -8,16 +8,22 @@ from pathlib import Path
 import pytest
 
 from e2e_cts import Cts, LabApi
-from e2e_lab import ENV_FILE, HOST, LabConfig, LabVm, e2e_environment, unclean_shutdown_message
+from e2e_lab import ENV_FILE
 from proxmox.config import Environment, Settings
+from proxmox.lab import (
+    ENV_SSH_PUBKEY,
+    ENV_STORAGE,
+    ENV_TEMPLATE,
+    ENV_TOKEN_NAME,
+    ENV_TOKEN_VALUE,
+    ENV_USER,
+    HOST,
+    LabConfig,
+    LabVm,
+    e2e_environment,
+    unclean_shutdown_message,
+)
 from proxmox.pve import create_client
-
-ENV_TOKEN_VALUE = "PROXMOX_E2E_TOKEN_VALUE"
-ENV_TOKEN_NAME = "PROXMOX_E2E_TOKEN_NAME"
-ENV_USER = "PROXMOX_E2E_USER"
-ENV_SSH_PUBKEY = "PROXMOX_E2E_SSH_PUBKEY"
-ENV_TEMPLATE = "PROXMOX_E2E_TEMPLATE"  # a vztmpl volume on the lab, like local:vztmpl/almalinux-9-....tar.xz
-ENV_STORAGE = "PROXMOX_E2E_STORAGE"  # a storage for the root disks that can snapshot (ZFS, LVM-thin, ...)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,13 +46,13 @@ def report(request: pytest.FixtureRequest, text: str) -> None:
 @pytest.fixture(scope="session")
 def e2e_env() -> Environment:
     """The ``PROXMOX_E2E_*`` settings: the environment, and the repository's ``.env`` over it."""
-    return e2e_environment()
+    return e2e_environment(ENV_FILE)
 
 
 @pytest.fixture(scope="session")
 def lab(request: pytest.FixtureRequest, e2e_env: Environment) -> Iterator[Lab]:
     """Boot the lab VM, wait for it, and shut it down cleanly when the run ends."""
-    config = LabConfig.from_env(e2e_env)
+    config = LabConfig.from_env(e2e_env, software=bool(request.config.getoption("software")))
     vm = LabVm(config)
     try:
         vm.start()

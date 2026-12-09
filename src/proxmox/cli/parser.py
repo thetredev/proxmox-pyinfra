@@ -756,12 +756,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     version.set_defaults(run="version")
 
-    _leaf(
+    check = _leaf(
         subparsers,
         "check",
         "check",
         "Check that the setup works: the .env file / environment, the PVE API, the SSH agent and the SSH login "
-        "to the node (a quick `echo`), and the tools the node and this machine need. Changes nothing.",
+        "to the node (a quick `echo`), and the tools the node and this machine need. Changes nothing. "
+        "--prepare-e2e checks the lab VM of the end-to-end tests instead.",
+    )
+    check.add_argument(
+        "--prepare-e2e",
+        action="store_true",
+        help="boot the lab VM of the end-to-end tests (QEMU, snapshot=on: the image is never written), check the "
+        "setup against it with the PROXMOX_E2E_* settings instead of PROXMOX_*, and shut the VM down cleanly. "
+        "Needs QEMU, KVM (unless --software) and the lab image (PROXMOX_E2E_IMAGE)",
+    )
+    check.add_argument(
+        "--software",
+        action="store_true",
+        help="with --prepare-e2e: run the lab VM without KVM (-accel tcg -cpu max): the guest is emulated, so it is "
+        "much slower and the boot and shutdown timeouts are longer. Same as `pytest --software`; alone it does nothing",
     )
     docs = _leaf(
         subparsers,

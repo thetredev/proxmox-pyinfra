@@ -51,11 +51,12 @@ def no_real_sleep(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureReques
 def reset_logging():
     """``cli.main`` sets up the ``proxmox`` logger; give every test a fresh one (caplog sees it)."""
     yield
-    logger = logging.getLogger("proxmox")
-    for handler in list(logger.handlers):
-        logger.removeHandler(handler)
-    logger.setLevel(logging.NOTSET)
-    logger.propagate = True
+    for name in ("proxmox", "paramiko"):
+        logger = logging.getLogger(name)
+        for handler in list(logger.handlers):
+            logger.removeHandler(handler)
+        logger.setLevel(logging.NOTSET)
+        logger.propagate = True
 
 
 @pytest.fixture(autouse=True)

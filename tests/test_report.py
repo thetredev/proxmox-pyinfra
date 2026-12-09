@@ -100,6 +100,30 @@ def test_verbose_logging_shows_debug_detail(monkeypatch):
     assert handler.stream is stream
 
 
+def test_verbose_logging_includes_the_ssh_library_and_normal_logging_does_not(monkeypatch):
+    stream = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stream)
+    paramiko_log = logging.getLogger("paramiko.transport")
+
+    configure_logging(report.VERBOSE)
+    paramiko_log.debug("Auth rejected: pubkey")
+    configure_logging(report.NORMAL)  # set up again: the library goes back to its defaults
+    paramiko_log.debug("not shown")
+
+    assert stream.getvalue() == "debug: Auth rejected: pubkey\n"
+    assert logging.getLogger("paramiko").handlers == [] and logging.getLogger("paramiko").propagate is True
+
+
+def test_a_log_file_also_gets_the_ssh_library_log(tmp_path):
+    log_file = tmp_path / "proxmox.log"
+
+    configure_logging(report.NORMAL, log_file)
+    logging.getLogger("paramiko.transport").debug("userauth is OK")
+    configure_logging(report.NORMAL)  # closes the file
+
+    assert "userauth is OK" in log_file.read_text(encoding="utf-8")
+
+
 def test_the_default_sleeps_look_time_sleep_up_when_they_run(no_real_sleep):
     from proxmox import ssh_session, tasks
 

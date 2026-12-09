@@ -250,7 +250,7 @@ the progress; use `2>&1`.
 | Option | Short | |
 | --- | --- | --- |
 | `--help` | `-h` | show the help of the command (every command and subcommand has it) |
-| `--verbose` | `-v` | also show every API call and SSH command (secrets hidden) |
+| `--verbose` | `-v` | also show every API call and SSH command (secrets hidden), and the SSH library's log of how a login went |
 | `--quiet` | `-q` | only warnings and errors, and the result |
 | `--debug` | | like `-v`, and where an error was raised; an unexpected error shows its traceback |
 | `--log-file PATH` | | also write everything, with timestamps, to that file: a record of what was done to the node |
@@ -275,6 +275,11 @@ proxmox pve version
 # Check the setup (.env / environment, PVE API, SSH agent, SSH login). Changes nothing.
 proxmox check
 
+# The same against the developer's lab VM (the end-to-end tests' VM; needs QEMU and KVM).
+proxmox check --prepare-e2e
+# ... without KVM, emulated and much slower (same as `pytest --software`).
+proxmox check --prepare-e2e --software
+
 # Show the manual page (`man` is the same command).
 proxmox doc
 proxmox man
@@ -285,18 +290,29 @@ proxmox man
 ```
   [ok] environment: API login root@pam!proxmox-cli for pve.example.invalid
   [ok] pve api: Proxmox VE 9.0.1, node(s): pve
-  [ok] ssh agent: holds the key of /home/me/.ssh/id_ed25519.pub
+  [ok] ssh agent: holds the key of /home/me/.ssh/id_ed25519.pub and signs with it
   [ok] ssh login: root@pve.example.invalid:22 answered "hello from proxmox-cli"
   [ok] lxc: raw LXC options are written over SSH as root@pve.example.invalid
   [ok] node: pct: found; needed by bootstrap and `ct configure --via pct`
   [unchecked] node: systemd-nspawn: not found on the node; needed by `chroot` bootstrap scripts (package systemd-container)
+  [hint] kvm: /dev/kvm is not usable (no KVM on this machine, or no permission to use it): QEMU runs without acceleration, which is much slower
 ```
 
 Every step runs, whatever failed before (only a step that needs a failed one is `unchecked`). The
 failed ones are listed again at the end, and the exit status is 0 if none failed, else 1.
 
 `unchecked` means a step could not be tried (no `PROXMOX_SSH_PUBKEY`, no SSH agent) or is optional.
+`hint` (light blue) is a remark, not an error: the KVM step reports `hint` when `/dev/kvm` cannot be used, and the exit status stays 0.
 Only the PVE API is read and only `echo`, `id` and `command -v` run on the node.
+
+`proxmox check --prepare-e2e` checks the lab VM of the end-to-end tests instead of the node in `.env`. It boots the VM
+with QEMU (`snapshot=on`, so the image is never written), waits until its API and SSH answer, runs the checks with the
+`PROXMOX_E2E_*` settings (`PROXMOX_E2E_TOKEN_VALUE` is required; `PROXMOX_E2E_IMAGE` names the image, default
+`/var/lib/pve-lab/pve.qcow2`), and shuts the VM down cleanly afterwards. It needs `qemu-system-x86_64` and `/dev/kvm`.
+The lab's SSH host key is not checked: it changes on every boot, so the check neither reads nor saves `known_hosts`
+for that login. Without KVM the VM cannot be started, unless `--software` runs it emulated (`-accel tcg -cpu max`, with
+the longer timeouts of `pytest --software`); `--software` alone does nothing. If the VM does not power off, the command
+prints how to kill it and exits with 1.
 
 ### Manual page
 

@@ -1,7 +1,8 @@
 """``proxmox check``: does the setup (``.env`` / environment, the PVE API, the SSH login) work?
 
 Every step is one ``Check`` (the type the plan uses for its checks): ``ok``, ``failed`` or
-``unchecked`` (could not be tried: an earlier step failed, or the SSH login is not configured).
+``unchecked`` (could not be tried: an earlier step failed, or the SSH login is not configured), or
+``hint`` (a remark that is not an error: no KVM, so QEMU runs emulated).
 Nothing on the node is changed: the API is only read, and over SSH only ``echo``, ``id`` and
 ``command -v`` run.
 """
@@ -14,7 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from proxmox.config import ConfigError, Settings
-from proxmox.plan_model import CHECK_FAILED, CHECK_OK, CHECK_UNCHECKED, Check
+from proxmox.lab import KVM
+from proxmox.plan_model import CHECK_FAILED, CHECK_HINT, CHECK_OK, CHECK_UNCHECKED, Check
 from proxmox.pve import Api, get_version
 from proxmox.report import sanitize
 from proxmox.ssh import Shell, ShellError
@@ -38,6 +40,8 @@ def check_setup(
     environ: Mapping[str, str] | None = None,
     which: Callable[[str], str | None] = shutil.which,
     module_exists: Callable[[str], bool] = lambda name: importlib.util.find_spec(name) is not None,
+    kvm: Path = KVM,
+    kvm_usable: Callable[[Path], bool] | None = None,
 ) -> list[Check]:
     """Run every check; later steps are ``unchecked`` if what they need failed. Never raises for a bad setup."""
     checks: list[Check] = []
@@ -60,7 +64,24 @@ def check_setup(
             "`proxmox doc` cannot show the manual",
         )
     )
+    checks.append(_kvm((kvm_usable or _kvm_usable)(kvm), kvm))
     return checks
+
+
+def _kvm_usable(path: Path) -> bool:
+    return os.access(path, os.R_OK | os.W_OK)
+
+
+def _kvm(usable: bool, kvm: Path) -> Check:
+    """KVM is an acceleration, not a requirement: without it QEMU runs emulated (a hint, never a failure)."""
+    if usable:
+        return Check("kvm", CHECK_OK, f"{kvm} is usable: QEMU runs accelerated")
+    return Check(
+        "kvm",
+        CHECK_HINT,
+        f"{kvm} is not usable (no KVM on this machine, or no permission to use it): QEMU runs without "
+        "acceleration, which is much slower",
+    )
 
 
 def _tool(name: str, found: bool, why: str, missing: str) -> Check:
@@ -108,7 +129,7 @@ def _check_ssh(
         agent_probe(ssh.public_key)
     except ShellError as exc:
         return [Check("ssh agent", CHECK_FAILED, str(exc)), _skipped()]
-    checks = [Check("ssh agent", CHECK_OK, f"holds the key of {ssh.public_key}")]
+    checks = [Check("ssh agent", CHECK_OK, f"holds the key of {ssh.public_key} and signs with it")]
 
     shell = create_shell(ssh)
     if shell is None:  # not possible with an SSH login, but a shell factory may say so
@@ -117,7 +138,7 @@ def _check_ssh(
     try:
         stdout, stderr, status = shell.run(["echo", GREETING], timeout=30)
     except ShellError as exc:
-        checks.append(Check("ssh login", CHECK_FAILED, f"{exc} (is the host key of {ssh.host} in ~/.ssh/known_hosts?)"))
+        checks.append(Check("ssh login", CHECK_FAILED, str(exc)))
         return checks
     if status != 0 or stdout.strip() != GREETING:
         reason = stderr.strip() or stdout.strip() or f"exit status {status}"

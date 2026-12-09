@@ -6,10 +6,11 @@ import pytest
 from proxmoxer import ResourceException
 
 from fake_pve import FakeShell
-from proxmox import selfcheck
+from proxmox import lab, selfcheck
 from proxmox.cli import commands
-from proxmox.config import Settings
-from proxmox.plan_model import CHECK_FAILED, CHECK_OK, CHECK_UNCHECKED
+from proxmox.config import PveConfig, Settings
+from proxmox.lab import LabConfig, LabError, e2e_environment
+from proxmox.plan_model import CHECK_FAILED, CHECK_HINT, CHECK_OK, CHECK_UNCHECKED
 from proxmox.selfcheck import GREETING, check_setup
 from proxmox.ssh import ShellError
 
@@ -138,10 +139,13 @@ def test_an_agent_without_the_key_skips_the_login(pubkey):
     assert status(checks, "ssh login") == CHECK_UNCHECKED
 
 
-def test_a_refused_login_mentions_known_hosts(pubkey):
-    checks = run(settings=settings_from(PROXMOX_SSH_PUBKEY=str(pubkey)), node=Node(error=ShellError("refused")))
+def test_a_refused_login_reports_the_reason_of_the_shell(pubkey):
+    checks = run(
+        settings=settings_from(PROXMOX_SSH_PUBKEY=str(pubkey)),
+        node=Node(error=ShellError("the host key of pve is not in ~/.ssh/known_hosts")),
+    )
     (login,) = [c for c in checks if c.subject == "ssh login"]
-    assert login.status == CHECK_FAILED and "known_hosts" in login.detail
+    assert login.status == CHECK_FAILED and login.detail == "the host key of pve is not in ~/.ssh/known_hosts"
 
 
 @pytest.mark.parametrize("echo", [("other\n", "", 0), ("", "boom\n", 255), ("", "", 3)])
@@ -214,3 +218,217 @@ def test_the_check_command_fails_when_a_check_fails(pve_env, monkeypatch, capsys
     assert "[ok] environment" in captured.out  # every check runs
     summary = captured.err.split("1 check(s) failed:")[1]
     assert "[FAILED] pve api" in summary and "[ok]" not in summary
+
+
+# --- `proxmox check --prepare-e2e` -----------------------------------------------------------
+
+E2E = {"PROXMOX_E2E_TOKEN_VALUE": "00000000-0000-0000-0000-000000000000"}
+
+
+class FakeLab:
+    """Stands in for ``proxmox.lab.LabVm``: boots nothing, records the calls, and answers as configured."""
+
+    def __init__(self, *, wait_error: Exception | None = None, clean: bool = True) -> None:
+        self.config = LabConfig(image=Path("/lab/pve.qcow2"))
+        self.wait_error = wait_error
+        self.clean = clean
+        self.calls: list[str] = []
+        self.pid = 4242
+
+    def start(self) -> None:
+        self.calls.append("start")
+
+    def wait_until_listening(self) -> None:
+        self.calls.append("wait")
+        if self.wait_error is not None:
+            raise self.wait_error
+
+    def shutdown(self) -> bool:
+        self.calls.append("shutdown")
+        return self.clean
+
+
+@pytest.fixture
+def lab_vm(monkeypatch):
+    """Use a FakeLab for the command, with the e2e settings given (no QEMU, no ``.env`` of the developer)."""
+    made = FakeLab()
+    monkeypatch.setattr(commands, "LabVm", lambda config: made)
+    monkeypatch.setattr(commands, "prerequisites", lambda config, **options: [])
+    monkeypatch.setattr(commands, "e2e_environment", lambda: e2e_environment(None, E2E))
+    return made
+
+
+def test_check_prepare_e2e_checks_the_lab_with_the_e2e_settings_and_shuts_it_down(lab_vm, monkeypatch, capsys):
+    from proxmox import cli
+
+    seen: list[PveConfig] = []
+
+    def client(config):
+        seen.append(config)
+        return Client()
+
+    monkeypatch.setattr(commands, "create_client", client)
+    monkeypatch.setattr(commands, "create_shell", lambda config, **options: Node())
+
+    assert cli.main(["check", "--prepare-e2e"]) == 0
+
+    assert lab_vm.calls == ["start", "wait", "shutdown"]
+    config = seen[0]
+    assert config.host == "127.0.0.1:8006" and config.verify_ssl is False and config.user == "root@pam"
+    captured = capsys.readouterr()
+    assert "starting the lab VM from /lab/pve.qcow2" in captured.err
+    assert "[ok] pve api" in captured.out
+
+
+def test_check_prepare_e2e_fails_when_a_check_fails_and_still_shuts_the_lab_down(lab_vm, monkeypatch, capsys):
+    from proxmox import cli
+
+    monkeypatch.setattr(commands, "create_client", lambda config: Client(error=ResourceException(500, "x", "y")))
+    monkeypatch.setattr(commands, "create_shell", lambda config, **options: Node())
+
+    assert cli.main(["check", "--prepare-e2e"]) == 1
+    assert lab_vm.calls == ["start", "wait", "shutdown"]
+    assert "1 check(s) failed" in capsys.readouterr().err
+
+
+def test_check_prepare_e2e_reports_a_lab_that_would_not_shut_down_cleanly(lab_vm, monkeypatch, capsys):
+    from proxmox import cli
+
+    lab_vm.clean = False
+    monkeypatch.setattr(commands, "create_client", lambda config: Client())
+    monkeypatch.setattr(commands, "create_shell", lambda config, **options: Node())
+
+    assert cli.main(["check", "--prepare-e2e"]) == 1
+    err = capsys.readouterr().err
+    assert "Couldn't cleanly shutdown the Proxmox end-to-end testing VM." in err
+    assert "kill -9 4242" in err
+
+
+def test_check_prepare_e2e_stops_when_the_lab_does_not_answer_and_still_shuts_it_down(monkeypatch, capsys):
+    from proxmox import cli
+
+    made = FakeLab(wait_error=LabError("timeout after 180 s waiting for SSH"))
+    monkeypatch.setattr(commands, "LabVm", lambda config: made)
+    monkeypatch.setattr(commands, "prerequisites", lambda config, **options: [])
+    monkeypatch.setattr(commands, "e2e_environment", lambda: e2e_environment(None, E2E))
+
+    assert cli.main(["check", "--prepare-e2e"]) == 1
+    assert made.calls == ["start", "wait", "shutdown"]
+    assert "error: timeout after 180 s waiting for SSH" in capsys.readouterr().err
+
+
+def test_check_prepare_e2e_needs_qemu_and_the_image_before_it_starts_anything(monkeypatch, capsys):
+    from proxmox import cli
+
+    made = FakeLab()
+    monkeypatch.setattr(commands, "LabVm", lambda config: made)
+    monkeypatch.setattr(commands, "prerequisites", lambda config, **options: ["qemu-system-x86_64 is not installed"])
+    monkeypatch.setattr(commands, "e2e_environment", lambda: e2e_environment(None, E2E))
+
+    assert cli.main(["check", "--prepare-e2e"]) == 1
+    assert made.calls == []
+    assert "qemu-system-x86_64 is not installed" in capsys.readouterr().err
+
+
+def test_check_prepare_e2e_needs_the_lab_token_before_it_starts_anything(monkeypatch, capsys):
+    from proxmox import cli
+
+    made = FakeLab()
+    monkeypatch.setattr(commands, "LabVm", lambda config: made)
+    monkeypatch.setattr(commands, "prerequisites", lambda config, **options: [])
+    monkeypatch.setattr(commands, "e2e_environment", lambda: e2e_environment(None, {}))
+
+    assert cli.main(["check", "--prepare-e2e"]) == 1
+    assert made.calls == []
+    assert "PROXMOX_E2E_TOKEN_VALUE" in capsys.readouterr().err
+
+
+def test_check_prepare_e2e_is_a_long_option_only():
+    from proxmox.cli.parser import build_parser
+
+    assert build_parser().parse_args(["check", "--prepare-e2e"]).prepare_e2e is True
+    assert build_parser().parse_args(["check"]).prepare_e2e is False
+    assert build_parser().parse_args(["check"]).software is False
+    assert build_parser().parse_args(["check", "--prepare-e2e", "--software"]).software is True
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["check", "-p"])  # no shorthand
+
+
+# --- KVM: a hint, never an error ------------------------------------------------------------
+
+
+def test_kvm_is_ok_when_usable_and_a_hint_when_not(tmp_path):
+    kvm = tmp_path / "kvm"
+    usable = check_setup(settings_from(), lambda c: Client(), lambda s: Node(), kvm=kvm, kvm_usable=lambda p: True)
+    missing = check_setup(settings_from(), lambda c: Client(), lambda s: Node(), kvm=kvm, kvm_usable=lambda p: False)
+
+    assert status(usable, "kvm") == CHECK_OK
+    assert status(missing, "kvm") == CHECK_HINT
+    assert "QEMU runs without acceleration" in next(c.detail for c in missing if c.subject == "kvm")
+
+
+def test_the_default_kvm_probe_asks_the_device(tmp_path):
+    device = tmp_path / "kvm"
+    device.touch()
+    assert selfcheck._kvm_usable(device) is True  # the test process may open a plain file
+    assert selfcheck._kvm_usable(tmp_path / "missing") is False
+
+
+def test_a_missing_kvm_is_a_hint_and_the_command_still_succeeds(pve_env, monkeypatch, capsys):
+    from proxmox import cli
+
+    monkeypatch.setattr(commands, "create_client", lambda config: Client())
+    monkeypatch.setattr(commands, "create_shell", lambda config, **options: Node())
+    monkeypatch.setattr(selfcheck, "_kvm_usable", lambda path: False)
+
+    assert cli.main(["check"]) == 0
+    assert "[hint] kvm:" in capsys.readouterr().out
+
+
+def test_kvm_is_checked_with_the_lab_too(monkeypatch, capsys):
+    from proxmox import cli
+
+    made = FakeLab()
+    monkeypatch.setattr(commands, "LabVm", lambda config: made)
+    monkeypatch.setattr(commands, "prerequisites", lambda config, **options: [])
+    monkeypatch.setattr(commands, "e2e_environment", lambda: e2e_environment(None, E2E))
+    monkeypatch.setattr(commands, "create_client", lambda config: Client())
+    monkeypatch.setattr(commands, "create_shell", lambda config, **options: Node())
+    monkeypatch.setattr(selfcheck, "_kvm_usable", lambda path: False)
+
+    assert cli.main(["check", "--prepare-e2e"]) == 0
+    assert made.calls == ["start", "wait", "shutdown"]
+    assert "[hint] kvm:" in capsys.readouterr().out
+
+
+def test_software_on_its_own_is_accepted_and_checks_nothing(pve_env, monkeypatch, capsys):
+    from proxmox import cli
+
+    monkeypatch.setattr(commands, "create_client", lambda config: Client())
+    monkeypatch.setattr(commands, "create_shell", lambda config, **options: Node())
+    monkeypatch.setattr(commands, "LabVm", lambda config: pytest.fail("no lab without --prepare-e2e"))
+
+    assert cli.main(["check", "--software"]) == 0
+    assert "[ok] pve api" in capsys.readouterr().out
+
+
+def test_prepare_e2e_with_software_runs_the_lab_without_kvm(monkeypatch, capsys):
+    from proxmox import cli
+
+    made = FakeLab()
+    seen: list[LabConfig] = []
+
+    def prerequisites(config, **options):
+        seen.append(config)
+        return []
+
+    monkeypatch.setattr(commands, "LabVm", lambda config: made)
+    monkeypatch.setattr(commands, "prerequisites", prerequisites)
+    monkeypatch.setattr(commands, "e2e_environment", lambda: e2e_environment(None, E2E))
+    monkeypatch.setattr(commands, "create_client", lambda config: Client())
+    monkeypatch.setattr(commands, "create_shell", lambda config, **options: Node())
+
+    assert cli.main(["check", "--prepare-e2e", "--software"]) == 0
+    assert seen[0].software is True
+    assert seen[0].boot_timeout == lab.SOFTWARE_BOOT_TIMEOUT
+    assert made.calls == ["start", "wait", "shutdown"]

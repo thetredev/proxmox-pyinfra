@@ -25,6 +25,7 @@ Progress = Callable[[str], None]
 Output = Callable[[str], None]  # one line of a command's output
 
 LOGGER_NAME = "proxmox"
+SSH_LOGGER_NAME = "paramiko"  # its debug log shows how a login went (-v / --log-file): keys tried, methods offered
 
 # How much is shown: QUIET (warnings and errors), NORMAL (progress too) or VERBOSE (debug detail:
 # every API call and SSH command). DEBUG is VERBOSE plus where an error was raised.
@@ -155,6 +156,9 @@ def configure_logging(verbosity: int, log_file: Path | None = None) -> logging.L
     done to the node). Calling it again replaces the earlier setup (``main`` can run several times
     in a process).
     """
+    ssh_logger = logging.getLogger(SSH_LOGGER_NAME)
+    for handler in list(ssh_logger.handlers):  # the same handlers as below: closed there
+        ssh_logger.removeHandler(handler)
     logger = logging.getLogger(LOGGER_NAME)
     for handler in list(logger.handlers):
         logger.removeHandler(handler)
@@ -168,6 +172,15 @@ def configure_logging(verbosity: int, log_file: Path | None = None) -> logging.L
         file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         file_handler.setLevel(logging.DEBUG)
         logger.addHandler(file_handler)
-    logger.setLevel(logging.DEBUG if verbosity >= VERBOSE or log_file is not None else logging.WARNING)
+    debug = verbosity >= VERBOSE or log_file is not None
+    logger.setLevel(logging.DEBUG if debug else logging.WARNING)
     logger.propagate = False
+    if debug:  # paramiko's own log of the login and the channels goes where ours goes
+        for handler in logger.handlers:
+            ssh_logger.addHandler(handler)
+        ssh_logger.setLevel(logging.DEBUG)
+        ssh_logger.propagate = False
+    else:
+        ssh_logger.setLevel(logging.NOTSET)
+        ssh_logger.propagate = True
     return logger

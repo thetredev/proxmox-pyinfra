@@ -40,10 +40,16 @@ proxmox version
 Print the version of this tool, as pyproject.toml says.
 .SS "proxmox check"
 .nf
-proxmox check
+proxmox check [OPTIONS]
 .fi
 .PP
-Check that the setup works: the .env file / environment, the PVE API, the SSH agent and the SSH login to the node (a quick `echo`), and the tools the node and this machine need. Changes nothing.
+Check that the setup works: the .env file / environment, the PVE API, the SSH agent and the SSH login to the node (a quick `echo`), and the tools the node and this machine need. Changes nothing. \-\-prepare\-e2e checks the lab VM of the end\-to\-end tests instead.
+.TP
+\fB\-\-prepare\-e2e\fR
+boot the lab VM of the end\-to\-end tests (QEMU, snapshot=on: the image is never written), check the setup against it with the PROXMOX_E2E_* settings instead of PROXMOX_*, and shut the VM down cleanly. Needs QEMU, KVM (unless \-\-software) and the lab image (PROXMOX_E2E_IMAGE)
+.TP
+\fB\-\-software\fR
+with \-\-prepare\-e2e: run the lab VM without KVM (\-accel tcg \-cpu max): the guest is emulated, so it is much slower and the boot and shutdown timeouts are longer. Same as `pytest \-\-software`; alone it does nothing
 .SS "proxmox doc"
 .nf
 proxmox doc

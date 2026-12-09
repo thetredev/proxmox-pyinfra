@@ -33,6 +33,7 @@ class CheckStatus(StrEnum):
     OK = "ok"
     FAILED = "failed"  # blocks the apply
     UNCHECKED = "unchecked"  # could not be verified: always reported, never treated as fine
+    HINT = "hint"  # not an error and not a block: a remark for the user (`proxmox check`, e.g. no KVM)
 
 
 class Method(StrEnum):
@@ -53,6 +54,7 @@ class Method(StrEnum):
 ACTION_CREATE, ACTION_UPDATE, ACTION_NONE = Action.CREATE, Action.UPDATE, Action.NONE
 OP_ADD, OP_CHANGE, OP_REMOVE = Op.ADD, Op.CHANGE, Op.REMOVE
 CHECK_OK, CHECK_FAILED, CHECK_UNCHECKED = CheckStatus.OK, CheckStatus.FAILED, CheckStatus.UNCHECKED
+CHECK_HINT = CheckStatus.HINT
 METHOD_SSH, METHOD_DESTROY = Method.SSH, Method.DESTROY
 
 # Placeholder for a container ID that is only known when the plan is applied (a new CT).
@@ -79,7 +81,7 @@ class Check:
     """The result of checking one option against the node."""
 
     subject: str  # the option checked, e.g. "ostemplate" or "network[net0].bridge"
-    status: str  # CHECK_OK, CHECK_FAILED or CHECK_UNCHECKED
+    status: str  # CHECK_OK, CHECK_FAILED, CHECK_UNCHECKED or CHECK_HINT
     detail: str
 
 

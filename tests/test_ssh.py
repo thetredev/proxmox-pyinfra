@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import paramiko
 import pytest
 
-from proxmox import ssh
+from proxmox import ssh, ssh_session
 from proxmox.config import Settings, SshConfig
 from proxmox.plan_model import CHECK_FAILED, CHECK_OK
 from proxmox.ssh import NodeShell, ShellError
@@ -623,15 +623,110 @@ def test_connect_with_public_key_uses_the_login(fake_paramiko, ssh_config):
 def test_the_agent_is_closed_after_the_login_even_if_it_fails(fake_paramiko, pubkey):
     fake_paramiko.connect_error = paramiko.AuthenticationException("denied")
 
-    with pytest.raises(paramiko.AuthenticationException):
+    with pytest.raises(ShellError):
         PublicKeySession("pve.example.invalid", "root", pubkey, 22, 5)
 
     assert FakeAgent.closed == 1 and FakeAgent.open_now == 0
 
 
-def test_agent_has_key_returns_when_the_agent_holds_the_key(fake_paramiko, pubkey):
-    agent_has_key(pubkey)
+def test_a_rejected_key_is_reported_with_its_fingerprint_and_what_the_server_said(fake_paramiko, pubkey):
+    fake_paramiko.connect_error = paramiko.AuthenticationException("Authentication failed.")
+
+    with pytest.raises(ShellError) as error:
+        PublicKeySession("pve.example.invalid", "root", pubkey, 22, 5)
+
+    expected = "SHA256:" + base64.b64encode(hashlib.sha256(BLOB).digest()).decode().rstrip("=")
+    assert str(error.value) == (
+        f"pve.example.invalid rejected the SSH key {expected} ({pubkey}) for root: Authentication failed."
+    )
+
+
+def test_a_server_that_does_not_allow_keys_says_what_it_offers(fake_paramiko, pubkey):
+    fake_paramiko.connect_error = paramiko.BadAuthenticationType("bad type", ["password", "keyboard-interactive"])
+
+    with pytest.raises(ShellError) as error:
+        PublicKeySession("pve.example.invalid", "root", pubkey, 22, 5)
+
+    assert str(error.value) == (
+        "pve.example.invalid does not allow a login with a key as root: it offers password, keyboard-interactive"
+    )
+
+
+def test_a_server_that_offers_nothing_is_reported_as_such(fake_paramiko, pubkey):
+    fake_paramiko.connect_error = paramiko.BadAuthenticationType("bad type", [])
+
+    with pytest.raises(ShellError, match="it offers nothing"):
+        PublicKeySession("pve.example.invalid", "root", pubkey, 22, 5)
+
+
+def test_an_unknown_host_is_refused_with_a_message_that_says_so():
+    policy = ssh_session._RefuseUnknownHost()
+
+    with pytest.raises(ShellError, match=r"host key of pve\.example\.invalid is not in ~/\.ssh/known_hosts"):
+        policy.missing_host_key(paramiko.SSHClient(), "pve.example.invalid", paramiko.ECDSAKey.generate())
+
+
+class SigningAgentKey(FakeAgentKey):
+    """An agent key that signs with a real generated key: correctly, badly (``corrupt``) or not at all (``refuse``)."""
+
+    def __init__(self, key: paramiko.PKey, *, corrupt: bool = False, refuse: bool = False) -> None:
+        super().__init__(key.asbytes())
+        self.key, self.corrupt, self.refuse = key, corrupt, refuse
+        self.algorithms: list[str | None] = []
+
+    def get_name(self) -> str:
+        return self.key.get_name()
+
+    def sign_ssh_data(self, data: bytes, algorithm: str | None = None) -> bytes:
+        self.algorithms.append(algorithm)
+        if self.refuse:
+            raise paramiko.SSHException("key cannot be used for signing")
+        return self.key.sign_ssh_data(data + b"x" if self.corrupt else data, algorithm).asbytes()
+
+
+def key_file(tmp_path: Path, key: paramiko.PKey) -> Path:
+    path = tmp_path / "agent_key.pub"
+    path.write_text(f"{key.get_name()} {key.get_base64()} test\n", encoding="utf-8")
+    return path
+
+
+def test_agent_has_key_returns_when_the_agent_holds_the_key_and_signs_with_it(fake_paramiko, tmp_path):
+    key = paramiko.ECDSAKey.generate()
+    agent_key = SigningAgentKey(key)
+    FakeAgent.keys = [FakeAgentKey(b"another key"), agent_key]
+
+    agent_has_key(key_file(tmp_path, key))
+
+    assert FakeAgent.closed == 1 and agent_key.algorithms == [None]
+
+
+def test_an_rsa_key_is_asked_for_a_sha2_signature(fake_paramiko, tmp_path):
+    key = paramiko.RSAKey.generate(2048)
+    agent_key = SigningAgentKey(key)
+    FakeAgent.keys = [agent_key]
+
+    agent_has_key(key_file(tmp_path, key))
+
+    assert agent_key.algorithms == ["rsa-sha2-256"]
+
+
+def test_a_signature_that_does_not_verify_is_reported(fake_paramiko, tmp_path):
+    key = paramiko.ECDSAKey.generate()
+    FakeAgent.keys = [SigningAgentKey(key, corrupt=True)]
+    path = key_file(tmp_path, key)
+
+    with pytest.raises(ShellError, match=r"signed with the key SHA256:\S+, but the signature does not verify"):
+        agent_has_key(path)
+
     assert FakeAgent.closed == 1
+
+
+def test_an_agent_that_refuses_to_sign_is_reported(fake_paramiko, tmp_path):
+    key = paramiko.ECDSAKey.generate()
+    FakeAgent.keys = [SigningAgentKey(key, refuse=True)]
+
+    with pytest.raises(ShellError, match=r"agent would not sign with the key SHA256:\S+: key cannot be used"):
+        agent_has_key(key_file(tmp_path, key))
 
 
 def test_agent_has_key_raises_and_closes_the_agent_without_it(fake_paramiko, pubkey):
@@ -639,3 +734,83 @@ def test_agent_has_key_raises_and_closes_the_agent_without_it(fake_paramiko, pub
     with pytest.raises(ShellError, match="no private key"):
         agent_has_key(pubkey)
     assert FakeAgent.closed == 1
+
+
+def test_the_lab_login_accepts_an_unknown_host_key_and_saves_nothing(fake_paramiko, pubkey):
+    PublicKeySession("pve.example.invalid", "root", pubkey, 22, 5, accept_unknown_host_keys=True)
+
+    (client,) = fake_paramiko.instances
+    names = [name for name, _, _ in client.calls]
+    assert names == ["policy", "connect"]  # no known_hosts is read
+    assert isinstance(client.calls[0][1][0], paramiko.AutoAddPolicy)
+    assert client.calls[1][2]["pkey"].asbytes() == BLOB  # still a key login
+
+
+def test_the_shell_for_the_lab_accepts_unknown_host_keys(fake_paramiko, ssh_config):
+    shell = ssh.create_shell(ssh_config, accept_unknown_host_keys=True)
+    assert shell is not None and shell._connect is not None
+    shell._connect(ssh_config)  # what the shell does on its first command
+
+    assert isinstance(fake_paramiko.instances[0].calls[0][1][0], paramiko.AutoAddPolicy)
+    strict = ssh.create_shell(ssh_config)
+    assert strict is not None and strict._connect is None  # the default login is the strict one
+    assert ssh.create_shell(None, accept_unknown_host_keys=True) is None
+
+
+# --- the lab login is tried again while the VM settles ----------------------------------
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.pauses: list[float] = []
+
+    def sleep(self, seconds: float) -> None:
+        self.pauses.append(seconds)
+        self.now += seconds
+
+
+def _lab_timing(clock, timeout=20.0):
+    from proxmox.tasks import Timing
+
+    return Timing(task_timeout=timeout, poll_interval=5, sleep=clock.sleep, monotonic=lambda: clock.now)
+
+
+def test_the_lab_login_is_tried_again_until_the_key_is_accepted(fake_paramiko, ssh_config, monkeypatch, caplog):
+    clock = Clock()
+    refusals = [paramiko.AuthenticationException("Authentication failed.")] * 2
+
+    class Flaky(FakeSshClient):
+        def connect(self, *args, **kwargs):
+            if refusals:
+                raise refusals.pop()
+            super().connect(*args, **kwargs)
+
+    monkeypatch.setattr(ssh.paramiko, "SSHClient", Flaky)
+    shell = ssh.create_shell(ssh_config, accept_unknown_host_keys=True, retry_login=_lab_timing(clock))
+    assert shell is not None and shell._connect is not None
+    shell._connect(ssh_config)
+
+    assert clock.pauses == [5, 5]
+    assert caplog.text.count("ssh login attempt") == 2 and "trying again in 5 s" in caplog.text
+
+
+def test_the_lab_login_gives_up_when_the_time_is_over(fake_paramiko, ssh_config):
+    clock = Clock()
+    fake_paramiko.connect_error = paramiko.AuthenticationException("Authentication failed.")
+    shell = ssh.create_shell(ssh_config, retry_login=_lab_timing(clock, timeout=12))
+    assert shell is not None and shell._connect is not None
+
+    with pytest.raises(ShellError, match="rejected the SSH key"):
+        shell._connect(ssh_config)
+
+    assert clock.pauses == [5, 5, 5]  # 0, 5, 10, 15 s: the fourth refusal is past the 12 s
+
+
+def test_a_login_without_retry_fails_at_once(fake_paramiko, ssh_config):
+    fake_paramiko.connect_error = paramiko.AuthenticationException("Authentication failed.")
+    shell = ssh.create_shell(ssh_config, accept_unknown_host_keys=True)
+    assert shell is not None and shell._connect is not None
+
+    with pytest.raises(ShellError):
+        shell._connect(ssh_config)

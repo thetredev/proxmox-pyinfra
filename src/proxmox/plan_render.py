@@ -9,6 +9,7 @@ from proxmox.plan_model import (
     ACTION_CREATE,
     ACTION_NONE,
     CHECK_FAILED,
+    CHECK_HINT,
     CHECK_OK,
     CHECK_UNCHECKED,
     OP_ADD,
@@ -22,10 +23,20 @@ from proxmox.report import HIDDEN, hide_secrets, path_is_sensitive, sanitize
 
 _MARKERS: dict[str, str] = {OP_ADD: "+", OP_CHANGE: "~", OP_REMOVE: "-"}
 _COLORS: dict[str, str] = {OP_ADD: "\033[32m", OP_CHANGE: "\033[33m", OP_REMOVE: "\033[31m"}  # green, yellow, red
-_CHECK_COLORS: dict[str, str] = {CHECK_OK: "\033[32m", CHECK_FAILED: "\033[31m", CHECK_UNCHECKED: "\033[33m"}
+_CHECK_COLORS: dict[str, str] = {
+    CHECK_OK: "\033[32m",
+    CHECK_FAILED: "\033[31m",
+    CHECK_UNCHECKED: "\033[33m",
+    CHECK_HINT: "\033[94m",  # light blue: a remark, neither an error nor a change
+}
 _ATTENTION = "\033[38;5;208m"  # orange: not an error (red) and not a change (yellow)
 _RESET = "\033[0m"
-_CHECK_LABELS: dict[str, str] = {CHECK_OK: "ok", CHECK_FAILED: "FAILED", CHECK_UNCHECKED: "unchecked"}
+_CHECK_LABELS: dict[str, str] = {
+    CHECK_OK: "ok",
+    CHECK_FAILED: "FAILED",
+    CHECK_UNCHECKED: "unchecked",
+    CHECK_HINT: "hint",
+}
 
 
 def format_value(value: Any) -> str:
