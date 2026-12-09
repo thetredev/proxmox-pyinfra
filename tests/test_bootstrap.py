@@ -1,7 +1,7 @@
 import pytest
 import requests
 
-from fake_pve import FakeApi, alma_responses, forbidden
+from fake_pve import FakeApi, FakeShell, alma_responses, forbidden
 from proxmox.apply import ApplyError
 from proxmox.bootstrap import (
     ENTER_POLL_INTERVAL,
@@ -35,7 +35,7 @@ class Events:
         self.log: list[str] = []
 
 
-class Shell:
+class Shell(FakeShell):
     """Stands in for NodeShell: answers by command prefix, records the commands.
 
     A script arrives on stdin; ``commands`` shows it in place of the command's last argument
@@ -43,7 +43,10 @@ class Shell:
     Answers for scripts are keyed by the script. Output goes to ``on_output`` line by line.
     """
 
-    def __init__(self, events: Events, answers=None, enter_after: int = 0, conf: str = "arch: amd64\n") -> None:
+    def __init__(
+        self, events: Events, answers=None, enter_after: int = 0, conf: str | Exception = "arch: amd64\n"
+    ) -> None:
+        super().__init__()
         self.events = events
         self.answers = answers or {}
         self.enter_failures = enter_after  # `pct exec ... true` fails this many times first

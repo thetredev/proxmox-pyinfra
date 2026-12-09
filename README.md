@@ -59,8 +59,7 @@ A failing script stops the apply with an error, and so does a script that runs l
 `timeout` seconds (`bootstrap { timeout = 1800 }`, the default; the script may go on running on
 the node). The scripts run on the node over the SSH login of `PROXMOX_SSH_PUBKEY` (as root), and
 `systemd-container` has to be installed there. The block runs only for a CT that the apply
-created, never for an existing one, unless you pass `--bootstrap`. `--configure` follows after the
-bootstrap.
+created, never for an existing one, unless you pass `--bootstrap`.
 
 - Each script is sent to `sh` on its standard input, never as a command-line argument (which every
   user of the node could read with `ps`). A command in a script that reads standard input gets
@@ -387,18 +386,12 @@ proxmox ct <config file> --apply --bootstrap
 # says. If it cannot, you are asked whether to run them anyway (`--yes`: yes).
 proxmox ct <config file> --apply --bootstrap-internet
 
-# After the apply, boot the CT (like `--boot`) and configure its inside with pyinfra, like
-# `proxmox ct configure --id <ID> <infra dir>` with its default options. The ID is the one of the CT
-# that was just applied, also if it was created by the apply. The infra dir is checked before anything
-# is applied; nothing is configured if the apply did not succeed. The exit status is pyinfra's.
-proxmox ct <config file> --apply --configure <infra dir>
-
 # Configure the inside of a CT with pyinfra (see "Configuring the inside of a CT with pyinfra"
 # below). Waits until the CT is running and online (a stopped CT is started only if you agree, or with `--yes`), then runs pyinfra on
 # `<infra dir>/deploy.py`, over SSH to the CT, or with `pct exec` on its node if no SSH server
 # answers in the CT (`--via auto`, the default). Everything after `--` goes to pyinfra unchanged.
 # Exit status is pyinfra's.
-proxmox ct configure [--id <id> | --hostname <name>] [--via auto|ssh|pct] [--address <host>] [--ssh-user <user>] [--ssh-port <port>] [--wait-timeout <seconds>] <infra dir> [-- <pyinfra args>]
+proxmox ct --configure [--id <id> | --hostname <name>] [--via auto|ssh|pct] [--address <host>] [--ssh-user <user>] [--ssh-port <port>] [--wait-timeout <seconds>] <infra dir> [-- <pyinfra args>]
 ```
 
 ## Plan files
@@ -422,17 +415,17 @@ scripts as root on it. So:
 
 ## Configuring the inside of a CT with pyinfra
 
-`proxmox ct <file>` manages the CT itself through the PVE API. `proxmox ct configure` manages what
+`proxmox ct <file>` manages the CT itself through the PVE API. `proxmox ct --configure` manages what
 runs *inside* it (packages, files, services, users, ...) with [pyinfra](https://pyinfra.com). It
 only works out which CT is meant and how to reach it, then runs the pyinfra CLI on your infra
 directory. It only reads the PVE API, except that it can start a stopped CT: it asks first
 (`--yes` answers yes; without a terminal and without `--yes` it stops with an error instead of waiting).
 
 ```
-proxmox ct configure --id 100 ~/myinfras/infra
-proxmox ct configure --hostname testing ~/myinfras/infra
-proxmox ct configure ~/myinfras/infra                     # identity from <infra>/ct.hcl
-proxmox ct configure --id 100 ~/myinfras/infra -- --dry   # a pyinfra flag, passed through
+proxmox ct --configure --id 100 ~/myinfras/infra
+proxmox ct --configure --hostname testing ~/myinfras/infra
+proxmox ct --configure ~/myinfras/infra                     # identity from <infra>/ct.hcl
+proxmox ct --configure --id 100 ~/myinfras/infra -- --dry   # a pyinfra flag, passed through
 ```
 
 ### The infra directory
@@ -466,8 +459,7 @@ An address does not mean internet access. Once an address is there, the CT has t
 the SSH login to the node of `PROXMOX_SSH_PUBKEY` must be configured, as for raw LXC options). A
 ping that fails or hangs (killed after 30 seconds) is not an error by itself: `configure` goes on
 waiting, within `--wait-timeout`, and the last reason is part of the timeout error. Without that
-SSH login the check is skipped, with a message. This applies to `proxmox ct <config> --apply
---configure <infra dir> [--ping <fqdn>]` as well. It polls every 2 seconds for up to `--wait-timeout`
+SSH login the check is skipped, with a message. It polls every 2 seconds for up to `--wait-timeout`
 seconds (default 300; `0` looks once). Reading the CT's interfaces needs the `VM.Audit` privilege.
 
 ### Inventory and SSH

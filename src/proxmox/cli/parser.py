@@ -86,6 +86,23 @@ def _add_global_options(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--log-file", metavar="PATH", help="also write everything (debug level) to this file")
 
 
+CONFIGURE_FLAG = "--configure"
+
+
+def _own_arguments(arguments: list[str]) -> list[str]:
+    """The arguments before the first ``--`` (the rest belongs to pyinfra)."""
+    return arguments[: arguments.index("--")] if "--" in arguments else arguments
+
+
+def _without_configure_flag(arguments: list[str]) -> list[str]:
+    """``proxmox ct --configure ...`` is ``proxmox ct configure ...``; it never goes with ``--apply``."""
+    own = _own_arguments(arguments)
+    if "--apply" in own or any(argument.startswith("--apply=") for argument in own):
+        raise SystemExit(_usage_error("--configure cannot be combined with --apply"))
+    position = arguments.index(CONFIGURE_FLAG)
+    return arguments[:position] + arguments[position + 1 :]
+
+
 def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     """The command and its arguments; argparse exits on a usage error, as usual."""
     if arguments[:2] == ["ct", "destroy"]:  # `destroy` is a command of `ct`, not a file name
@@ -94,6 +111,8 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
         return build_power_parser(arguments[1]).parse_args(arguments[2:])  # commands, not files
     if arguments[:2] == ["ct", "configure"]:  # likewise; `./configure` is still a file
         return parse_configure_arguments(arguments[2:])
+    if arguments[:1] == ["ct"] and CONFIGURE_FLAG in _own_arguments(arguments[1:]):
+        return parse_configure_arguments(_without_configure_flag(arguments[1:]))
     return build_parser().parse_args(arguments)
 
 
@@ -169,7 +188,7 @@ VMID_ARG = bounded_int(MIN_VMID, MAX_VMID)  # an argparse type for a CT ID
 
 def build_configure_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="proxmox ct configure",
+        prog="proxmox ct --configure",
         usage="%(prog)s [-h] [--id ID | --hostname NAME] [options] INFRA_DIR [-- PYINFRA_ARGS ...]",
         description=(
             "Configure the inside of a CT with pyinfra: wait until the CT is running and online "
@@ -267,7 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
             "always a dry run; it never changes anything on the node. To remove a CT: "
             "proxmox ct destroy CONFIG_FILE [--prune]. Power: proxmox ct "
             "start|shutdown|stop|restart ID. To configure the inside of a running CT "
-            "with pyinfra: proxmox ct configure [--id ID | --hostname NAME] INFRA_DIR [-- PYINFRA_ARGS]."
+            "with pyinfra: proxmox ct --configure [--id ID | --hostname NAME] INFRA_DIR [-- PYINFRA_ARGS]."
         ),
     )
     ct_parser.add_argument("config_file", nargs="?", type=Path, metavar="CONFIG_FILE")
@@ -296,6 +315,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ct_parser.add_argument(
+        "--configure",
+        action="store_true",
+        help=(
+            "configure the inside of a running CT with pyinfra instead of planning: proxmox ct --configure "
+            "[--id ID | --hostname NAME] INFRA_DIR [-- PYINFRA_ARGS] (see proxmox ct --configure -h). "
+            "Cannot be combined with --apply. Documented here only: it is handled before this parser runs"
+        ),
+    )
+    ct_parser.add_argument(
         "--boot",
         action="store_true",
         help="with --apply: boot the CT afterwards, whatever `boot` in the configuration says",
@@ -319,22 +347,12 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     ct_parser.add_argument(
-        "--configure",
-        type=Path,
-        metavar="INFRA_DIR",
-        help=(
-            "with --apply: boot the CT afterwards (like --boot), then configure its inside with "
-            "pyinfra, as `proxmox ct configure --id <ID> INFRA_DIR` does with its defaults "
-            "(the ID is the one of the CT that was applied, also for a new CT)"
-        ),
-    )
-    ct_parser.add_argument(
         "--ping",
         type=hostname_argument,
         default=None,
         metavar="FQDN",
         help=(
-            "with --configure or --bootstrap-internet: the host the CT has to ping to prove "
+            "with --bootstrap-internet: the host the CT has to ping to prove "
             f"internet access (default: {INTERNET_HOST}; for the bootstrap: `internet {{ host }}`)"
         ),
     )

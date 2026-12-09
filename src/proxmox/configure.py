@@ -18,12 +18,12 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from proxmoxer import ResourceException
+lazy from proxmoxer import ResourceException
 
 from proxmox.config import ConfigError
 from proxmox.ct import load_ct_config
 from proxmox.ct_model import canonicalize
-from proxmox.ct_state import Guest, PveReader, does_not_exist
+from proxmox.ct_state import Guest, GuestStatus, PveReader, does_not_exist
 from proxmox.plan import PlanError
 from proxmox.ssh import ShellError
 from proxmox.tasks import DEFAULT_TIMING, Timing
@@ -263,13 +263,13 @@ def _natural_key(name: str) -> list[Any]:
     return [int(part) if part.isdecimal() else part for part in re.split(r"([0-9]+)", name)]
 
 
-def network_interfaces(interfaces: list[Mapping[str, Any]]) -> list[str]:
+def network_interfaces(interfaces: Sequence[Mapping[str, Any]]) -> list[str]:
     """Names of the CT's live network interfaces (not loopback), in natural order (eth2 < eth10)."""
     names = {str(entry["name"]) for entry in interfaces if entry.get("name") and entry["name"] not in _LOOPBACK_NAMES}
     return sorted(names, key=_natural_key)
 
 
-def candidate_addresses(interfaces: list[Mapping[str, Any]], order: Sequence[str]) -> list[str]:
+def candidate_addresses(interfaces: Sequence[Mapping[str, Any]], order: Sequence[str]) -> list[str]:
     """Every usable address of the interfaces named in ``order``: that order, IPv4 first, no repeats."""
     found: list[str] = []
     for name in order:
@@ -279,7 +279,7 @@ def candidate_addresses(interfaces: list[Mapping[str, Any]], order: Sequence[str
     return found
 
 
-def pick_address(interfaces: list[Mapping[str, Any]], order: Sequence[str]) -> str | None:
+def pick_address(interfaces: Sequence[Mapping[str, Any]], order: Sequence[str]) -> str | None:
     """The first usable address of the interfaces named in ``order``, in that order."""
     for name in order:
         for entry in interfaces:
@@ -322,7 +322,7 @@ def _poll(reader: PveReader, guest: Guest) -> Online | str:
             raise PlanError(f"cannot read the state of CT {guest.vmid}: {exc} (needs VM.Audit)") from exc
         return str(exc)
     current = replace(guest, name=state.get("name", guest.name), status=state.get("status"))
-    if current.status != "running":
+    if current.status != GuestStatus.RUNNING:
         return f"CT is {current.status}"
 
     interfaces = _read_network(reader, current, f"nodes/{current.node}/lxc/{current.vmid}/interfaces")
@@ -648,7 +648,7 @@ def configure(
     vmid, hostname = _resolve_identity(vmid, hostname, hcl, infra)
     guest = find_ct(reader, vmid=vmid, hostname=hostname, node=hcl.get("node"), hcl_path=infra / CT_FILE)
 
-    if start is not None and guest.status == "stopped":
+    if start is not None and guest.status == GuestStatus.STOPPED:
         start(guest)
 
     online = wait_until_online(

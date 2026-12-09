@@ -8,8 +8,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-import requests
-from proxmoxer import AuthenticationError, ResourceException
+lazy import requests
+lazy from proxmoxer import AuthenticationError, ResourceException
 
 from proxmox.apply import ApplyInterrupted
 from proxmox.cli import commands
@@ -25,17 +25,22 @@ EXIT_ERROR = 1
 EXIT_INTERNAL = 2
 EXIT_INTERRUPTED = 130  # 128 + SIGINT, as shells report it
 
-# Failures the user can do something about: reported as "error: <message>".
-USER_ERRORS = (
-    ConfigError,
-    ApplyError,
-    PlanError,
-    PlanFileError,
-    ShellError,
-    AuthenticationError,
-    ResourceException,
-    requests.RequestException,
-)
+
+def user_errors() -> tuple[type[Exception], ...]:
+    """Failures the user can do something about: reported as ``error: <message>``.
+
+    A function, so proxmoxer and requests are only imported once an error is matched.
+    """
+    return (
+        ConfigError,
+        ApplyError,
+        PlanError,
+        PlanFileError,
+        ShellError,
+        AuthenticationError,
+        ResourceException,
+        requests.RequestException,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -55,7 +60,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         _error("interrupted")
         return EXIT_INTERRUPTED
-    except USER_ERRORS as exc:
+    except user_errors() as exc:
         _report(exc, options)
         return EXIT_ERROR
     except Exception as exc:

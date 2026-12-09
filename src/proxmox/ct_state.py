@@ -4,12 +4,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from proxmoxer import ResourceException
+lazy from proxmoxer import ResourceException
 
 from proxmox.ct_model import Slots, config_from_api, firewall_from_api
 from proxmox.ct_raw import lxc_from_conf
 from proxmox.pve import Api
-from proxmox.ssh import NodeShell, ShellError
+from proxmox.ssh import Shell, ShellError
 
 
 class GuestKind(StrEnum):
@@ -20,6 +20,13 @@ class GuestKind(StrEnum):
 KIND_CT, KIND_VM = GuestKind.CT, GuestKind.VM
 
 
+class GuestStatus(StrEnum):
+    """The states this tool acts on. ``Guest.status`` stays text: the API may report others."""
+
+    RUNNING = "running"
+    STOPPED = "stopped"
+
+
 @dataclass(frozen=True, slots=True)
 class Guest:
     """A container or virtual machine, as listed in the cluster resources."""
@@ -28,7 +35,7 @@ class Guest:
     name: str | None
     node: str
     kind: str  # a GuestKind (the API's own word, compared as text)
-    status: str | None
+    status: str | None  # a GuestStatus, or another state the API reports (None: unknown)
 
     @property
     def is_ct(self) -> bool:
@@ -58,7 +65,7 @@ class PveReader:
     is configured.
     """
 
-    def __init__(self, api: Api, shell: NodeShell | None = None) -> None:
+    def __init__(self, api: Api, shell: Shell | None = None) -> None:
         self._api = api
         self.shell = shell
 

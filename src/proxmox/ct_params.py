@@ -5,10 +5,11 @@ applying it later needs no further interpretation of the configuration.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
-from proxmox.ct_model import FIREWALL_OPTION_KEYS, Slots, gib, manages_lxc, touched_options
+from proxmox import schema
+from proxmox.ct_model import FIREWALL_OPTION_KEYS, SCALAR_KEYS, Slots, gib, manages_lxc, touched_options
 from proxmox.ct_raw import DEVICES_KEY, RAW_KEYS, is_own_volume, raw_params
 from proxmox.plan_model import (
     METHOD_DESTROY,
@@ -21,71 +22,34 @@ from proxmox.plan_model import (
     Step,
     parse_change_path,
 )
+from proxmox.schema import Kind, Option
 
-_SCALAR_PARAMS = {
-    "hostname": "hostname",
-    "description": "description",
-    "ostype": "ostype",
-    "architecture": "arch",
-    "unprivileged": "unprivileged",
-    "start_on_boot": "onboot",
-    "protection": "protection",
-    "template": "template",
-    "debug": "debug",
-    "console": "console",
-    "console_mode": "cmode",
-    "tty": "tty",
-    "entrypoint": "entrypoint",
-    "hookscript": "hookscript",
-    "timezone": "timezone",
-}
-_CPU_PARAMS = {"cores": "cores", "limit": "cpulimit", "units": "cpuunits"}
-_MEMORY_PARAMS = {"dedicated": "memory", "swap": "swap"}
-_VOLUME_OPTIONS = (
-    ("acl", "acl"),
-    ("backup", "backup"),
-    ("idmap", "idmap"),
-    ("keepattrs", "keepattrs"),
-    ("mount_options", "mountoptions"),
-    ("quota", "quota"),
-    ("replicate", "replicate"),
-    ("read_only", "ro"),
-    ("shared", "shared"),
-)
-_NETWORK_OPTIONS = (
-    ("name", "name"),
-    ("bridge", "bridge"),
-    ("firewall", "firewall"),
-    ("gateway", "gw"),
-    ("gateway6", "gw6"),
-    ("host_managed", "host-managed"),
-    ("mac_address", "hwaddr"),
-    ("ip", "ip"),
-    ("ip6", "ip6"),
-    ("link_down", "link_down"),
-    ("mtu", "mtu"),
-    ("rate_limit", "rate"),
-    ("vlan_tag", "tag"),
-    ("trunks", "trunks"),
-    ("type", "type"),
-)
-_DEVICE_OPTIONS = (("deny_write", "deny-write"), ("gid", "gid"), ("mode", "mode"), ("uid", "uid"))
-_FEATURE_OPTIONS = ("force_rw_sys", "fuse", "keyctl", "mknod", "mount", "nesting")
-_STARTUP_OPTIONS = ("order", "up", "down")
-_RULE_PARAMS = (
-    "type",
-    "action",
-    "iface",
-    "comment",
-    "log",
-    "proto",
-    "macro",
-    "source",
-    "sport",
-    "dest",
-    "dport",
-    "icmp_type",
-)
+# HCL name -> API name, from the schema (proxmox.schema). The order of a property string's
+# parts is the API names' (``name`` first for a network), as Proxmox writes them.
+_TOP = schema.by_name(schema.TOP_LEVEL)
+
+
+def _api_names(options: Iterable[Option]) -> dict[str, str]:
+    return {option.name: option.api for option in options if option.api is not None}
+
+
+_SCALAR_PARAMS = _api_names(_TOP[name] for name in SCALAR_KEYS if _TOP[name].kind not in (Kind.LIST, Kind.MAP))
+_CPU_PARAMS = _api_names(schema.CPU)
+_MEMORY_PARAMS = _api_names(schema.MEMORY)
+
+
+def _api_pairs(options: tuple[Option, ...], *, first: str | None = None) -> tuple[tuple[str, str], ...]:
+    pairs = sorted(((option.name, option.api) for option in options if option.api), key=lambda pair: pair[1])
+    return tuple(sorted(pairs, key=lambda pair: pair[0] != first))  # stable: `first` moves to the front
+
+
+_VOLUME_OPTIONS = _api_pairs(schema.MOUNT_POINT)
+_NETWORK_OPTIONS = _api_pairs(schema.NETWORK, first="name")
+_DEVICE_OPTIONS = _api_pairs(schema.DEVICE)
+_FEATURE_OPTIONS = tuple(sorted(schema.names(schema.FEATURES)))
+_STARTUP_OPTIONS = schema.names(schema.STARTUP)
+# A rule's fields as API parameters: `enable` is always sent (see rule_params), `ipversion` never.
+_RULE_PARAMS = tuple(key for key in schema.RULE if key not in ("enable", "ipversion"))
 
 
 # --- what a step may contain (a plan file is untrusted data, see apply._validate_steps) ----
@@ -94,13 +58,11 @@ _NUMBERED = re.compile(r"(?:mp|net|unused)[0-9]+")
 _DISK = re.compile(r"rootfs|mp[0-9]+")
 _CONFIG_KEYS = frozenset(
     {
-        *_SCALAR_PARAMS.values(),
-        *_CPU_PARAMS.values(),
-        *_MEMORY_PARAMS.values(),
-        *("tags", "env", "features", "startup", "searchdomain", "nameserver", "rootfs"),
+        *(option.api for option in schema.TOP_LEVEL if option.api and not option.create_only and not option.tool),
+        *(option.api for options in (schema.CPU, schema.MEMORY, schema.DNS) for option in options if option.api),
     }
 )
-_CREATE_KEYS = _CONFIG_KEYS | {"vmid", "ostemplate", "password", "pool", "ssh-public-keys", "start", "ha-managed"}
+_CREATE_KEYS = _CONFIG_KEYS | {option.api for option in schema.TOP_LEVEL if option.create_only and option.api}
 _RULE_KEYS = frozenset({*(key.replace("_", "-") for key in _RULE_PARAMS), "enable"})
 # (method, path below nodes/<node>/lxc/<vmid>, allowed parameters); "" is the path of a new CT,
 # nodes/<node>/lxc. A parameter "delete" lists options to remove: each must be allowed as well.

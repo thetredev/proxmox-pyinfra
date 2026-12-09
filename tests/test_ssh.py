@@ -11,7 +11,8 @@ import pytest
 from proxmox import ssh
 from proxmox.config import Settings, SshConfig
 from proxmox.plan_model import CHECK_FAILED, CHECK_OK
-from proxmox.ssh import NodeShell, PublicKeySession, ShellError
+from proxmox.ssh import NodeShell, ShellError
+from proxmox.ssh_session import PublicKeySession, connect_with_public_key
 
 PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl a@b"
 BLOB = base64.b64decode(PUBLIC_KEY.split()[1])
@@ -217,7 +218,7 @@ def test_a_command_is_quoted_and_its_result_returned(fake_paramiko, pubkey):
     fake_paramiko.reply = (b"out\n", b"err\n", 3)
     session = PublicKeySession("pve.example.invalid", "root", pubkey, 22, 5)
 
-    result = session.run(["printf", "%s", "a b'c"], sleep=pytest.fail)
+    result = session.run(["printf", "%s", "a b'c"], sleep=lambda seconds: pytest.fail("it slept"))
 
     assert result == ("out\n", "err\n", 3)
     channel = fake_paramiko.instances[0].channels[0]
@@ -287,7 +288,7 @@ def test_without_a_timeout_a_command_may_take_as_long_as_it_needs(fake_paramiko,
     channel = FakeChannel(b"done", b"", 0)
     session = session_with(fake_paramiko, pubkey, channel)
 
-    assert session.run(["x"], timeout=None, monotonic=pytest.fail)[0] == "done"
+    assert session.run(["x"], timeout=None, monotonic=lambda: pytest.fail("it looked at the clock"))[0] == "done"
     assert channel.timeout is None
 
 
@@ -356,6 +357,23 @@ def test_the_connection_is_made_once_and_only_when_needed(ssh_config):
     assert connections == [ssh_config]
 
 
+def test_script_arguments_are_logged_as_their_size_and_digest():
+    digest = hashlib.sha256(b"set -eu\nexit 0\n").hexdigest()[:12]
+    assert ssh.loggable(["sh", "-c", "set -eu\nexit 0\n", "sh", "/a b"]) == (
+        f"sh -c <script: 15 bytes, sha256 {digest}> sh '/a b'"
+    )
+
+
+def test_the_write_script_never_reaches_the_debug_log(ssh_config, caplog):
+    caplog.set_level("DEBUG", logger="proxmox")
+    shell, _ = shell_with(FakeSession(("", "", 0)), ssh_config)
+
+    shell.write_ct_config("pve", 100, "old\n", "lxc.secret: x\n")
+
+    assert "ssh sh -c <script: " in caplog.text and "on stdin>" in caplog.text
+    assert "flock" not in caplog.text and "lxc.secret" not in caplog.text
+
+
 def test_the_shell_passes_stdin_timeout_and_output_on_and_logs_the_command(ssh_config, caplog):
     caplog.set_level("DEBUG", logger="proxmox")
     session = FakeSession(("", "", 0), ("", "", 5))
@@ -368,7 +386,7 @@ def test_the_shell_passes_stdin_timeout_and_output_on_and_logs_the_command(ssh_c
         {"stdin": b"echo hi\n", "timeout": 7, "on_output": print},
         {"stdin": None, "timeout": ssh.DEFAULT_TIMEOUT, "on_output": None},
     ]
-    assert "ssh sh -s <8 bytes>: exit status 0" in caplog.text
+    assert "ssh sh -s <8 bytes on stdin>: exit status 0" in caplog.text
     assert "ssh true: exit status 5" in caplog.text
 
 
@@ -594,9 +612,7 @@ def test_create_shell_uses_the_configured_login(pve_env, pubkey, monkeypatch):
 
 
 def test_connect_with_public_key_uses_the_login(fake_paramiko, ssh_config):
-    session = ssh.connect_with_public_key(
-        SshConfig(host="h", user="admin", port=2200, public_key=ssh_config.public_key)
-    )
+    session = connect_with_public_key(SshConfig(host="h", user="admin", port=2200, public_key=ssh_config.public_key))
 
     assert isinstance(session, PublicKeySession)
     _, args, kwargs = fake_paramiko.instances[0].calls[-1]

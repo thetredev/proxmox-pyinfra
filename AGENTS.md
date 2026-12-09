@@ -9,7 +9,7 @@ Guidance for AI coding agents working in this repository. `CLAUDE.md` only conta
 - **`proxmox ct <file.hcl>`**: reads an HCL2 container (CT) definition, compares it with the live CT through the PVE API, prints a plan (always a dry run), and with `--apply` / `--store` applies or stores it.
 - **`proxmox ct destroy|start|shutdown|stop|restart`**: destroy a CT, or power commands for a CT.
 - **`bootstrap { }` block**: shell scripts that run once for a newly created CT (on the node with `systemd-nspawn`, then inside the booted CT with `pct exec`), with an optional `internet { }` check before the `booted` scripts and a per-script `timeout`.
-- **`proxmox ct configure`**: configures the *inside* of a CT by running pyinfra as a subprocess.
+- **`proxmox ct --configure`** (also `proxmox ct configure`): configures the *inside* of a CT by running pyinfra as a subprocess.
 - **`proxmox version`**: prints the PVE version.
 - Every command takes `-v`/`--verbose`, `-q`/`--quiet`, `--debug` and `--log-file PATH`.
 
@@ -46,10 +46,10 @@ uv run pytest tests/test_bootstrap.py -q   # one file
 uv run pytest -q --no-cov -x               # quick run while iterating (then do a full run with coverage before finishing)
 uv run ruff check                          # lint (rules: E,F,W,I,B,UP,SIM,RUF,PL,S,T20; see [tool.ruff.lint])
 uv run ruff format                         # format (line length 120); CI runs ruff format --check
-uv run ty check                            # types; src/ only (the test fakes are duck-typed)
+uv run ty check                            # types of src/ and tests/ (tests: a per-file baseline in [[tool.ty.overrides]])
 ```
 
-When adding dependencies, use `uv add <pkg>` for runtime dependencies and `uv add --dev <pkg>` for development tools. Commit the updated `pyproject.toml` and `uv.lock` together. `ty` is pinned exactly (`ty==1.2.0`): a new version can add diagnostics, so upgrade it on purpose. All tool configuration lives in `pyproject.toml`, not in separate files.
+When adding dependencies, use `uv add <pkg>` for runtime dependencies and `uv add --dev <pkg>` for development tools. Commit the updated `pyproject.toml` and `uv.lock` together. `ty` is pinned exactly (`ty==1.2.0`): a new version can add diagnostics, so upgrade it on purpose. The ty baseline for the tests (fakes that keep state as attributes of functions, `SimpleNamespace` stand-ins for pyinfra objects, argparse internals) may shrink, never grow. All tool configuration lives in `pyproject.toml`, not in separate files.
 
 ## Architecture
 
@@ -74,8 +74,12 @@ cli.main                       global options, logging (report.configure_logging
                                → tasks: wait for Proxmox tasks → re-plan to confirm nothing is left
       → workflow.apply_rounds  a second plan/apply round if something is left
       → workflow.run_bootstrap only for a CT this apply created (or --bootstrap)
-      → power.start_ct         boot, if `boot`/--boot/--configure
-      → workflow.configure_ct  configure.configure: pyinfra subprocess (--configure)
+      → power.start_ct         boot, if `boot`/--boot
+```
+
+`proxmox ct --configure` (pyinfra; `parser._without_configure_flag` turns it into the `ct configure` parse) is a separate command that never follows an apply: `workflow.configure_ct` → `configure.configure` (pyinfra subprocess). `--configure` with `--apply` is a usage error.
+
+```
 ```
 
 | Module | Owns |
@@ -89,20 +93,22 @@ cli.main                       global options, logging (report.configure_logging
 | `config.py` | `Settings` (PVE login + lazily the SSH login), `PveConfig` / `SshConfig`, `load_environment` (values with their origin) |
 | `report.py` | `Reporter` (progress on stderr, quiet/verbose), `configure_logging`, `sanitize`/`terminal_line` (terminal escapes), `redact`/`hide_secrets`/`is_sensitive` |
 | `pve.py` | creates the proxmoxer client wrapped in `LoggedApi` (debug log of every call); the `Api`/`Resource` protocols |
-| `ssh.py` | `NodeShell` / `PublicKeySession`: commands on the node over SSH (agent key, known_hosts only), each in its own channel with stdin, a timeout and streamed output; `WRITE_SCRIPT`, `STDIN_SCRIPT` |
-| `tasks.py` | `ApplyError`, `Timing`, `run_task`, `wait_for_task` (adaptive polling), `wait_until`, `require_ct` |
+| `ssh.py` | `NodeShell` (and the `Shell` protocol the rest of the code uses): commands on the node over SSH, with stdin, a timeout and streamed output; `WRITE_SCRIPT`, `STDIN_SCRIPT`, `loggable` (argv for the debug log, scripts shown as size and SHA-256) |
+| `ssh_session.py` | `PublicKeySession` (login with the agent key matching `PROXMOX_SSH_PUBKEY`, known_hosts only) and running one command in its own channel; a module of its own so paramiko is only imported when a command runs |
+| `tasks.py` | `ApplyError`, `Timing`, `run_task`, `wait_for_task` (adaptive polling), `wait_until`, `require_ct`, `api_errors()` |
+| `schema.py` | every CT option once: HCL name, API name, `Kind`, default, reset value (`SAME`, `None`, `NEVER`), create-only, needs reboot, tool option; the key lists of `ct_validation`, the tables of `ct_model` and the API names of `ct_params` are derived from it |
 | `ct.py` | HCL loading and include merging, config digest |
-| `ct_validation.py` | option schema and value rules (largest module); `ALIAS_REFERENCE`, `PASSWORD_KEYS`, `MIN_VMID`/`MAX_VMID` |
-| `ct_model.py` | canonical form, the option tables (`SCALAR_OPTIONS`, `BLOCK_OPTIONS`, `VOLUME_OPTIONS`, `ITEM_OPTIONS`, `FIREWALL_OPTIONS`) from which the defaults and reset tables are derived, diff, reboot notes |
-| `ct_params.py` | turns changes into API parameters (`Step`s); `step_problem` (what a step may contain) |
+| `ct_validation.py` | value rules for every option (largest module; the allowed keys come from `schema`); `ALIAS_REFERENCE`, `PASSWORD_KEYS`, `MIN_VMID`/`MAX_VMID` |
+| `ct_model.py` | canonical form; views of the schema (`SCALAR_OPTIONS`, `BLOCK_OPTIONS`, `VOLUME_OPTIONS`, `ITEM_OPTIONS`, `FIREWALL_OPTIONS`, the defaults and reset tables, `_REBOOT_OPTIONS`); `config_from_api` (reads options by the schema's API name and kind, `_read_options`); diff; reboot notes |
+| `ct_params.py` | turns changes into API parameters (`Step`s; the API names come from `schema`); `step_problem` (what a step may contain) |
 | `ct_checks.py` | read-only checks against the node (template, storage, bridge, ...) |
 | `ct_raw.py` | raw `lxc.*` and `devN` lines of the CT config file (written over SSH); `id_map`, `DISK_KEY` |
-| `ct_state.py` | `PveReader` (read-only API access, `find_guest`, `ct_current`), `Guest`, `GuestKind`, `CurrentCt`, `does_not_exist` |
+| `ct_state.py` | `PveReader` (read-only API access, `find_guest`, `ct_current`), `Guest`, `GuestKind`, `GuestStatus`, `CurrentCt`, `does_not_exist` |
 | `plan.py`, `plan_model.py`, `plan_render.py`, `planfile.py` | plan building; data classes, enums and `parse_change_path`; text rendering (incl. bootstrap scripts); the signed binary file format and its key |
 | `apply.py` | applying a plan (`ApplyInterrupted` on Ctrl-C), step validation, secret resolution |
 | `destroy.py`, `power.py` | destroying a CT; `start_ct`, `stop_ct`, `power_ct` |
 | `bootstrap.py` | `bootstrap` block, including the optional internet check and the ID map |
-| `configure.py` | `proxmox ct configure`: which CT, how to reach it, waiting until online, running pyinfra |
+| `configure.py` | `proxmox ct --configure`: which CT, how to reach it, waiting until online, running pyinfra |
 | `pyinfra_connector.py` | the `@pve_lxc/<node>/<vmid>` pyinfra connector (`pct exec` over SSH) |
 | `pve_firewall_data.py` | generated name tables for the PVE firewall |
 
@@ -122,6 +128,7 @@ cli.main                       global options, logging (report.configure_logging
 - **The set of managed things is "the whole truth" for existing CTs.** Whatever the HCL file leaves out is reset to the Proxmox default or removed (`complete_with_defaults`, the option tables in `ct_model`). See README "What the configuration removes". Changes here are behavioural and need README/`configs/ct.hcl` updates.
 - **Never import `pyinfra` or `pyinfra_cli` in the CLI process.** pyinfra monkey-patches sockets and threads with gevent. `configure.py` runs it as a subprocess; `pyinfra_connector.py` is loaded by pyinfra only and must stay free of proxmoxer/requests and of other `proxmox` modules. The `inventories/host.py` probe also runs in a separate `python -I` process.
 - **Wait loops take a `tasks.Timing`** (clock, pause, timeouts); `NodeShell`'s session takes `sleep`/`monotonic`. Tests must never sleep for real: the autouse fixture `no_real_sleep` replaces `time.sleep` (the defaults look it up when called) and fails a test that asks for more than 30 s in total. Copy the existing pattern (`wait_until`, `wait_for_task`, `wait_until_online`, `_require_internet`).
+- **Offline commands load no network library.** `paramiko`, `proxmoxer`, `requests` and `msgpack` are imported with PEP 810 `lazy import` everywhere in `src/`, so `--json`, `--help` and `import proxmox.cli` never load them (`tests/test_cli.py` checks it in a fresh interpreter). Do not use them at module level: not as a base class (hence `ssh_session.py`), not in a module-level tuple of exceptions (use `tasks.api_errors()` / `cli.main.user_errors()`: an `except` clause evaluates its expression only when an exception is matched), not in a default argument. `pyinfra_connector.py` is exempt (pyinfra loads it).
 - **SSH is strict.** `RejectPolicy` + system known_hosts, login through the SSH agent key matching `PROXMOX_SSH_PUBKEY` (the *public* key file); no private key is read from disk. Data a command needs (scripts, config file content) goes on **stdin**, never in argv (`ps`, `MAX_ARG_STRLEN`); every command has a timeout. Raw option and device writes take Proxmox's lock, check a content digest, and replace the file atomically (temp file + `mv`).
 - **Secrets stay out of output and credentials stay out of the repo.** Values of sensitive keys (`password`, anything with `token` or `secret`) are shown as `(sensitive)` (`plan_render.shown`, `report.hide_secrets`, `report.redact` in logs and error messages, `--json` unless `--show-sensitive`). `password_env`/`password_file` keep the password out of plans. `configure.clean_env` strips the PVE API credentials from pyinfra's environment. Plan files are written with mode 0600.
 - **Text from the node cannot drive the terminal.** `report.sanitize` shows control characters as `\xNN` in rendered plans, task logs, script output and error messages; colours are added after sanitising.
@@ -131,35 +138,36 @@ cli.main                       global options, logging (report.configure_logging
 
 ## Adding or changing a CT option
 
-The option schema is still spread over several modules. For a new HCL option, check each of these and add tests in the matching test file:
+For a new HCL option, check each of these and add tests in the matching test file:
 
-1. `ct_validation.py`: allowed keys and value rules (`_TOP_LEVEL_KEYS` or the block's key tuple).
-2. `ct.py`: `_BLOCKS` if it is a block (how includes merge it: `single`, `labelled`, `repeated`; nested blocks go in the inner dict, e.g. `bootstrap` → `internet`).
-3. `ct_model.py`: `canonicalize`; the option tables (`SCALAR_OPTIONS`, `BLOCK_OPTIONS`, `VOLUME_OPTIONS`, `ITEM_OPTIONS`, `FIREWALL_OPTIONS`: default, and reset value or `NEVER`); `config_from_api` (reading it back); `diff_config`; `_REBOOT_OPTIONS`.
-4. `ct_params.py`: API parameter mapping for create and update, and `_STEP_SHAPES` / `_CONFIG_KEYS` if it adds an API parameter (otherwise a stored plan with it is refused).
-5. `ct_checks.py`: a check, if the value refers to something on the node.
-6. `configs/ct.hcl` and `README.md`.
+1. `schema.py`: the `Option` in its table (`TOP_LEVEL` or the block's), in documentation order: kind, API name, default, reset value (`SAME`, `None` to remove, `NEVER`), `create_only`, `reboot`, `tool`. The allowed keys of `ct_validation`, the defaults/reset tables and `_REBOOT_OPTIONS` of `ct_model`, the API names of `ct_params` (also the parameters a step may carry) and the reading in `config_from_api` follow from it.
+2. `ct_validation.py`: the value rules.
+3. `ct.py`: `_BLOCKS` if it is a block (how includes merge it: `single`, `labelled`, `repeated`; nested blocks go in the inner dict, e.g. `bootstrap` → `internet`).
+4. `ct_model.py`: `canonicalize`; `config_from_api` only if the kind's conversion (`_from_api`) does not fit; `diff_config` for a new kind of block.
+5. `ct_params.py`: how it goes into the create and update parameters; `_STEP_SHAPES` for a new API path.
+6. `ct_checks.py`: a check, if the value refers to something on the node.
+7. `configs/ct.hcl` and `README.md`.
 
-`tests/schema_helpers.py` (`assert_uses_every_schema_option`) and `tests/test_ct.py::test_the_full_config_uses_every_schema_option` keep `FULL_CT` (`tests/ct/snippet.hcl`) exhaustive, including `bootstrap` and `internet`: a new option must appear in it (`password`, `password_env`, `password_file` are alternatives: exactly one is used). `tests/test_ct_model.py` compares the model's option tables with the validation key tuples. Options of this tool that are not part of the CT (`boot`, `bootstrap`) are never compared with the node.
+`tests/schema_helpers.py` (`assert_uses_every_schema_option`) and `tests/test_ct.py::test_the_full_config_uses_every_schema_option` keep `FULL_CT` (`tests/ct/snippet.hcl`) exhaustive, including `bootstrap` and `internet`: a new option must appear in it (`password`, `password_env`, `password_file` are alternatives: exactly one is used). `tests/test_schema.py` checks the schema itself (unique names, a default for every option that resets to it, create-only and tool options never reset, every API name allowed in a step, every scalar read back) and that the derived tables are the schema. Options of this tool that are not part of the CT (`boot`, `bootstrap`) are never compared with the node.
 
 ## Python conventions
 
 These are recommended defaults; follow the existing code when it differs.
 
 - Target the Python version pinned in `.venv` (3.15.2). Use modern syntax, e.g. `X | None` instead of `Optional[X]`.
-- Add type hints to all public functions, methods, and class members. The API client is typed as `pve.Api` (a `Protocol`: called with a path, returns a `Resource` with `get`/`post`/`put`/`delete`); `ty check` must pass.
-- Keep modules small and focused. The CLI entry point is `proxmox.cli:main`; keep the logic it calls in importable modules (`workflow`, the library modules) so it can be tested without invoking the CLI, and pass settings and options as values (`Settings`, `ApplyOptions`), not `argparse.Namespace`. `cli/parser.py` dispatches `ct destroy`, `ct start|shutdown|stop|restart` and `ct configure` by hand before argparse, because `ct` takes a positional config file; keep that when adding subcommands, and add `_add_global_options` to a new parser.
-- Prefer explicit, descriptive names over abbreviations. Use `snake_case` for functions and variables, `PascalCase` for classes, `UPPER_SNAKE_CASE` for constants. Kinds and statuses are `enum.StrEnum`s (`plan_model.Action`, `Op`, `CheckStatus`, `Method`; `ct_state.GuestKind`; `power.PowerAction`; `configure.Via`; `cli.parser.ApplyMode`); the older `ACTION_*`, `OP_*`, `CHECK_*`, `METHOD_*`, `VIA_*`, `KIND_*` names are aliases of their members. Data fields that come from plan files or the API stay `str` (members compare equal to their strings).
+- Add type hints to all public functions, methods, and class members. The API client is typed as `pve.Api` (a `Protocol`: called with a path, returns a `Resource` with `get`/`post`/`put`/`delete`), the node's shell as `ssh.Shell` (`run`, `check`, `read_ct_config`, `write_ct_config`); fakes in the tests satisfy them structurally. `ty check` must pass.
+- Keep modules small and focused. The CLI entry point is `proxmox.cli:main`; keep the logic it calls in importable modules (`workflow`, the library modules) so it can be tested without invoking the CLI, and pass settings and options as values (`Settings`, `ApplyOptions`), not `argparse.Namespace`. `cli/parser.py` dispatches `ct destroy`, `ct start|shutdown|stop|restart` and `ct configure` / `ct --configure` by hand before argparse, because `ct` takes a positional config file; keep that when adding subcommands, and add `_add_global_options` to a new parser.
+- Prefer explicit, descriptive names over abbreviations. Use `snake_case` for functions and variables, `PascalCase` for classes, `UPPER_SNAKE_CASE` for constants. Kinds and statuses are `enum.StrEnum`s (`plan_model.Action`, `Op`, `CheckStatus`, `Method`; `ct_state.GuestKind`, `GuestStatus`; `power.PowerAction`; `configure.Via`; `cli.parser.ApplyMode`; `schema.Kind`); the older `ACTION_*`, `OP_*`, `CHECK_*`, `METHOD_*`, `VIA_*`, `KIND_*` names are aliases of their members. Data fields that come from plan files or the API stay `str` (members compare equal to their strings).
 - Handle errors explicitly. Raise specific exceptions with actionable messages; do not swallow exceptions silently.
 - Do not use mutable default arguments or global mutable state.
-- Keep imports at module top level; avoid `import *`.
+- Keep imports at module top level; avoid `import *`. Heavy third-party libraries are `lazy import`ed (see the invariants).
 - Line length is 120 (ruff format). Do not reformat unrelated code by hand; run `uv run ruff format`.
 
 ## Testing conventions
 
-- Tests live under `tests/`. Files are named `test_*.py` and mostly follow the module they cover (`test_ssh.py`, `test_bootstrap.py`, `test_report.py`, ...), with larger areas split by topic (`test_cli.py` for global options and exit codes, `test_cli_plan.py`, `test_cli_configure.py`, `test_ct_include.py`, `test_ct_reference.py`). `stop_ct` is tested in `test_destroy.py`, `start_ct` in `test_power.py`. Put a new test next to the existing tests for that area.
+- Tests live under `tests/`. Files are named `test_*.py` and mostly follow the module they cover (`test_ssh.py` also covers `ssh_session`, `test_bootstrap.py`, `test_report.py`, `test_schema.py`, ...), with larger areas split by topic (`test_cli.py` for global options and exit codes, `test_cli_plan.py`, `test_cli_configure.py`, `test_ct_include.py`, `test_ct_reference.py`). `stop_ct` is tested in `test_destroy.py`, `start_ct` in `test_power.py`. Put a new test next to the existing tests for that area.
 - Write tests so they run without a live PVE node or network access. `tests/conftest.py` enforces this with autouse fixtures: every test runs in an empty temp directory (no real `.env`; `XDG_CONFIG_HOME` points into it, so the plan key is the test's own), the real proxmoxer client and any socket connection raise `AssertionError`, `time.sleep` never sleeps (`no_real_sleep`), and the `proxmox` logger is reset after each test (`reset_logging`), so `caplog` sees warnings.
-  - Reuse the helpers: `tests/fake_pve.py` (`FakeApi`, which also answers `status/current` from its `cluster/resources` unless a test scripts it; `FakeShell`, `alma_responses`, `forbidden`, ...), `plan_samples.py`, `samples.py`, `hcl_helpers.py`, `schema_helpers.py`, and the `pve` fixture in `test_cli_plan.py`, instead of writing new fakes. Sample HCL files are in `tests/ct/`.
+  - Reuse the helpers: `tests/fake_pve.py` (`FakeApi`, which also answers `status/current` from its `cluster/resources` unless a test scripts it; `FakeShell`, a `Shell` whose `run` refuses commands unless a subclass answers them; `alma_responses`, `forbidden`, ...), `plan_samples.py`, `samples.py`, `hcl_helpers.py`, `schema_helpers.py`, and the `pve` fixture in `test_cli_plan.py`, instead of writing new fakes. Sample HCL files are in `tests/ct/`.
   - Patch points for CLI tests: `proxmox.cli.commands.create_client` / `create_shell` (and the command functions there, looked up by name), `proxmox.workflow.configure` / `configure_ct` / `apply_plan`, `proxmox.report.use_color`. Pass `tasks.Timing(sleep=..., monotonic=...)` to anything that waits.
   - Mock or stub pyinfra: the CLI test suite replaces the runner; the connector is tested with fakes.
   - Use `tmp_path` and `monkeypatch` for filesystem and environment interaction.

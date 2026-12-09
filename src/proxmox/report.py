@@ -19,7 +19,7 @@ import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Protocol, TextIO
 
 Progress = Callable[[str], None]
 Output = Callable[[str], None]  # one line of a command's output
@@ -89,7 +89,11 @@ def redact(params: Any) -> Any:
     return params
 
 
-def use_color(stream: TextIO) -> bool:
+class Terminal(Protocol):
+    def isatty(self) -> bool: ...
+
+
+def use_color(stream: Terminal) -> bool:
     """Colour on a terminal, unless NO_COLOR is set (https://no-color.org)."""
     return stream.isatty() and not os.environ.get("NO_COLOR")
 

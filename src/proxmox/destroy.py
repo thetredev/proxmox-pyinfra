@@ -8,13 +8,13 @@ and destroys unreferenced disks that the CT owns. A running CT has to be stopped
 
 from typing import Any
 
-from proxmoxer import ResourceException
+lazy from proxmoxer import ResourceException
 
 from proxmox.ct_raw import DISK_KEY
-from proxmox.ct_state import Guest, PveReader, does_not_exist
+from proxmox.ct_state import Guest, GuestStatus, PveReader, does_not_exist
 from proxmox.pve import Api
 from proxmox.report import Progress
-from proxmox.tasks import API_ERRORS, DEFAULT_TIMING, ApplyError, Timing, require_ct, run_task, wait_until
+from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing, api_errors, require_ct, run_task, wait_until
 
 DEFAULT_GONE_TIMEOUT = 60.0  # seconds for a destroyed CT to disappear after the task ended
 
@@ -48,7 +48,7 @@ def destroy_ct(
     Nothing is retried. The CT counts as gone when its node says it does not exist.
     """
     require_ct(guest)
-    if guest.status == "running":
+    if guest.status == GuestStatus.RUNNING:
         raise ApplyError(f"{guest.label} is running; stop it first (a running CT cannot be destroyed)")
 
     progress(f"Destroying {guest.label} on node {guest.node} ...")
@@ -75,6 +75,6 @@ def _still_there(reader: PveReader, guest: Guest) -> str | None:
         if does_not_exist(exc):
             return None
         raise ApplyError(f"cannot read the state of CT {guest.vmid}: {exc}") from exc
-    except API_ERRORS as exc:
+    except api_errors() as exc:
         raise ApplyError(f"cannot read the state of CT {guest.vmid}: {exc}") from exc
     return "still there"

@@ -1,7 +1,7 @@
 """What ``proxmox ct ... --apply`` does after the plan, step by step.
 
 Apply the plan (and once more if something is left), run the ``bootstrap`` block of a new CT,
-boot the CT if that is wanted, then configure its inside with pyinfra. Nothing follows an apply
+and boot the CT if that is wanted. Nothing follows an apply
 that did not succeed. The command line's choices come in as ``ApplyOptions``; messages go to
 ``reporter`` (standard error), results are exit statuses.
 """
@@ -23,7 +23,7 @@ from proxmox.plan_render import bootstrap_lines, describe_change, render_plan
 from proxmox.power import start_ct
 from proxmox.pve import Api
 from proxmox.report import Reporter
-from proxmox.ssh import NodeShell
+from proxmox.ssh import Shell
 from proxmox.tasks import ApplyError
 
 
@@ -35,7 +35,6 @@ class ApplyOptions:
     boot: bool = False  # boot the CT afterwards, whatever `boot` says
     bootstrap: bool = False  # run the bootstrap block for an existing CT too
     bootstrap_internet: bool | None = None  # overrides `bootstrap { internet { check } }`
-    configure: Path | None = None  # the infra dir to configure the CT with afterwards
     ping: str | None = None  # the host to ping for internet access
     confirm: Confirm = lambda guest: True  # is an existing CT with the same hostname meant?
     confirm_offline: ConfirmOffline | None = None  # run booted scripts without internet?
@@ -47,33 +46,24 @@ class Connection:
 
     settings: Settings
     client: Api
-    shell: NodeShell | None
+    shell: Shell | None
 
 
 def apply_and_report(plan: Plan, node: Connection, options: ApplyOptions, reporter: Reporter) -> int:
-    """Apply (and apply again if something is left), then bootstrap, boot and configure the CT.
+    """Apply (and apply again if something is left), then bootstrap and boot the CT.
 
-    ``boot = true``, ``options.boot`` or ``options.configure`` (which needs a running CT) boot it,
-    with the CT ID the apply returned (also known for a CT that was just created).
+    ``boot = true`` or ``options.boot`` boot it, with the CT ID the apply returned (also known for
+    a CT that was just created). The inside of the CT is never configured here: that is
+    ``proxmox ct configure``.
     """
     status, vmid = apply_rounds(plan, node, options, reporter)
     if status != 0 or vmid is None:
         return status
     bootstrapped = run_bootstrap(plan, node, vmid, options, reporter)
-    wants_running = plan.desired.get("boot") or options.boot or options.configure is not None
+    wants_running = plan.desired.get("boot") or options.boot
     if wants_running and not bootstrapped:
         start_ct(node.client, plan.node, vmid, progress=reporter)
-    if options.configure is None:
-        return status
-    reporter(f"\nConfiguring CT {vmid} with {options.configure} ...")
-    return configure_ct(
-        node,
-        reporter,
-        infra=options.configure,
-        vmid=vmid,
-        just_booted=True,
-        ping=options.ping or INTERNET_HOST,
-    )
+    return status
 
 
 def run_bootstrap(plan: Plan, node: Connection, vmid: int, options: ApplyOptions, reporter: Reporter) -> bool:
@@ -192,14 +182,12 @@ def configure_ct(
     wait_timeout: float = DEFAULT_WAIT_TIMEOUT,
     via: str = VIA_AUTO,
     start_stopped: Callable[[Guest], None] = lambda guest: None,
-    just_booted: bool = False,
     ping: str = INTERNET_HOST,
 ) -> int:
     """Run the configure routine (``proxmox ct configure``) with the given settings.
 
     A stopped CT is not waited for: ``start_stopped`` is asked whether it may be started (it
-    raises if not; by default it may); then it is started. ``just_booted``: the CT was started a moment ago, so the
-    cluster may still list it as stopped; it is not asked about and the wait finds out when it runs.
+    raises if not; by default it may); then it is started.
     """
     ssh = node.settings.ssh
     shell = node.shell
@@ -225,7 +213,7 @@ def configure_ct(
         progress=reporter,  # flushed at once: before pyinfra's own output
         via=via,
         node_login=NodeLogin(ssh.host, ssh.user, ssh.port) if ssh else None,
-        start=None if just_booted else start,
+        start=start,
         internet=(lambda guest: check_internet(shell.run, guest, ping)) if shell else None,
         internet_host=ping,
     )

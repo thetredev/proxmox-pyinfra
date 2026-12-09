@@ -252,6 +252,9 @@ class FakeShell:
         self.reads: list[tuple[str, int]] = []
         self.writes: list[tuple[str, int, str]] = []
 
+    def run(self, command, *, stdin=None, timeout=None, on_output=None):
+        raise AssertionError(f"this fake runs no commands: {command}")  # subclasses answer them
+
     def check(self) -> Check:
         if self.error:
             return Check("lxc", "failed", str(self.error))

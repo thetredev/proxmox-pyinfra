@@ -15,22 +15,20 @@ so a chatty command cannot block on a full channel, and every command has a time
 The connection is made when the first command runs.
 """
 
-import base64
 import hashlib
 import logging
 import shlex
 import time
 from collections.abc import Callable
-from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 
-import paramiko
-from proxmoxer.backends.ssh_paramiko import SshParamikoSession
+lazy import paramiko
 
 from proxmox.config import SshConfig
 from proxmox.ct_raw import conf_path
 from proxmox.plan_model import CHECK_FAILED, CHECK_OK, Check
 from proxmox.report import Output
+lazy from proxmox.ssh_session import connect_with_public_key
 
 log = logging.getLogger(__name__)
 
@@ -38,7 +36,6 @@ CONNECT_TIMEOUT = 10  # seconds
 LOCK_TIMEOUT = 10  # seconds to wait for Proxmox's own lock on the CT config
 DEFAULT_TIMEOUT = 120.0  # seconds a command may take, unless the caller says otherwise
 READ_INTERVAL = 0.05  # seconds between looks at a channel that has nothing to read
-_CHUNK = 32768
 
 # Arguments: the config file, the lock file, the digest the file must have. The new content comes
 # on standard input. Refuses to write if the file changed since it was read (Proxmox and this tool
@@ -63,146 +60,20 @@ EXIT_CHANGED = 3
 STDIN_SCRIPT = 'script=$(cat)\neval "$script"\n'
 
 
-def _real_sleep(seconds: float) -> None:
-    time.sleep(seconds)  # looked up when called: the test suite replaces time.sleep
-
-
 class ShellError(Exception):
     """A command on the node could not be run, or failed."""
 
 
-class PublicKeySession(SshParamikoSession):
-    """proxmoxer's paramiko session, logging in with the agent key that matches a public key."""
-
-    def __init__(self, host: str, user: str, public_key: Path, port: int, timeout: int):
-        self.public_key_file = public_key
-        super().__init__(host, user, port=port, timeout=timeout)  # connects
-
-    def _connect(self) -> paramiko.SSHClient:
-        client = paramiko.SSHClient()
-        client.load_system_host_keys()
-        client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        agent = paramiko.Agent()
-        try:
-            # The key signs the login through the agent, so the agent stays open until connected.
-            client.connect(
-                self.host,
-                username=self.user,
-                pkey=self._agent_key(agent),
-                allow_agent=False,
-                look_for_keys=False,
-                timeout=self.timeout,
-                port=self.port,
-            )
-        finally:
-            agent.close()
-        return client
-
-    def _agent_key(self, agent: paramiko.Agent) -> paramiko.AgentKey:
-        try:
-            fields = self.public_key_file.read_text(encoding="utf-8").split()
-            wanted = base64.b64decode(fields[1], validate=True)
-        except (OSError, IndexError, ValueError) as exc:
-            raise ShellError(f"{self.public_key_file} is not an OpenSSH public key file") from exc
-        for key in agent.get_keys():
-            if key.asbytes() == wanted:
-                return key
-        raise ShellError(
-            f"the SSH agent has no private key for {self.public_key_file}; load it with ssh-add (is SSH_AUTH_SOCK set?)"
-        )
-
-    def run(
-        self,
-        command: list[str],
-        *,
-        stdin: bytes | None = None,
-        timeout: float | None = DEFAULT_TIMEOUT,
-        on_output: Output | None = None,
-        sleep: Callable[[float], None] = _real_sleep,
-        monotonic: Callable[[], float] = time.monotonic,
-    ) -> tuple[str, str, int]:
-        """Run a command; returns its output, error output and exit status.
-
-        ``stdin`` is sent to the command, then its standard input is closed (also without
-        ``stdin``, so nothing waits for input). ``on_output`` gets every line of output as it
-        arrives. A command that runs longer than ``timeout`` seconds (None: no limit) is
-        abandoned with a ShellError; it may still run on the node.
-        """
-        transport = self.ssh_client.get_transport()
-        if transport is None:
-            raise paramiko.SSHException("the connection is closed")
-        channel = transport.open_session()
-        try:
-            channel.settimeout(timeout)
-            channel.exec_command(shlex.join(command))
-            if stdin:
-                channel.sendall(stdin)
-            channel.shutdown_write()
-            return _collect(channel, command, timeout, on_output, sleep, monotonic)
-        finally:
-            channel.close()
-
-
-def _collect(
-    channel: Any,
-    command: list[str],
-    timeout: float | None,
-    on_output: Output | None,
-    sleep: Callable[[float], None],
-    monotonic: Callable[[], float],
-) -> tuple[str, str, int]:
-    """Read both streams of ``channel`` until the command has exited and everything is read."""
-    streams = {"stdout": _Stream(on_output), "stderr": _Stream(on_output)}
-    deadline = None if timeout is None else monotonic() + timeout
-    while True:
-        # Looked at before reading: the exit status arrives after all output, so once it is
-        # there, a read that finds nothing means everything has been read.
-        exited = channel.exit_status_ready()
-        busy = False
-        if channel.recv_ready():
-            streams["stdout"].feed(channel.recv(_CHUNK))
-            busy = True
-        if channel.recv_stderr_ready():
-            streams["stderr"].feed(channel.recv_stderr(_CHUNK))
-            busy = True
-        if exited and not busy:
-            break
-        if deadline is not None and monotonic() >= deadline:
-            raise ShellError(f"{_short(command)} did not finish within {timeout:g} seconds; it was abandoned")
-        if not busy:
-            sleep(READ_INTERVAL)
-    return streams["stdout"].text(), streams["stderr"].text(), channel.recv_exit_status()
-
-
-class _Stream:
-    """The output of one stream, collected; complete lines go to ``on_output`` as they arrive."""
-
-    def __init__(self, on_output: Output | None) -> None:
-        self._data = bytearray()
-        self._on_output = on_output
-        self._sent = 0  # bytes already passed on as lines
-
-    def feed(self, data: bytes) -> None:
-        self._data += data
-        if self._on_output is None:
-            return
-        end = self._data.rfind(b"\n") + 1
-        if end > self._sent:
-            # split at newlines only: a "\r" (a progress bar) stays part of its line
-            for line in self._data[self._sent : end - 1].decode("utf-8", "replace").split("\n"):
-                self._on_output(line)
-            self._sent = end
-
-    def text(self) -> str:
-        if self._on_output is not None and self._sent < len(self._data):
-            self._on_output(self._data[self._sent :].decode("utf-8", "replace"))
-            self._sent = len(self._data)
-        return self._data.decode("utf-8", "replace")
-
-
-def _short(command: list[str]) -> str:
-    text = shlex.join(command)
-    return f"`{text}`" if len(text) <= 80 else f"`{text[:77]}...`"
+def loggable(command: list[str]) -> str:
+    """``command`` for a log line: a script argument (one with a newline) is shown as its size and
+    SHA-256 instead of its text, which is long and not for the log."""
+    shown = [
+        f"<script: {len(argument.encode())} bytes, sha256 {hashlib.sha256(argument.encode()).hexdigest()[:12]}>"
+        if "\n" in argument
+        else shlex.quote(argument)
+        for argument in command
+    ]
+    return " ".join(shown)
 
 
 class Session(Protocol):
@@ -221,16 +92,31 @@ class Session(Protocol):
 Connect = Callable[[SshConfig], Session]
 
 
-def connect_with_public_key(config: SshConfig) -> PublicKeySession:
-    return PublicKeySession(config.host, config.user, config.public_key, config.port, CONNECT_TIMEOUT)
+class Shell(Protocol):
+    """What the rest of the code needs of the node's shell (``NodeShell``; a fake in tests)."""
+
+    def run(
+        self,
+        command: list[str],
+        *,
+        stdin: bytes | None = ...,
+        timeout: float | None = ...,
+        on_output: Output | None = ...,
+    ) -> tuple[str, str, int]: ...
+
+    def check(self) -> Check: ...
+
+    def read_ct_config(self, node: str, vmid: int) -> str: ...
+
+    def write_ct_config(self, node: str, vmid: int, previous: str, text: str) -> None: ...
 
 
 class NodeShell:
     """Reads and writes CT config files on the node as the configured SSH user (root)."""
 
-    def __init__(self, config: SshConfig, connect: Connect = connect_with_public_key) -> None:
+    def __init__(self, config: SshConfig, connect: Connect | None = None) -> None:
         self._config = config
-        self._connect = connect
+        self._connect = connect  # None: ssh_session.connect_with_public_key, imported when needed
         self._session: Session | None = None
 
     def run(
@@ -248,7 +134,7 @@ class NodeShell:
         started = time.monotonic()
         try:
             if self._session is None:
-                self._session = self._connect(self._config)
+                self._session = (self._connect or connect_with_public_key)(self._config)
             result = self._session.run(command, stdin=stdin, timeout=timeout, on_output=on_output)
         except (paramiko.SSHException, OSError, EOFError) as exc:
             self._session = None
@@ -257,8 +143,8 @@ class NodeShell:
             ) from exc
         log.debug(
             "ssh %s%s: exit status %d (%.2f s)",
-            shlex.join(command),
-            f" <{len(stdin)} bytes>" if stdin else "",
+            loggable(command),
+            f" <{len(stdin)} bytes on stdin>" if stdin else "",
             result[2],
             time.monotonic() - started,
         )

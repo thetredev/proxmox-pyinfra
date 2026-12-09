@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
-from proxmoxer import ProxmoxAPI
+lazy from proxmoxer import ProxmoxAPI
 
 from proxmox.config import PveConfig
 from proxmox.report import redact

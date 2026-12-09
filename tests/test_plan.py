@@ -91,7 +91,7 @@ def test_a_firewall_that_cannot_be_read_is_skipped_if_the_config_has_none():
     plan, _ = build(responses, config)
 
     assert not any(c.path.startswith("firewall") for c in plan.changes)
-    assert "firewall" not in plan.prior
+    assert plan.prior is not None and "firewall" not in plan.prior
     (check,) = [check for check in plan.checks if check.subject == "firewall"]
     assert check.status == "unchecked"  # said, never silently treated as fine
     assert check.detail.startswith("could not be read: 403 Forbidden (does the token have VM.Audit?)")
@@ -372,6 +372,7 @@ def test_a_matching_ct_has_its_raw_options_checked_over_ssh():
     assert plan.action == ACTION_NONE and plan.ok
     (check,) = [check for check in plan.checks if check.subject == "lxc"]
     assert "written over SSH as root@pve" in check.detail
+    assert plan.prior is not None
     assert plan.prior["lxc"] == {"cgroup2": {"devices_allow": ["c 10:200 rwm"], "devices_deny": ["b *:* m"]}}
 
 

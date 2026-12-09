@@ -16,6 +16,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+from proxmox import schema
 from proxmox.config import ConfigError
 from proxmox.ct_raw import is_device_entry
 from proxmox.pve_firewall_data import (
@@ -26,6 +27,7 @@ from proxmox.pve_firewall_data import (
     PROTOCOL_NUMBERS,
     SERVICE_NAMES,
 )
+from proxmox.schema import Kind
 
 OSTYPES = frozenset(
     {
@@ -63,143 +65,36 @@ _ICMP_TYPES_BY_PROTO = {
 }
 _MACROS_BY_LOWERCASE = {name.lower(): name for name in MACRO_NAMES}
 
-_TOP_LEVEL_KEYS = (
-    # identity and placement
-    "hostname",
-    "vmid",
-    "node",
-    "pool",
-    "description",
-    "tags",
-    # creation
-    "ostemplate",
-    "password",
-    "password_env",
-    "password_file",
-    "ssh_public_keys",
-    "start",
-    "ha_managed",
-    # after applying
-    "boot",
-    # general behaviour
-    "ostype",
-    "architecture",
-    "unprivileged",
-    "start_on_boot",
-    "protection",
-    "template",
-    "debug",
-    "console",
-    "console_mode",
-    "tty",
-    "entrypoint",
-    "environment",
-    "hookscript",
-    "timezone",
-    # blocks
-    "features",
-    "cpu",
-    "memory",
-    "startup",
-    "rootfs",
-    "mount_point",
-    "devices",
-    "device",
-    "dns",
-    "network",
-    "firewall",
-    "lxc",
-    "bootstrap",
-)
-_BOOLEAN_OPTIONS = (
-    "unprivileged",
-    "start_on_boot",
-    "protection",
-    "template",
-    "debug",
-    "console",
-    "start",
-    "ha_managed",
-    "boot",
-)
-_FEATURE_FLAGS = ("force_rw_sys", "fuse", "keyctl", "mknod", "nesting")
-_FEATURES_KEYS = (*_FEATURE_FLAGS, "mount")
-_CPU_KEYS = ("cores", "limit", "units")
-_MEMORY_KEYS = ("dedicated", "swap")
-_STARTUP_KEYS = ("order", "up", "down")
-_VOLUME_KEYS = (
-    "volume",
-    "storage",
-    "size",
-    "acl",
-    "idmap",
-    "mount_options",
-    "quota",
-    "replicate",
-    "read_only",
-    "shared",
-)
-_VOLUME_FLAGS = ("acl", "quota", "replicate", "read_only", "shared")
-_ROOTFS_KEYS = _VOLUME_KEYS
-_MOUNT_POINT_KEYS = (*_VOLUME_KEYS, "backup", "keepattrs")
-_DEVICE_KEYS = ("deny_write", "gid", "mode", "uid")
-_DNS_KEYS = ("domain", "servers")
-_NETWORK_KEYS = (
-    "name",
-    "type",
-    "bridge",
-    "firewall",
-    "mac_address",
-    "mtu",
-    "ip",
-    "gateway",
-    "ip6",
-    "gateway6",
-    "vlan_tag",
-    "trunks",
-    "rate_limit",
-    "link_down",
-    "host_managed",
-)
-_NETWORK_FLAGS = ("firewall", "link_down", "host_managed")
-_FIREWALL_FLAGS = ("enable", "radv", "dhcp", "ipfilter", "macfilter", "ndp")
-_FIREWALL_KEYS = (
-    *_FIREWALL_FLAGS,
-    "log_level_in",
-    "log_level_out",
-    "policy_in",
-    "policy_out",
-    "rule",
-    "alias",
-    "ipset",
-)
-_ALIAS_KEYS = ("cidr", "comment")
-_IPSET_KEYS = ("comment", "entry")
-_IPSET_ENTRY_KEYS = ("cidr", "nomatch", "comment")
-_RULE_KEYS = (
-    "type",
-    "action",
-    "iface",
-    "enable",
-    "comment",
-    "log",
-    "ipversion",
-    "proto",
-    "macro",
-    "source",
-    "sport",
-    "dest",
-    "dport",
-    "icmp_type",
-)
-_GROUP_RULE_KEYS = ("type", "action", "iface", "enable", "comment")
-_BOOTSTRAP_SCRIPT_KEYS = ("initial", "booted")
-_BOOTSTRAP_KEYS = (*_BOOTSTRAP_SCRIPT_KEYS, "timeout", "internet")
-_INTERNET_KEYS = ("check", "host", "timeout")
+# The keys each block allows come from the schema (proxmox.schema), in its order.
+_TOP_LEVEL_KEYS = schema.names(schema.TOP_LEVEL)
+_BOOLEAN_OPTIONS = schema.names(option for option in schema.TOP_LEVEL if option.kind is Kind.BOOL)
+_FEATURE_FLAGS = schema.names(option for option in schema.FEATURES if option.kind is Kind.BOOL)
+_FEATURES_KEYS = schema.names(schema.FEATURES)
+_CPU_KEYS = schema.names(schema.CPU)
+_MEMORY_KEYS = schema.names(schema.MEMORY)
+_STARTUP_KEYS = schema.names(schema.STARTUP)
+_VOLUME_KEYS = schema.names(schema.VOLUME)
+_VOLUME_FLAGS = schema.names(option for option in schema.VOLUME if option.kind is Kind.BOOL)
+_ROOTFS_KEYS = schema.names(schema.ROOTFS)
+_MOUNT_POINT_KEYS = schema.names(schema.MOUNT_POINT)
+_DEVICE_KEYS = schema.names(schema.DEVICE)
+_DNS_KEYS = schema.names(schema.DNS)
+_NETWORK_KEYS = schema.names(schema.NETWORK)
+_NETWORK_FLAGS = schema.names(option for option in schema.NETWORK if option.kind is Kind.BOOL)
+_FIREWALL_FLAGS = schema.names(option for option in schema.FIREWALL_OPTIONS if option.kind is Kind.BOOL)
+_FIREWALL_KEYS = schema.names(schema.FIREWALL)
+_ALIAS_KEYS = schema.ALIAS
+_IPSET_KEYS = schema.IPSET
+_IPSET_ENTRY_KEYS = schema.IPSET_ENTRY
+_RULE_KEYS = schema.RULE
+_GROUP_RULE_KEYS = schema.GROUP_RULE
+_BOOTSTRAP_SCRIPT_KEYS = schema.BOOTSTRAP_SCRIPTS
+_BOOTSTRAP_KEYS = schema.BOOTSTRAP
+_INTERNET_KEYS = schema.INTERNET
 _MAX_INTERNET_TIMEOUT = 86400  # seconds
 MAX_SCRIPT_TIMEOUT = 86400  # seconds a bootstrap script may be given
-_LXC_KEYS = ("cgroup2",)
-_CGROUP2_KEYS = ("devices_allow", "devices_deny")
+_LXC_KEYS = schema.LXC
+_CGROUP2_KEYS = schema.CGROUP2
 
 _MAX_DESCRIPTION_LENGTH = 8192
 _MIN_VMID, _MAX_VMID = 100, 999999999

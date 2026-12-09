@@ -13,8 +13,8 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
-import requests
-from proxmoxer import ResourceException
+lazy import requests
+lazy from proxmoxer import ResourceException
 
 from proxmox.ct_state import KIND_CT, Guest
 from proxmox.pve import Api
@@ -25,12 +25,17 @@ log = logging.getLogger(__name__)
 DEFAULT_TASK_TIMEOUT = 1800.0  # seconds; creating a CT from a large template can take a while
 DEFAULT_POLL_INTERVAL = 2.0  # the longest pause between two looks
 FIRST_POLL_INTERVAL = 0.25  # most tasks end within a second: look early, then less often
-API_ERRORS = (ResourceException, requests.RequestException)
 
 
 def real_sleep(seconds: float) -> None:
     """``time.sleep``, looked up when called (the test suite replaces it so no test sleeps)."""
     time.sleep(seconds)
+
+
+def api_errors() -> tuple[type[Exception], ...]:
+    """What a failed API call raises. A function, not a tuple, so that proxmoxer and requests are
+    only imported once an error is matched (an ``except`` clause evaluates it only then)."""
+    return (ResourceException, requests.RequestException)
 
 
 class ApplyError(Exception):
@@ -84,7 +89,7 @@ def run_task(
     """
     try:
         result = getattr(api(path), method.lower())(**(params or {}))
-    except API_ERRORS as exc:
+    except api_errors() as exc:
         raise ApplyError(f"{failure}: {exc}" if failure else str(exc)) from exc
     if is_upid(result):
         wait_for_task(api, result, timing)
@@ -119,7 +124,7 @@ def wait_for_task(api: Api, upid: str, timing: Timing = DEFAULT_TIMING) -> None:
     def look() -> str | None:
         try:
             status = api(f"nodes/{node}/tasks/{upid}/status").get() or {}
-        except API_ERRORS as exc:
+        except api_errors() as exc:
             raise ApplyError(f"cannot read the state of task {upid}: {exc}") from exc
         if status.get("status") != "stopped":
             return "running"
@@ -140,7 +145,7 @@ def wait_for_task(api: Api, upid: str, timing: Timing = DEFAULT_TIMING) -> None:
 def _task_log_tail(api: Api, node: str, upid: str) -> str:
     try:
         lines = api(f"nodes/{node}/tasks/{upid}/log").get(limit=20) or []
-    except API_ERRORS as exc:
+    except api_errors() as exc:
         return f" (the task log is not available: {exc})"
     text = "\n".join(f"    {sanitize(str(line.get('t', '')))}" for line in lines[-10:])
     return f"; last log lines:\n{text}" if text else ""

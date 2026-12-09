@@ -3,7 +3,7 @@
 Scope: everything under `src/proxmox/` (about 6.8k lines, 3,612 statements), `tests/`, `configs/ct.hcl`,
 `README.md`, `AGENTS.md`, `pyproject.toml` and `.gitlab-ci.yml`, as of commit `04987ba`.
 
-This is the review plan. Each item carries its implementation status (a line under its heading, and the Status column of the table). The summary of what is and is not done is in **Implementation status** at the end. Nothing has been committed.
+This is the review plan. Each item carries its implementation status (a line under its heading, and the Status column of the table); the summary is in **Implementation status** at the end.
 
 ## Baseline
 
@@ -45,25 +45,25 @@ code easier to read, not fixing broken behaviour.
 | S5 | Security | Medium | S | Password handling: printed by `--json`, stored in plan files, and redaction only matches one path | Done |
 | S6 | Security | Low | S | Terminal escape sequences from node data are printed unescaped | Done |
 | S7 | Security | Low | S | TLS: the README recommends `VERIFY_SSL=false`; there is no CA bundle or pinning option | Done |
-| S8 | Security | Low | S | Hygiene: `clean_env` uses a deny-list; temp files on the node use default permissions | Partly |
+| S8 | Security | Low | S | Hygiene: `clean_env` uses a deny-list; temp files on the node use default permissions | Done |
 | L1 | Logic | Medium | S | `destroy_ct` checks cluster resources right after the task finishes, although the code elsewhere says they lag | Done |
 | L2 | Logic | Medium | S | SSH commands have no timeout, and stdout is read before stderr (possible hang) | Done |
 | L3 | Logic | Medium | S | A firewall that cannot be read is silently left out of the plan | Done |
 | L4 | Logic | Low | S | `bootstrap` assumes the default unprivileged ID map (100000:65536) | Done |
 | L5 | Logic | Low | S | `_remove_on_node` can raise in `finally` and hide the real error | Done |
 | L6 | Logic | Low | S | Condition expressions that are hard to read (tri-state `--apply`, `keep_zero`, ...) | Done |
-| G1 | Logging | Medium | M | Add a `Reporter` and `logging` with `-v`/`-q`/`--debug`, one stream policy, and redaction | Partly |
+| G1 | Logging | Medium | M | Add a `Reporter` and `logging` with `-v`/`-q`/`--debug`, one stream policy, and redaction | Done |
 | G2 | Logging | Medium | S | Handle Ctrl-C: report how far an apply got; show `error_locations` only with `--debug` | Done |
 | R1 | Readability | Medium | M | Remove the repeated helpers (guest lookup ×9, task wait ×5, "is a CT" check ×7, status polling ×3) | Done |
-| R2 | Readability | Medium | L | Keep the option schema in one place; today it is spread over 5 modules with diverging tables | Partly |
+| R2 | Readability | Medium | L | Keep the option schema in one place; today it is spread over 5 modules with diverging tables | Done |
 | R3 | Readability | Medium | M | Split `cli.py`; stop passing `argparse.Namespace` into orchestration code | Done |
-| R4 | Readability | Low | S | Use `StrEnum` for the string constants; add a `Protocol` for the API client | Partly |
+| R4 | Readability | Low | S | Use `StrEnum` for the string constants; add a `Protocol` for the API client | Done |
 | R5 | Readability | Low | S | Fix stale docstrings, misplaced comments, names and README rendering | Done |
 | A1 | AI notes | Medium | S | `AGENTS.md` was rewritten (architecture, invariants, checklist); keep it true as the other items land | Done |
 | P1 | Performance | Low | S | Look up one CT and poll its status instead of listing the whole cluster each time | Done |
 | P2 | Performance | Low | S | Stream `bootstrap` output; stop the pyinfra connector buffering whole files in memory | Done |
-| P3 | Performance | Low | S | Poll tasks adaptively; import heavy modules lazily for offline commands | Partly |
-| T1 | Tooling | Medium | S | Add ruff (lint and format, line length 120) and `ty` to dev dependencies, `pyproject.toml` and CI | Partly |
+| P3 | Performance | Low | S | Poll tasks adaptively; import heavy modules lazily for offline commands | Done |
+| T1 | Tooling | Medium | S | Add ruff (lint and format, line length 120) and `ty` to dev dependencies, `pyproject.toml` and CI | Done |
 | T2 | Tooling | Low | S | Coverage data file is published to Pages; raise the coverage gate to match reality | Done |
 
 Effort: S is under half a day, M is about a day, L is several days.
@@ -239,7 +239,7 @@ script output. Colour codes stay, because they are added after sanitising.
 
 ### S8: Smaller hygiene items (Low)
 
-**Status: partly.** Done: the temporary directory on the node is made with `mktemp -d` and removed afterwards; the plan read from stdin is limited to 64 MiB. Not done: `clean_env` is still a deny-list (widened to `PROXMOX_TOKEN*` and `*_TOKEN_VALUE`); the allow-list alternative was not implemented.
+**Status: done.** The temporary directory on the node is made with `mktemp -d` and removed afterwards; the plan read from stdin is limited to 64 MiB. Of the two ways for `clean_env`, the first was chosen (decided with the user): it stays a deny-list, widened to `PROXMOX_TOKEN*` and `*_TOKEN_VALUE`, so a deploy still sees its own variables. The allow-list is not wanted.
 
 - **`clean_env` uses a deny-list** (`configure.py:34, 522-524`). It strips three names. Also
   strip any `PROXMOX_TOKEN*` and `*_TOKEN_VALUE`, or switch to an allow-list (PATH, HOME,
@@ -364,7 +364,7 @@ These are not bugs, but each one takes a second read.
 
 ### G1: One reporting path, with levels and redaction (Medium)
 
-**Status: partly.** Done: `report.Reporter`, `logging` under `proxmox`, `-v`/`-q`/`--debug`/`--log-file`, progress on stderr, redaction in logs and error messages. Not done: item 3 asked that the SSH debug log redact script bodies. `NodeShell.run` logs the full argv, which includes the write script text (not the config content).
+**Status: done.** `report.Reporter`, `logging` under `proxmox`, `-v`/`-q`/`--debug`/`--log-file`, progress on stderr, redaction in logs and error messages. The SSH debug log shows a script argument as its size and SHA-256 (`ssh.loggable`), never its text.
 
 **Today:**
 - 35 `print` calls in `cli.py`. Library code receives `progress=print` or a lambda.
@@ -439,7 +439,7 @@ imports from `plan`.
 
 ### R2: Keep the option schema in one place (Medium–Large)
 
-**Status: partly.** Done: step 1, each defaults/reset pair is derived from one option table in `ct_model`. Not done: step 2 (no `schema.py`; validation and the model still keep separate key lists) and step 3. Step 4 is partly there: `test_ct_model.py` checks the model tables against the validation tuples, not every `_TOP_LEVEL_KEYS` key against a schema.
+**Status: done.** `proxmox/schema.py` has every option once (HCL name, API name, kind, default, reset value, create-only, needs reboot, tool option). Derived from it: the allowed keys of `ct_validation`, the defaults and reset tables and `_REBOOT_OPTIONS` of `ct_model`, the API names and step parameters of `ct_params`; `config_from_api` reads options by their API name and kind (`ct_model._read_options`). `tests/test_schema.py` checks the schema and that the derived tables are it. Kept as code on purpose: the value rules (`ct_validation`), and the readers whose values need more than their kind (`description`, `dns`, `trunks`, the MAC address, `features`, which keeps flags the schema does not know).
 
 Adding or changing a single CT option today touches up to six places, each with its own table:
 
@@ -494,7 +494,7 @@ deep, which hides which options they actually use.
 
 ### R4: Types (Low)
 
-**Status: partly.** Done: `StrEnum`s for actions, operations, check statuses, methods, power actions, guest kind and the configure `Via`; `pve.Api`/`Resource` protocols; typed payload loading in `Plan.from_payload`. Not done: `Guest.status` is still `str | None`. `ty` checks `src/` only; the test fakes are not checked.
+**Status: done.** `StrEnum`s for actions, operations, check statuses, methods, power actions, guest kind and status (`GuestStatus`; `Guest.status` stays text, as the API can report other states), the configure `Via`; `pve.Api`/`Resource` and `ssh.Shell` protocols; typed payload loading in `Plan.from_payload`. ty checks `src/` and `tests/`, the tests with a per-file baseline in `[[tool.ty.overrides]]`.
 
 - Use `enum.StrEnum` for `ACTION_*`, `OP_*`, `CHECK_*`, `METHOD_*`, `VIA_*`, the power actions,
   `Guest.kind` and `Guest.status`. `StrEnum` values are `str`, so msgpack payloads and string
@@ -605,7 +605,7 @@ for every single-CT lookup, including inside polling loops (`destroy.stop_ct` se
 
 ### P3: Small wins (Low)
 
-**Status: partly.** Done: adaptive task polling (0.25 s, doubling, capped at 2 s); the config is read and parsed once for both the config and its digest (`ct.load_ct_config_with_digest`). Not done: lazy imports to speed up start-up.
+**Status: done.** Adaptive task polling (0.25 s, doubling, capped at 2 s); the config is read and parsed once for both the config and its digest (`ct.load_ct_config_with_digest`); paramiko, proxmoxer, requests and msgpack are PEP 810 `lazy import`s, so `--json` and `--help` never load them (importing `proxmox.cli` went from about 150 ms to about 65 ms; `tests/test_cli.py` checks it).
 
 - `wait_for_task` polls at a fixed 2 s. Most PVE tasks (start, small resize) finish in under
   a second. Poll at 0.25 s, then 0.5 s, 1 s, and cap at 2 s. That saves about 1.5 s per task
@@ -625,7 +625,7 @@ for every single-CT lookup, including inside polling loops (`destroy.stop_ct` se
 
 ### T1: Lint, format and type-check (Medium)
 
-**Status: partly.** Done: ruff for lint and format (line length 120; `T20` outside `cli/`), ty pinned to 1.2.0, `[tool.ruff]` and `[tool.ty]` in `pyproject.toml`, the CI `lint` job. Not done: the formatting-only commit (nothing is committed; the reformat is in the working tree); ty covers `src/` only; the rule set has more ignores than planned (listed with reasons in `pyproject.toml`).
+**Status: done.** ruff for lint and format (line length 120; `T20` outside `cli/`), ty pinned to 1.2.0 and checking `src/` and `tests/`, `[tool.ruff]` and `[tool.ty]` in `pyproject.toml`, the CI `lint` job. The formatting-only commit was superseded: the reformat landed together with the rest in commit `3897b3c`. The rule set has more ignores than planned (listed with reasons in `pyproject.toml`).
 
 - `uv add --dev ruff ty` (decided: ruff for lint and format, `ty` for type checking; no mypy or
   pyright). Configure everything in `pyproject.toml` (`[tool.ruff]`, `[tool.ruff.lint]`,
@@ -692,20 +692,16 @@ No open questions remain.
 
 ## Implementation status
 
-Work was done in one pass, not in the phases of "Suggested order of work", and nothing is committed.
+Every item is done. The work was done in two passes, not in the phases of "Suggested order of
+work"; the first pass was committed as `3897b3c`.
 
-**Done (all items of these areas):** S1–S7, L1–L6, G2, R1, R3, R5, A1, P1, P2, T2. S8 and the other partly-done items are listed below.
+**Choices within the plan:**
+- S8: of the two ways for `clean_env`, the deny-list (widened) was chosen; the allow-list is not
+  wanted, because a deploy would no longer see its own variables.
+- R3: explicit `proxmox ct <subcommand>` syntax stays out of scope, as decided.
+- T1: the separate formatting commit was superseded by `3897b3c`; the ruff rule set ignores more
+  rules than planned (documented in `pyproject.toml`).
 
-**Partly done:**
-- S8: the allow-list alternative for `clean_env` was not implemented; the deny-list was widened.
-- G1: item 3 (redact script bodies in the SSH debug log) is not done. `NodeShell.run` logs the full argv, which includes the write script text. Config content is not logged.
-- R2: steps 2 and 3 (a `schema.py` that all modules read) are not done; step 4 is only partly covered.
-- R4: `Guest.status` is still a string.
-- P3: lazy imports are not done.
-- T1: the formatting-only commit was not made, and `ty` checks `src/` only. The `pyproject.toml` comment on the `ty` scope is stale now that the API has a protocol.
-
-**Not done, as decided:** explicit `proxmox ct <subcommand>` syntax (R3).
-
-**Deviations from the plan:** the S8 and T1 choices above; the ruff rule set ignores more rules than planned (documented in `pyproject.toml`).
-
-**Correction to the earlier summary:** that summary said the work was complete except for three items. The open list above is longer: R2 steps 2–3, P3 lazy imports, R4 `Guest.status`, G1 item 3, the S8 allow-list choice and the T1 formatting commit.
+**Kept as code, not in the schema (R2):** the value rules of `ct_validation`, and the API readers
+that need more than an option's kind (`description`, `dns`, `trunks`, the MAC address, and
+`features`, which keeps flags the schema does not know).

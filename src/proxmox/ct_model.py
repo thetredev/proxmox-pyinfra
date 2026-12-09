@@ -17,155 +17,60 @@ volume name, ...) are never reset (see the ``_RESET_*`` tables) and never show u
 import copy
 import ipaddress
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from proxmox import schema
 from proxmox.ct_validation import ALIAS_REFERENCE
 from proxmox.plan_model import OP_ADD, OP_CHANGE, OP_REMOVE, Change
 from proxmox.pve_firewall_data import MACRO_NAMES
+from proxmox.schema import Kind, Option
+
+# The tables of this module are views of the schema (proxmox.schema), which has every option's
+# default, reset value, API name and whether it needs a reboot.
+_TOP = schema.by_name(schema.TOP_LEVEL)
+_COMPARED_SCALARS = (Kind.TEXT, Kind.BOOL, Kind.INT, Kind.NUMBER, Kind.LIST, Kind.MAP)
 
 # Options that only matter when a CT is created; they are not part of a CT's config afterwards.
-CREATE_ONLY_KEYS = (
-    "vmid",
-    "node",
-    "pool",
-    "ostemplate",
-    "password",
-    "password_env",
-    "password_file",
-    "ssh_public_keys",
-    "start",
-    "ha_managed",
-)
+CREATE_ONLY_KEYS = schema.names(option for option in schema.TOP_LEVEL if option.create_only)
 # Options of this tool, not of the CT: what to do once an apply has succeeded. Never compared.
-APPLY_ONLY_KEYS = ("boot",)
-SCALAR_KEYS = (
-    "hostname",
-    "description",
-    "tags",
-    "ostype",
-    "architecture",
-    "unprivileged",
-    "start_on_boot",
-    "protection",
-    "template",
-    "debug",
-    "console",
-    "console_mode",
-    "tty",
-    "entrypoint",
-    "environment",
-    "hookscript",
-    "timezone",
+APPLY_ONLY_KEYS = schema.names(option for option in schema.TOP_LEVEL if option.tool and option.kind is Kind.BOOL)
+SCALAR_KEYS = schema.names(
+    option
+    for option in schema.TOP_LEVEL
+    if option.kind in _COMPARED_SCALARS and not option.create_only and not option.tool
 )
-BLOCK_KEYS = ("features", "cpu", "memory", "startup", "rootfs", "dns")
-FIREWALL_OPTION_KEYS = (
-    "enable",
-    "radv",
-    "dhcp",
-    "ipfilter",
-    "macfilter",
-    "ndp",
-    "log_level_in",
-    "log_level_out",
-    "policy_in",
-    "policy_out",
-)
+BLOCK_KEYS = schema.names(option for option in schema.TOP_LEVEL if option.kind is Kind.BLOCK)
+FIREWALL_OPTION_KEYS = schema.names(schema.FIREWALL_OPTIONS)
 
-# --- defaults and resets: one table per kind of option ------------------------------------
+MISSING = schema.MISSING
+NEVER = schema.NEVER
+
+# --- defaults and resets ------------------------------------------------------------------
 #
 # For each option: what Proxmox assumes when it is not in a CT's config (``default``; a value the
 # file sets to it is no change), and what it is set back to on an existing CT when the file leaves
 # it out (``reset``: the default, None to remove the option, or NEVER: left alone, because it cannot
-# change after creation or says which CT is meant). The ``_*_DEFAULTS`` and ``_RESET_*`` tables
-# below are derived from these.
+# change after creation or says which CT is meant).
 
-MISSING: Any = object()
-_SAME: Any = object()  # reset to the default
-NEVER: Any = object()  # never reset
-
-
-@dataclass(frozen=True, slots=True)
-class _Option:
-    default: Any = MISSING
-    reset: Any = _SAME
-
-
-def _kept(default: Any) -> _Option:
-    """An option with a default that is never reset."""
-    return _Option(default, NEVER)
-
-
-_REMOVED = _Option(reset=None)  # no default; reset by removing it
-
-SCALAR_OPTIONS: dict[str, _Option] = {
-    "description": _Option(""),
-    "tags": _Option([]),
-    "architecture": _kept("amd64"),
-    "unprivileged": _kept(False),
-    "start_on_boot": _Option(False),
-    "protection": _Option(False),
-    "template": _kept(False),
-    "debug": _Option(False),
-    "console": _Option(True),
-    "console_mode": _Option("tty"),
-    "tty": _Option(2),
-    "entrypoint": _Option("/sbin/init", reset=None),
-    "environment": _Option({}),
-    "hookscript": _REMOVED,
-    "timezone": _REMOVED,
+SCALAR_OPTIONS: dict[str, Option] = {name: _TOP[name] for name in SCALAR_KEYS}
+VOLUME_OPTIONS: dict[str, Option] = schema.by_name(schema.VOLUME)
+BLOCK_OPTIONS: dict[str, dict[str, Option]] = {
+    name: schema.by_name(schema.BLOCKS[name]) for name in BLOCK_KEYS if name != "rootfs"
 }
-_FEATURE_OPTIONS = {
-    **dict.fromkeys(("force_rw_sys", "fuse", "keyctl", "mknod", "nesting"), _Option(False)),
-    "mount": _Option([]),
+ITEM_OPTIONS: dict[str, dict[str, Option]] = {
+    name: schema.by_name(schema.BLOCKS[name]) for name in ("mount_point", "device", "network")
 }
-VOLUME_OPTIONS: dict[str, _Option] = {
-    "acl": _REMOVED,
-    "idmap": _REMOVED,
-    "mount_options": _REMOVED,
-    "quota": _Option(False),
-    "replicate": _Option(True),
-    "read_only": _Option(False),
-    "shared": _Option(False),
-}
-BLOCK_OPTIONS: dict[str, dict[str, _Option]] = {
-    "features": _FEATURE_OPTIONS,
-    "cpu": {"cores": _REMOVED, "limit": _Option(0), "units": _REMOVED},
-    "memory": {"dedicated": _Option(512), "swap": _Option(512)},
-    "startup": dict.fromkeys(("order", "up", "down"), _REMOVED),
-    "dns": {"domain": _REMOVED, "servers": _REMOVED},
-}
-ITEM_OPTIONS: dict[str, dict[str, _Option]] = {
-    "mount_point": {**VOLUME_OPTIONS, "backup": _Option(False), "keepattrs": _Option(False)},
-    "device": {"deny_write": _Option(False), "gid": _REMOVED, "mode": _REMOVED, "uid": _REMOVED},
-    "network": {
-        **dict.fromkeys(("firewall", "link_down", "host_managed"), _Option(False)),
-        "type": _kept("veth"),
-        **dict.fromkeys(("mtu", "ip", "gateway", "ip6", "gateway6", "vlan_tag", "trunks", "rate_limit"), _REMOVED),
-    },
-}
-FIREWALL_OPTIONS: dict[str, _Option] = {
-    **dict.fromkeys(("enable", "radv", "dhcp", "ipfilter"), _Option(False)),
-    "macfilter": _Option(True),
-    "ndp": _Option(True),
-    "log_level_in": _Option("nolog"),
-    "log_level_out": _Option("nolog"),
-    "policy_in": _REMOVED,
-    "policy_out": _REMOVED,
-}
+FIREWALL_OPTIONS: dict[str, Option] = schema.by_name(schema.FIREWALL_OPTIONS)
 
 
-def _defaults(options: dict[str, _Option]) -> dict[str, Any]:
+def _defaults(options: dict[str, Option]) -> dict[str, Any]:
     return {key: option.default for key, option in options.items() if option.default is not MISSING}
 
 
-def _resets(options: dict[str, _Option]) -> dict[str, Any]:
-    return {
-        key: option.default if option.reset is _SAME else option.reset
-        for key, option in options.items()
-        if option.reset is not NEVER
-    }
+def _resets(options: dict[str, Option]) -> dict[str, Any]:
+    return {key: option.reset_value for key, option in options.items() if option.resettable}
 
 
 _SCALAR_DEFAULTS = _defaults(SCALAR_OPTIONS)
@@ -173,7 +78,7 @@ _BLOCK_DEFAULTS = {name: _defaults(options) for name, options in {**BLOCK_OPTION
 _ITEM_DEFAULTS = {name: _defaults(options) for name, options in ITEM_OPTIONS.items()}
 _FIREWALL_DEFAULTS = _defaults(FIREWALL_OPTIONS)
 # What an option that the configuration leaves out is set back to on an existing CT. Left alone
-# are, besides the NEVER options, the volume itself and a network's name, bridge and MAC address.
+# are the NEVER options: the volume itself, a network's name, bridge, type and MAC address, ...
 _RESET_SCALARS = _resets(SCALAR_OPTIONS)
 _RESET_BLOCKS = {name: _resets(options) for name, options in BLOCK_OPTIONS.items()}
 _RESET_VOLUME = _resets(VOLUME_OPTIONS)
@@ -182,9 +87,6 @@ _RESET_NETWORK = _resets(ITEM_OPTIONS["network"])
 _RESET_DEVICE = _resets(ITEM_OPTIONS["device"])
 _RESET_FIREWALL = _resets(FIREWALL_OPTIONS)
 
-# The flags of a volume as the API returns them (backup and keepattrs only exist for mount points;
-# ct_validation's _VOLUME_FLAGS are what the configuration of either may set).
-_API_VOLUME_FLAGS = ("acl", "quota", "replicate", "read_only", "shared", "backup", "keepattrs")
 _IP_KEYWORDS = frozenset({"dhcp", "manual", "auto"})
 _MACROS_BY_LOWERCASE = {name.lower(): name for name in MACRO_NAMES}
 _SIZE = re.compile(r"([0-9]+(?:\.[0-9]+)?)([KMGT](?:iB)?)?")
@@ -193,24 +95,7 @@ _UNITS = (("T", 1024**4), ("G", 1024**3), ("M", 1024**2), ("K", 1024))
 # Options that Proxmox cannot apply to a running CT: a change takes effect after a reboot. Growing
 # a volume (``size``) is the exception and happens live. Networks, CPU, memory and the like are
 # applied live. ``lxc`` holds the raw lxc.* keys of the config file.
-_REBOOT_OPTIONS = frozenset(
-    {
-        "features",
-        "mount_point",
-        "rootfs",
-        "device",
-        "architecture",
-        "ostype",
-        "console_mode",
-        "tty",
-        "hostname",
-        "dns",
-        "timezone",
-        "entrypoint",
-        "environment",
-        "lxc",
-    }
-)
+_REBOOT_OPTIONS = frozenset(option.name for option in schema.TOP_LEVEL if option.reboot)
 _VOLUME_OPTIONS = frozenset({"rootfs", "mount_point"})
 REBOOT_NOTE = "requires reboot"
 RECREATE_NOTE = "requires backup and restore, not just a reboot"
@@ -433,7 +318,7 @@ def _canonical_alias(name: str, body: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _canonical_ipset(name: str, comment: str | None, entries: list[Mapping[str, Any]]) -> dict:
+def _canonical_ipset(name: str, comment: str | None, entries: Sequence[Mapping[str, Any]]) -> dict:
     out: dict[str, Any] = {"name": name, "entries": []}
     if comment:
         out["comment"] = comment
@@ -494,6 +379,33 @@ def _number(text: Any) -> int | float:
     return int(value) if value == int(value) else value
 
 
+def _from_api(kind: Kind, value: Any) -> Any:
+    """A value as the API returns it, in canonical form, by the option's kind."""
+    match kind:
+        case Kind.BOOL:
+            return _api_bool(value)
+        case Kind.INT:
+            return int(value)
+        case Kind.NUMBER:
+            return _number(value)
+        case Kind.LIST:
+            return sorted(_split_list(str(value)))  # the order of these lists does not matter
+        case Kind.MAP:
+            return dict(item.split("=", 1) for item in str(value).split("\0") if item)
+        case _:
+            return value  # text as Proxmox wrote it
+
+
+def _read_options(props: Mapping[str, Any], options: Iterable[Option], *, skip: Iterable[str] = ()) -> dict[str, Any]:
+    """The values of ``options`` in ``props`` (keyed by API name), by the schema's API names and kinds."""
+    skipped = set(skip)
+    return {
+        option.name: _from_api(option.kind, props[option.api])
+        for option in options
+        if option.api is not None and option.api in props and option.name not in skipped
+    }
+
+
 def _volume_from_api(props: Mapping[str, str]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     volume = props["volume"]
@@ -503,54 +415,27 @@ def _volume_from_api(props: Mapping[str, str]) -> dict[str, Any]:
         out["storage"] = storage
     if "size" in props:
         out["size"] = format_size(parse_size(props["size"]))
-    for api_key, key in (("ro", "read_only"), *((k, k) for k in _API_VOLUME_FLAGS if k != "read_only")):
-        if api_key in props:
-            out[key] = _api_bool(props[api_key])
-    if "idmap" in props:
-        out["idmap"] = props["idmap"]
-    if "mountoptions" in props:
-        out["mount_options"] = sorted(_split_list(props["mountoptions"]))
+    out.update(_read_options(props, schema.MOUNT_POINT))  # a rootfs has no backup or keepattrs
     return out
 
 
 def _network_from_api(text: str) -> dict[str, Any]:
     props = parse_property_string(text)
-    out: dict[str, Any] = {}
-    for api_key, key in (("name", "name"), ("type", "type"), ("bridge", "bridge")):
-        if api_key in props:
-            out[key] = props[api_key]
-    for api_key in ("firewall", "link_down", "host-managed"):
-        if api_key in props:
-            out[api_key.replace("-", "_")] = _api_bool(props[api_key])
+    out = _read_options(props, schema.NETWORK, skip=("mac_address", "trunks"))
     if "hwaddr" in props:
         out["mac_address"] = props["hwaddr"].upper()
-    for api_key, key in (("mtu", "mtu"), ("tag", "vlan_tag")):
-        if api_key in props:
-            out[key] = int(props[api_key])
-    if "rate" in props:
-        out["rate_limit"] = _number(props["rate"])
     if "trunks" in props:
         out["trunks"] = sorted(int(vlan) for vlan in _split_list(props["trunks"]))
-    for api_key, key in (("ip", "ip"), ("gw", "gateway"), ("ip6", "ip6"), ("gw6", "gateway6")):
-        if api_key in props:
-            out[key] = props[api_key]
     return canonical_network(out)
 
 
 def _device_from_api(text: str) -> tuple[str, dict[str, Any]]:
     props = parse_property_string(text, "path")
-    body: dict[str, Any] = {}
-    if "deny-write" in props:
-        body["deny_write"] = _api_bool(props["deny-write"])
-    for key in ("gid", "uid"):
-        if key in props:
-            body[key] = int(props[key])
-    if "mode" in props:
-        body["mode"] = props["mode"]
-    return props["path"], body
+    return props["path"], _read_options(props, schema.DEVICE)
 
 
 def _features_from_api(text: str) -> dict[str, Any]:
+    """Every flag, also one the schema does not know: a rewrite of ``features`` keeps it."""
     props = parse_property_string(text)
     out: dict[str, Any] = {key: _api_bool(value) for key, value in props.items() if key not in ("mount",)}
     if "mount" in props:
@@ -563,45 +448,18 @@ def config_from_api(api: Mapping[str, Any]) -> tuple[dict[str, Any], Slots]:
     out: dict[str, Any] = {}
     slots = Slots()
 
-    for key in ("hostname", "ostype", "entrypoint", "hookscript", "timezone"):
-        if key in api:
-            out[key] = api[key]
-    for api_key, key in (("arch", "architecture"), ("cmode", "console_mode")):
-        if api_key in api:
-            out[key] = api[api_key]
-    for api_key, key in (
-        ("onboot", "start_on_boot"),
-        ("unprivileged", "unprivileged"),
-        ("protection", "protection"),
-        ("template", "template"),
-        ("debug", "debug"),
-        ("console", "console"),
-    ):
-        if api_key in api:
-            out[key] = _api_bool(api[api_key])
-    if "tty" in api:
-        out["tty"] = int(api["tty"])
-    if "description" in api:
-        out["description"] = str(api["description"]).rstrip()
-    if "tags" in api:
-        out["tags"] = sorted(_split_list(str(api["tags"])))
-    if "env" in api:
-        out["environment"] = dict(item.split("=", 1) for item in str(api["env"]).split("\0") if item)
+    out.update(_read_options(api, SCALAR_OPTIONS.values()))
+    if "description" in out:
+        out["description"] = str(out["description"]).rstrip()
     if "features" in api:
         out["features"] = _features_from_api(api["features"])
 
-    cpu = {
-        key: _number(api[api_key])
-        for key, api_key in (("cores", "cores"), ("limit", "cpulimit"), ("units", "cpuunits"))
-        if api_key in api
-    }
-    if cpu:
-        out["cpu"] = cpu
-    memory = {key: int(api[key]) for key in ("memory", "swap") if key in api}
-    if memory:
-        out["memory"] = {("dedicated" if key == "memory" else key): value for key, value in memory.items()}
+    for name in ("cpu", "memory"):
+        block = _read_options(api, schema.BLOCKS[name])
+        if block:
+            out[name] = block
     if "startup" in api:
-        out["startup"] = {key: int(value) for key, value in parse_property_string(api["startup"], "order").items()}
+        out["startup"] = _read_options(parse_property_string(api["startup"], "order"), schema.STARTUP)
 
     dns: dict[str, Any] = {}
     if "searchdomain" in api:
@@ -630,21 +488,16 @@ def config_from_api(api: Mapping[str, Any]) -> tuple[dict[str, Any], Slots]:
 
 def firewall_from_api(
     options: Mapping[str, Any],
-    rules: list[Mapping[str, Any]],
-    aliases: list[Mapping[str, Any]],
-    ipsets: Mapping[str, tuple[Mapping[str, Any], list[Mapping[str, Any]]]],
+    rules: Sequence[Mapping[str, Any]],
+    aliases: Sequence[Mapping[str, Any]],
+    ipsets: Mapping[str, tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]],
 ) -> dict[str, Any]:
     """Convert a CT's firewall as returned by the API to canonical form.
 
     ``ipsets`` maps an IP set's name to its API entry and the list of its entries.
     """
-    out_options: dict[str, Any] = {}
-    for key in FIREWALL_OPTION_KEYS:
-        if key in options:
-            flag = key in ("enable", "radv", "dhcp", "ipfilter", "macfilter", "ndp")
-            out_options[key] = _api_bool(options[key]) if flag else options[key]
     return {
-        "options": out_options,
+        "options": _read_options(options, schema.FIREWALL_OPTIONS),
         "rules": [canonical_rule(rule) for rule in rules],
         "aliases": {alias["name"].lower(): _canonical_alias(alias["name"], alias) for alias in aliases},
         "ipsets": {

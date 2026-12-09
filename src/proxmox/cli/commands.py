@@ -13,10 +13,10 @@ from collections.abc import Callable
 from proxmox.cli.parser import STDIO, ApplyMode, apply_mode
 from proxmox.cli.prompts import ask_how_to_stop, confirm_destroy, confirm_start, confirmer, offline_confirmer
 from proxmox.config import ConfigError, Settings
-from proxmox.configure import VIA_PCT, check_infra_dir, find_ct
+from proxmox.configure import VIA_PCT, find_ct
 from proxmox.ct import load_ct_config, load_ct_config_with_digest
 from proxmox.ct_model import canonicalize
-from proxmox.ct_state import PveReader
+from proxmox.ct_state import GuestStatus, PveReader
 from proxmox.destroy import destroy_ct, referenced_disks
 from proxmox.plan import PlanError, build_plan, find_target
 from proxmox.plan_render import headline, render_plan, summary
@@ -105,22 +105,17 @@ def run_ct(args: argparse.Namespace, reporter: Reporter) -> int:
 
 
 def apply_options(args: argparse.Namespace, mode: ApplyMode) -> ApplyOptions:
-    """The apply's options; ``--boot`` and friends belong to ``--apply``.
-
-    The infra directory of ``--configure`` is checked now, so a typo does not surface after the
-    CT was already changed.
-    """
-    if args.ping is not None and args.configure is None and not args.bootstrap_internet:
-        raise ConfigError("--ping only works together with --configure or --bootstrap-internet")
-    extras = args.boot or args.bootstrap or args.bootstrap_internet is not None or args.configure is not None
+    """The apply's options; ``--boot`` and friends belong to ``--apply``."""
+    if args.ping is not None and not args.bootstrap_internet:
+        raise ConfigError("--ping only works together with --bootstrap-internet")
+    extras = args.boot or args.bootstrap or args.bootstrap_internet is not None
     if extras and (mode is ApplyMode.PLAN or args.json):
-        raise ConfigError("--boot, --bootstrap, --bootstrap-internet and --configure only work together with --apply")
+        raise ConfigError("--boot, --bootstrap and --bootstrap-internet only work together with --apply")
     return ApplyOptions(
         force=args.force,
         boot=args.boot,
         bootstrap=args.bootstrap,
         bootstrap_internet=args.bootstrap_internet,
-        configure=check_infra_dir(args.configure) if args.configure is not None else None,
         ping=args.ping,
         confirm=confirmer(args.yes),
         confirm_offline=offline_confirmer(args.yes),
@@ -169,7 +164,7 @@ def run_destroy(args: argparse.Namespace, reporter: Reporter) -> int:
     )
     if not confirm_destroy(guest, args.yes):
         raise PlanError("not confirmed; nothing was destroyed")
-    if guest.status == "running":
+    if guest.status == GuestStatus.RUNNING:
         how = ask_how_to_stop(guest, args.yes)
         if how is None:
             raise PlanError("the CT is running; nothing was stopped or destroyed")

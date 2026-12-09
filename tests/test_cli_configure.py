@@ -254,7 +254,7 @@ def test_a_config_file_named_configure_still_plans(monkeypatch, capsys):
 
 
 def test_the_ct_help_mentions_configure():
-    assert "proxmox ct configure" in parser.build_parser()._subparsers._group_actions[0].choices["ct"].description
+    assert "proxmox ct --configure" in parser.build_parser()._subparsers._group_actions[0].choices["ct"].description
 
 
 # --- --via and the node login (pct exec) -------------------------------------------------
@@ -413,3 +413,29 @@ def test_the_ping_host_must_be_a_host_name(capsys, value):
     with pytest.raises(SystemExit):
         parse(f"--ping={value}", "dir")
     assert "not a host name" in capsys.readouterr().err
+
+
+def test_the_configure_flag_is_the_configure_command():
+    args = parser.parse_arguments(["ct", "--configure", "--id", "100", "dir", "--", "--dry"])
+
+    assert (args.run, args.id, args.infra_dir, args.pyinfra_args) == ("configure", 100, Path("dir"), ["--dry"])
+
+
+def test_the_configure_subcommand_still_works():
+    assert parser.parse_arguments(["ct", "configure", "dir"]).run == "configure"
+
+
+@pytest.mark.parametrize("apply", [["--apply"], ["--apply=plan.bin"]])
+def test_configure_cannot_be_combined_with_apply(apply):
+    with pytest.raises(SystemExit, match="--configure cannot be combined with --apply"):
+        parser.parse_arguments(["ct", "--configure", *apply, "dir"])
+
+
+def test_configure_after_the_pyinfra_separator_is_not_the_flag():
+    args = parser.parse_arguments(["ct", "configure", "dir", "--", "--configure"])
+
+    assert args.pyinfra_args == ["--configure"]
+
+
+def test_the_ct_help_lists_the_configure_flag():
+    assert "--configure" in parser.build_parser()._subparsers._group_actions[0].choices["ct"].format_help()

@@ -19,18 +19,18 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-import requests
-from proxmoxer import ResourceException
+lazy import requests
+lazy from proxmoxer import ResourceException
 
 from proxmox.config import ConfigError
 from proxmox.configure import DEFAULT_WAIT_TIMEOUT, INTERNET_HOST, WAIT_INTERVAL, check_internet
 from proxmox.ct_raw import id_map
-from proxmox.ct_state import Guest, PveReader
+from proxmox.ct_state import Guest, GuestStatus, PveReader
 from proxmox.ct_validation import MAX_SCRIPT_TIMEOUT, PING_HOST
 from proxmox.power import start_ct, stop_ct
 from proxmox.pve import Api
 from proxmox.report import Output, Progress, terminal_line
-from proxmox.ssh import STDIN_SCRIPT, NodeShell, ShellError
+from proxmox.ssh import STDIN_SCRIPT, Shell, ShellError
 from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing
 
 log = logging.getLogger(__name__)
@@ -115,7 +115,7 @@ def mounted_root(output: str, vmid: int) -> str:
 
 def bootstrap_ct(
     api: Api,
-    shell: NodeShell | None,
+    shell: Shell | None,
     guest: Guest,
     block: Mapping[str, Any],
     *,
@@ -152,7 +152,7 @@ def bootstrap_ct(
 
     if initial:
         current = _current(api, guest)
-        if current.status == "running":
+        if current.status == GuestStatus.RUNNING:
             progress(f"{label} is running; stopping it for the bootstrap (initial) scripts.")
             stop_ct(api, current, force=False, progress=progress, timing=timing)
         _run_initial(api, shell, guest, initial, progress, show, timeout)
@@ -176,7 +176,7 @@ def _current(api: Api, guest: Guest) -> Guest:
     return current
 
 
-def _private_users(api: Api, shell: NodeShell, guest: Guest) -> tuple[int, int] | None:
+def _private_users(api: Api, shell: Shell, guest: Guest) -> tuple[int, int] | None:
     """The ID range of an unprivileged CT (None: privileged, no user namespace)."""
     try:
         config = api(f"nodes/{guest.node}/lxc/{guest.vmid}/config").get() or {}
@@ -192,7 +192,7 @@ def _private_users(api: Api, shell: NodeShell, guest: Guest) -> tuple[int, int] 
 
 
 def _run_initial(
-    api: Api, shell: NodeShell, guest: Guest, scripts: list[str], progress: Progress, show: Output, timeout: float
+    api: Api, shell: Shell, guest: Guest, scripts: list[str], progress: Progress, show: Output, timeout: float
 ) -> None:
     private_users = _private_users(api, shell, guest)
     stdout, stderr, status = shell.run(["pct", "mount", str(guest.vmid)])
@@ -208,7 +208,7 @@ def _run_initial(
         _unmount(shell, guest.vmid)  # also after a failed script: a mounted CT cannot be started
 
 
-def _unmount(shell: NodeShell, vmid: int) -> None:
+def _unmount(shell: Shell, vmid: int) -> None:
     """Unmount the CT's volumes; a failure is a warning, never an error that hides another."""
     try:
         _, unmount_error, unmount_status = shell.run(["pct", "unmount", str(vmid)])
@@ -219,7 +219,7 @@ def _unmount(shell: NodeShell, vmid: int) -> None:
         log.warning("pct unmount %s failed: %s", vmid, _last_line(unmount_error, unmount_status))
 
 
-def _enter(shell: NodeShell, guest: Guest, timeout: float, timing: Timing) -> None:
+def _enter(shell: Shell, guest: Guest, timeout: float, timing: Timing) -> None:
     """Try ``pct exec`` until it gets in: no check of the CT's state, address or internet."""
     deadline = timing.monotonic() + timeout
     while True:
@@ -234,7 +234,7 @@ def _enter(shell: NodeShell, guest: Guest, timeout: float, timing: Timing) -> No
 
 
 def _require_internet(
-    shell: NodeShell,
+    shell: Shell,
     guest: Guest,
     internet: InternetCheck,
     confirm_offline: ConfirmOffline | None,
@@ -267,7 +267,7 @@ def _require_internet(
     )
 
 
-def _run(shell: NodeShell, command: list[str], script: str, what: str, timeout: float, show: Output) -> None:
+def _run(shell: Shell, command: list[str], script: str, what: str, timeout: float, show: Output) -> None:
     """Run ``script`` with ``command`` (which reads it from stdin), showing its output as it comes."""
     try:
         _, _, status = shell.run(command, stdin=script.encode("utf-8"), timeout=timeout, on_output=show)

@@ -5,6 +5,7 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from proxmoxer import ResourceException
@@ -782,7 +783,7 @@ def ssh_silent(address, port):
 
 
 def run_configure(infra, api, *, runner=None, probe=None, clock=None, messages=None, **options):
-    arguments = {
+    arguments: dict[str, Any] = {
         "vmid": 100,
         "hostname": None,
         "address": None,
@@ -1536,8 +1537,8 @@ def test_an_explicit_address_is_the_only_one_tried(infra):
 def test_the_ping_host_is_configurable():
     assert ping_command(ALMA, "example.org")[-1] == "example.org"
     assert ping_command(ALMA)[-1] == INTERNET_HOST
-    assert "ping example.org failed" in check_internet(runs(1), ALMA, "example.org")
-    assert "ping example.org hung" in check_internet(runs(124), ALMA, "example.org")
+    assert "ping example.org failed" in (check_internet(runs(1), ALMA, "example.org") or "")
+    assert "ping example.org hung" in (check_internet(runs(124), ALMA, "example.org") or "")
 
 
 def test_the_wait_names_the_ping_host():

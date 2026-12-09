@@ -48,8 +48,8 @@ from proxmox.plan_model import (
 from proxmox.plan_render import render_plan, shown
 from proxmox.pve import Api
 from proxmox.report import Progress, redact
-from proxmox.ssh import NodeShell, ShellError
-from proxmox.tasks import API_ERRORS, DEFAULT_TIMING, ApplyError, Timing, is_upid, run_task, wait_for_task
+from proxmox.ssh import Shell, ShellError
+from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing, api_errors, is_upid, run_task, wait_for_task
 
 __all__ = ["ApplyError", "ApplyInterrupted", "ApplyResult", "StateChangedError", "apply_plan"]
 
@@ -99,7 +99,7 @@ def apply_plan(
     confirm: Confirm,
     progress: Progress,
     color: bool = False,
-    shell: NodeShell | None = None,
+    shell: Shell | None = None,
     timing: Timing = DEFAULT_TIMING,
 ) -> ApplyResult:
     """Apply ``plan`` through ``api`` (a proxmoxer API), reporting what happens to ``progress``.
@@ -249,7 +249,7 @@ def _with_current_digest(plan: Plan, api_digest: str | None) -> Plan:
 def _next_vmid(api: Api) -> int:
     try:
         return int(api("cluster/nextid").get())
-    except API_ERRORS as exc:
+    except api_errors() as exc:
         raise ApplyError(f"cannot get a free CT ID: {exc}") from exc
 
 
@@ -349,7 +349,7 @@ def _run_destroy(api: Api, step: Step, node: str | None, vmid: int) -> Any:
         if config.get("digest"):
             params["digest"] = config["digest"]
         return api(path).put(**params)
-    except API_ERRORS as exc:
+    except api_errors() as exc:
         raise ApplyError(str(exc)) from exc
 
 
@@ -368,7 +368,7 @@ def _validate_raw_step(step: Step, path: str) -> None:
             raise ApplyError(f"refusing step: {key} must be a list of device rules, got {redact(rules)!r}")
 
 
-def _run_raw(shell: NodeShell | None, step: Step, node: str | None, vmid: int) -> None:
+def _run_raw(shell: Shell | None, step: Step, node: str | None, vmid: int) -> None:
     if shell is None:
         raise ApplyError("raw LXC options are written over SSH, but no SSH login is configured")
     try:
@@ -384,7 +384,7 @@ def _run_raw(shell: NodeShell | None, step: Step, node: str | None, vmid: int) -
         raise ApplyError(str(exc)) from exc
 
 
-def _run(api: Api, step: Step, shell: NodeShell | None, node: str | None, vmid: int, timing: Timing) -> None:
+def _run(api: Api, step: Step, shell: Shell | None, node: str | None, vmid: int, timing: Timing) -> None:
     """Run one step; a task it starts is waited for."""
     if step.method == METHOD_DESTROY:
         result = _run_destroy(api, step, node, vmid)

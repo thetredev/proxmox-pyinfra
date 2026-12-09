@@ -8,7 +8,7 @@ the node, like whether a device file exists); it is reported, never silently tre
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from proxmoxer import ResourceException
+lazy from proxmoxer import ResourceException
 
 from proxmox.ct_model import touched_options
 from proxmox.ct_state import PveReader

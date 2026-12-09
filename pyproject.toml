@@ -95,4 +95,26 @@ known-first-party = ["proxmox"]
 python = ".venv"
 
 [tool.ty.src]
-include = ["src"]  # tests: their fakes are duck-typed; revisit once the API has a Protocol
+include = ["src", "tests"]
+
+# The baseline for the tests, per file; shrink it, do not grow it. What it allows: fakes that keep
+# state as attributes of functions (missing-attribute), SimpleNamespace stand-ins for pyinfra's
+# State and Host, and reaching into argparse's parsers.
+[[tool.ty.overrides]]
+include = [
+    "tests/test_bootstrap.py",
+    "tests/test_cli_configure.py",
+    "tests/test_cli_plan.py",
+    "tests/test_configure.py",
+    "tests/test_destroy.py",
+    "tests/test_report.py",
+]
+rules = { missing-attribute = "ignore" }
+
+[[tool.ty.overrides]]
+include = ["tests/test_cli_configure.py"]
+rules = { invalid-argument-type = "ignore", invalid-assignment = "ignore", missing-union-attribute = "ignore", not-subscriptable = "ignore" }
+
+[[tool.ty.overrides]]
+include = ["tests/test_pyinfra_connector.py"]
+rules = { invalid-argument-type = "ignore" }

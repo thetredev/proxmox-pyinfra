@@ -712,7 +712,7 @@ def test_a_failing_ssh_write_stops_the_apply_like_a_failing_api_call():
     plan, shell = raw_drift()
 
     class BrokenWrite(FakeShell):
-        def write_ct_config(self, *args):
+        def write_ct_config(self, node, vmid, previous, text):
             raise ShellError("cannot write /etc/pve/nodes/pve/lxc/100.conf: read-only")
 
     broken = BrokenWrite(shell.files)

@@ -1,5 +1,7 @@
 import json
 import logging
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -259,3 +261,34 @@ def test_every_parser_documents_the_global_options():
     for build in (parser.build_parser, parser.build_destroy_parser, parser.build_configure_parser):
         assert "--log-file" in build().format_help()
     assert "--verbose" in parser.build_power_parser("start").format_help()
+
+
+# --- start-up: offline commands do not load the network libraries ---------------------------
+
+HEAVY = ("paramiko", "requests", "proxmoxer", "msgpack")
+
+
+def loaded_after(code: str) -> list[str]:
+    """The heavy modules a fresh interpreter has loaded after running ``code``."""
+    probe = f"import sys\n{code}\nprint('LOADED=' + ','.join(m for m in {HEAVY!r} if m in sys.modules))"
+    result = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, check=True)
+    (line,) = [line for line in result.stdout.splitlines() if line.startswith("LOADED=")]
+    return [name for name in line.removeprefix("LOADED=").split(",") if name]
+
+
+def test_importing_the_cli_loads_no_network_library():
+    assert loaded_after("import proxmox.cli") == []
+
+
+def test_json_and_help_load_no_network_library(tmp_path):
+    config = tmp_path / "ct.hcl"
+    config.write_text('hostname = "x"\n')
+    run_json = f"from proxmox.cli import main\nmain(['ct', {str(config)!r}, '--json'])"
+    run_help = "from proxmox.cli import main\ntry:\n    main(['ct', '--help'])\nexcept SystemExit:\n    pass"
+
+    assert loaded_after(run_json) == []
+    assert loaded_after(run_help) == []
+
+
+def test_the_network_libraries_load_when_a_command_needs_them():
+    assert loaded_after("from proxmox import ssh_session, tasks\ntasks.api_errors()") == list(HEAVY[:3])

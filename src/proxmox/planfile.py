@@ -28,7 +28,7 @@ import tempfile
 from pathlib import Path
 from typing import BinaryIO
 
-import msgpack
+lazy import msgpack
 
 from proxmox.config import ConfigError
 from proxmox.ct_model import canonicalize

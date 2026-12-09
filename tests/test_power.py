@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 from proxmoxer import ResourceException
 
@@ -26,7 +28,7 @@ def node(status="running", *, lag=0):
     for action in ("start", "shutdown", "stop", "reboot"):
         responses[f"POST {CT}/status/{action}"] = UPID
     responses[f"nodes/pve/tasks/{UPID}/status"] = {"status": "stopped", "exitstatus": "OK"}
-    state = {"now": status, "reads": 0, "pending": None}
+    state: dict[str, Any] = {"now": status, "reads": 0, "pending": None}
 
     def current(**_):
         if state["pending"] is not None:

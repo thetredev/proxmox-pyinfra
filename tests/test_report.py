@@ -101,10 +101,10 @@ def test_verbose_logging_shows_debug_detail(monkeypatch):
 
 
 def test_the_default_sleeps_look_time_sleep_up_when_they_run(no_real_sleep):
-    from proxmox import ssh, tasks
+    from proxmox import ssh_session, tasks
 
     tasks.real_sleep(0.5)
-    ssh._real_sleep(0.25)
+    ssh_session._real_sleep(0.25)
 
     assert no_real_sleep == [0.5, 0.25]  # the test suite's stand-in was used
 

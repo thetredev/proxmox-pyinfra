@@ -340,9 +340,9 @@ def test_a_plan_made_from_included_files_notices_a_changed_include(write, tmp_pa
     included.write_text('ostype = "debian"\n', encoding="utf-8")
     assert _changed_since(main, digest) == "it (or a file it includes) changed"
     included.write_text("hostname = = 1\n", encoding="utf-8")  # now unreadable, hence "changed"
-    assert _changed_since(main, digest).startswith("it cannot be read: invalid HCL2 in")
+    assert (_changed_since(main, digest) or "").startswith("it cannot be read: invalid HCL2 in")
     included.unlink()
-    assert _changed_since(main, digest).startswith("it cannot be read: cannot read config file")
+    assert (_changed_since(main, digest) or "").startswith("it cannot be read: cannot read config file")
     main.unlink()
     assert _changed_since(main, digest) == "it is gone"
 

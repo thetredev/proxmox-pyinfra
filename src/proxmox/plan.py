@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from proxmoxer import ResourceException
+lazy from proxmoxer import ResourceException
 
 from proxmox.ct_checks import Probe, run_checks
 from proxmox.ct_model import (

@@ -5,6 +5,7 @@ import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from proxmoxer import ResourceException
@@ -16,7 +17,7 @@ from proxmox.cli import commands
 from proxmox.cli.main import error_locations
 from proxmox.config import ConfigError, Settings
 from proxmox.configure import NodeLogin
-from proxmox.plan_model import ACTION_NONE, ACTION_UPDATE, Change
+from proxmox.plan_model import ACTION_NONE, ACTION_UPDATE, Change, Plan
 from proxmox.planfile import load_key, loads, read_plan
 from proxmox.report import Reporter
 from proxmox.ssh import ShellError
@@ -576,7 +577,11 @@ def test_use_color(monkeypatch, tty, no_color, expected):
     else:
         monkeypatch.setenv("NO_COLOR", no_color)
 
-    assert report.use_color(SimpleNamespace(isatty=lambda: tty)) is expected
+    class Stream:
+        def isatty(self) -> bool:
+            return tty
+
+    assert report.use_color(Stream()) is expected
 
 
 def test_the_reporter_colours_only_on_a_terminal(monkeypatch):
@@ -1049,19 +1054,6 @@ def infra_dir(tmp_path):
     return directory
 
 
-@pytest.fixture
-def configured(monkeypatch):
-    """Record what ``configure_ct`` is asked to do, instead of running pyinfra."""
-    calls = []
-
-    def configure_ct(pve_config, client, **kwargs):
-        calls.append(kwargs)
-        return 0
-
-    monkeypatch.setattr(workflow, "configure_ct", configure_ct)
-    return calls
-
-
 def config_with_boot(tmp_path, boot_line="boot          = false\n"):
     return config_with(tmp_path, boot_line)
 
@@ -1095,92 +1087,10 @@ def test_boot_applies_to_a_stored_plan_too(pve, tmp_path, capsys):
     assert boot_writes(api) == [BOOT_PATH]
 
 
-def test_configure_boots_the_ct_and_then_configures_it(pve, infra_dir, tmp_path, configured, capsys):
-    api = pve(stopped(alma_responses()))
+def test_boot_needs_apply(capsys):
+    assert cli.main(["ct", CONFIG, "--boot"]) == 1
 
-    assert cli.main(["ct", config_with_boot(tmp_path), "--yes", "--apply", "--configure", str(infra_dir)]) == 0
-
-    out = capsys.readouterr().err
-    assert boot_writes(api) == [BOOT_PATH]
-    assert out.index("CT 100 - alma is running.") < out.index(f"Configuring CT 100 with {infra_dir.resolve()}")
-    assert configured == [{"infra": infra_dir.resolve(), "vmid": 100, "just_booted": True, "ping": "google.com"}]
-
-
-def test_configure_uses_the_id_of_a_ct_that_was_just_created(pve, tmp_path, infra_dir, configured, capsys):
-    upid = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzcreate:101:root@pam:"
-    responses = new_ct_responses()
-    responses |= {
-        "cluster/nextid": "101",
-        "POST nodes/pve/lxc": upid,
-        f"nodes/pve/tasks/{upid}/status": {"status": "stopped", "exitstatus": "OK"},
-    }
-
-    def written(method, path, params):
-        if method == "POST" and path == "nodes/pve/lxc":
-            responses.update(alma_responses(vmid=101))
-            responses["cluster/resources"][0]["status"] = "stopped"
-        responses["POST nodes/pve/lxc/101/status/start"] = None
-
-    api = pve(responses, on_write=written)
-
-    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir)]) == 0
-
-    assert [path for _, path, _ in api.writes if path.endswith("/status/start")] == ["nodes/pve/lxc/101/status/start"]
-    assert configured[0]["vmid"] == 101
-
-
-def test_configure_runs_after_a_stored_plan_is_applied(pve, tmp_path, infra_dir, configured, capsys):
-    path = stored_plan(pve, tmp_path)
-    responses = stopped(drifted_responses())
-    pve(responses, **converging(responses, lambda: stopped(alma_responses())))
-
-    assert cli.main(["ct", "--apply", str(path), "--configure", str(infra_dir)]) == 0
-
-    assert configured[0]["vmid"] == 100
-
-
-def test_the_exit_status_of_the_configuration_is_the_commands(pve, infra_dir, monkeypatch, capsys):
-    pve(alma_responses())
-    monkeypatch.setattr(workflow, "configure_ct", lambda *args, **kwargs: 7)
-
-    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir)]) == 7
-
-
-def test_nothing_is_configured_if_the_apply_fails(pve, infra_dir, configured, capsys):
-    pve(stopped(drifted_responses()))  # the node never changes: the apply leaves a difference
-
-    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir)]) == 1
-
-    assert configured == []
-
-
-def test_a_bad_infra_dir_is_found_before_anything_is_applied(pve, tmp_path, capsys):
-    api = pve(drifted_responses())
-
-    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(tmp_path / "missing")]) == 1
-
-    assert "is not a directory" in capsys.readouterr().err
-    assert api.writes == []
-
-
-def test_a_stored_plan_checks_the_infra_dir_first_too(pve, tmp_path, capsys):
-    path = stored_plan(pve, tmp_path)
-    api = pve(drifted_responses())
-
-    assert cli.main(["ct", "--apply", str(path), "--configure", str(tmp_path)]) == 1
-
-    assert "no deploy.py in" in capsys.readouterr().err
-    assert api.writes == []
-
-
-@pytest.mark.parametrize("option", [["--boot"], ["--configure", "."]])
-def test_boot_and_configure_need_apply(capsys, option):
-    assert cli.main(["ct", CONFIG, *option]) == 1
-
-    assert (
-        "--boot, --bootstrap, --bootstrap-internet and --configure only work together with --apply"
-        in capsys.readouterr().err
-    )
+    assert "--boot, --bootstrap and --bootstrap-internet only work together with --apply" in capsys.readouterr().err
 
 
 def test_boot_and_configure_do_not_go_with_json(capsys):
@@ -1203,38 +1113,6 @@ def test_configure_ct_runs_the_configure_routine(monkeypatch, pve_env, infra_dir
     assert (calls[0]["vmid"], calls[0]["via"], calls[0]["wait_timeout"]) == (105, "auto", 300)
     assert calls[0]["node_login"] == NodeLogin("pve.example.invalid", "root", 22)
     calls[0]["progress"]("hello")
-
-
-def test_a_ct_that_was_just_booted_is_not_offered_to_be_started(pve, infra_dir, tmp_path, monkeypatch, capsys):
-    """The cluster resources can still say "stopped" right after the boot task: do not ask again."""
-    responses = stopped(alma_responses())
-    api = pve(responses)  # the status never changes: the cluster lags behind the boot
-    calls = []
-    monkeypatch.setattr(workflow, "configure", lambda **kwargs: calls.append(kwargs) or 0)
-    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
-    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail(f"asked: {prompt}"))
-
-    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir)]) == 0
-
-    assert boot_writes(api) == [BOOT_PATH]
-    assert calls[0]["start"] is None
-    assert "is stopped. Start it?" not in capsys.readouterr().err
-
-
-def test_apply_configure_passes_the_ping_host_on(pve, infra_dir, monkeypatch, capsys):
-    pve(alma_responses())
-    seen = []
-    monkeypatch.setattr(workflow, "configure_ct", lambda *args, **kwargs: seen.append(kwargs) or 0)
-
-    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir), "--ping", "example.org"]) == 0
-    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--configure", str(infra_dir)]) == 0
-
-    assert [call["ping"] for call in seen] == ["example.org", "google.com"]
-
-
-def test_ping_needs_configure(capsys):
-    assert cli.main(["ct", CONFIG, "--apply", "--ping", "example.org"]) == 1
-    assert "--ping only works together with --configure" in capsys.readouterr().err
 
 
 # --- bootstrap ---------------------------------------------------------------------------
@@ -1319,18 +1197,6 @@ def test_a_new_ct_is_bootstrapped_and_runs_afterwards_whatever_boot_says(pve, tm
     assert [p for _, p, _ in api.writes if p.endswith("/status/start")] == ["nodes/pve/lxc/101/status/start"]
 
 
-def test_the_bootstrap_is_the_last_step_before_configure(pve, tmp_path, infra_dir, configured, capsys):
-    shell = BootstrapShell()
-    api = creating_node(pve, shell)
-
-    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--apply", "--configure", str(infra_dir)]) == 0
-
-    out = capsys.readouterr().err
-    assert out.index("Bootstrapping CT 101") < out.index("Configuring CT 101 with")
-    assert [p for _, p, _ in api.writes if p.endswith("/status/start")] == ["nodes/pve/lxc/101/status/start"]
-    assert configured[0]["vmid"] == 101
-
-
 def test_an_existing_ct_is_not_bootstrapped_by_default(pve, tmp_path, capsys):
     shell = BootstrapShell()
     pve(stopped(alma_responses()), shell=shell)
@@ -1392,8 +1258,8 @@ def test_a_bootstrap_block_with_an_empty_script_is_invalid(tmp_path, capsys):
 
 
 def test_a_ct_that_vanished_cannot_be_bootstrapped():
-    plan = SimpleNamespace(desired={"bootstrap": {}}, action="update")
-    node = workflow.Connection(None, FakeApi({"cluster/resources": []}), None)
+    plan = cast(Plan, SimpleNamespace(desired={"bootstrap": {}}, action="update"))
+    node = workflow.Connection(cast(Settings, None), FakeApi({"cluster/resources": []}), None)  # not read
     with pytest.raises(ApplyError, match="cannot bootstrap CT 100: it does not exist"):
         workflow.run_bootstrap(plan, node, 100, workflow.ApplyOptions(bootstrap=True), Reporter())
 
@@ -1518,9 +1384,9 @@ def test_the_internet_settings_are_kept_in_a_stored_plan(pve, tmp_path):
 
 def test_bootstrap_internet_needs_apply(capsys):
     assert cli.main(["ct", CONFIG, "--no-bootstrap-internet"]) == 1
-    assert "--bootstrap-internet and --configure only work together with --apply" in capsys.readouterr().err
+    assert "--bootstrap and --bootstrap-internet only work together with --apply" in capsys.readouterr().err
 
 
-def test_ping_needs_configure_or_bootstrap_internet(capsys):
+def test_ping_needs_bootstrap_internet(capsys):
     assert cli.main(["ct", CONFIG, "--apply", "--ping", "example.org"]) == 1
-    assert "--ping only works together with --configure or --bootstrap-internet" in capsys.readouterr().err
+    assert "--ping only works together with --bootstrap-internet" in capsys.readouterr().err
