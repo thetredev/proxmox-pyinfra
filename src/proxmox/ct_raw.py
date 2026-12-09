@@ -84,7 +84,7 @@ def id_map(text: str, vmid: int) -> tuple[int, int]:
             return int(base_u), int(count_u)
     shown = "; ".join(lines)
     raise ValueError(
-        f"CT {vmid} has its own ID map (lxc.idmap: {shown}); the initial scripts can only run with one "
+        f"CT {vmid} has its own ID map (lxc.idmap: {shown}); the chroot scripts can only run with one "
         f"contiguous range for users and groups (u 0 BASE COUNT and g 0 BASE COUNT)"
     )
 

@@ -1119,8 +1119,8 @@ def test_configure_ct_runs_the_configure_routine(monkeypatch, pve_env, infra_dir
 
 BOOTSTRAP_BLOCK = """
 bootstrap {
-  initial = ["echo initial"]
-  booted  = ["echo booted"]
+  chroot = ["echo chroot"]
+  boot  = ["echo boot"]
 }
 """
 
@@ -1182,9 +1182,9 @@ def test_a_new_ct_is_bootstrapped_and_runs_afterwards_whatever_boot_says(pve, tm
     out = capsys.readouterr().err
     assert "Bootstrapping CT 101 - alma ..." in out
     # the scripts were in the plan, and are named again right before they run
-    digest = hashlib.sha256(b"echo initial").hexdigest()
+    digest = hashlib.sha256(b"echo chroot").hexdigest()
     assert "Bootstrap scripts (run as root on the node, after the CT is created):" in out
-    assert out.count(f"  initial 1/1: echo initial  (1 line(s), sha256 {digest})") == 2
+    assert out.count(f"  chroot 1/1: echo chroot  (1 line(s), sha256 {digest})") == 2
     assert "Bootstrapping CT 101 - alma with these scripts (as root on node pve):" in out
     assert [c[0] if c[0] != "pct" else " ".join(c[:2]) for c in shell.commands] == [
         "pct mount",
@@ -1193,7 +1193,7 @@ def test_a_new_ct_is_bootstrapped_and_runs_afterwards_whatever_boot_says(pve, tm
         "pct exec",
         "pct exec",
     ]
-    assert shell.commands[-1][-1] == "echo booted"
+    assert shell.commands[-1][-1] == "echo boot"
     assert [p for _, p, _ in api.writes if p.endswith("/status/start")] == ["nodes/pve/lxc/101/status/start"]
 
 
@@ -1246,15 +1246,15 @@ def test_the_bootstrap_block_is_kept_in_a_stored_plan(pve, tmp_path, capsys):
     plan_path = tmp_path / "plan.bin"
     assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--store", str(plan_path)]) == 0
     assert read_plan(plan_path, load_key()).desired["bootstrap"] == {
-        "initial": ["echo initial"],
-        "booted": ["echo booted"],
+        "chroot": ["echo chroot"],
+        "boot": ["echo boot"],
     }
 
 
 def test_a_bootstrap_block_with_an_empty_script_is_invalid(tmp_path, capsys):
-    config = bootstrap_config(tmp_path, 'bootstrap {\n  booted = ["  "]\n}\n')
+    config = bootstrap_config(tmp_path, 'bootstrap {\n  boot = ["  "]\n}\n')
     assert cli.main(["ct", config, "--json"]) == 1
-    assert "bootstrap: booted #1 is empty" in capsys.readouterr().err
+    assert "bootstrap: boot #1 is empty" in capsys.readouterr().err
 
 
 def test_a_ct_that_vanished_cannot_be_bootstrapped():
@@ -1273,7 +1273,7 @@ bootstrap {
     host    = "example.org"
     timeout = 0
   }
-  booted = ["echo booted"]
+  boot = ["echo boot"]
 }
 """
 
@@ -1299,7 +1299,7 @@ def test_the_bootstrap_does_not_check_the_internet_by_default(pve, tmp_path):
     assert pings(shell) == []
 
 
-def test_the_internet_block_makes_the_ct_ping_before_the_booted_scripts(pve, tmp_path, capsys):
+def test_the_internet_block_makes_the_ct_ping_before_the_boot_scripts(pve, tmp_path, capsys):
     shell = BootstrapShell()
     creating_node(pve, shell)
 
@@ -1308,7 +1308,7 @@ def test_the_internet_block_makes_the_ct_ping_before_the_booted_scripts(pve, tmp
     (ping,) = pings(shell)
     assert ping[-4:] == ["ping", "-c", "3", "example.org"]
     assert shell.commands.index(ping) < shell.commands.index(shell.commands[-1])
-    assert shell.commands[-1][-1] == "echo booted"
+    assert shell.commands[-1][-1] == "echo boot"
     assert "CT 101 - alma can reach example.org" in capsys.readouterr().err
 
 
@@ -1328,7 +1328,7 @@ def test_bootstrap_internet_and_ping_overrule_a_block_without_a_check(pve, tmp_p
     assert pings(shell)[0][-1] == "example.net"
 
 
-def test_yes_runs_the_booted_scripts_without_internet(pve, tmp_path, capsys):
+def test_yes_runs_the_boot_scripts_without_internet(pve, tmp_path, capsys):
     shell = OfflineShell()
     creating_node(pve, shell)
 
@@ -1336,8 +1336,8 @@ def test_yes_runs_the_booted_scripts_without_internet(pve, tmp_path, capsys):
 
     out = capsys.readouterr().err
     assert "Network is unreachable" in out
-    assert "Run the booted scripts anyway, without internet access? yes (--yes)" in out
-    assert shell.commands[-1][-1] == "echo booted"
+    assert "Run the boot scripts anyway, without internet access? yes (--yes)" in out
+    assert shell.commands[-1][-1] == "echo boot"
 
 
 def test_an_offline_ct_asks_and_the_answer_decides(pve, tmp_path, monkeypatch, capsys):
@@ -1350,13 +1350,13 @@ def test_an_offline_ct_asks_and_the_answer_decides(pve, tmp_path, monkeypatch, c
     creating_node(pve, shell)
     assert cli.main(["ct", config, "--apply"]) == 1  # Enter means no
     assert "has no internet access after 0 seconds" in capsys.readouterr().err
-    assert not any(c[-1] == "echo booted" for c in shell.commands)
+    assert not any(c[-1] == "echo boot" for c in shell.commands)
 
     shell = OfflineShell()
     creating_node(pve, shell)
     assert cli.main(["ct", config, "--apply"]) == 0  # y
-    assert "warning: running the booted scripts without internet access" in capsys.readouterr().err
-    assert shell.commands[-1][-1] == "echo booted"
+    assert "warning: running the boot scripts without internet access" in capsys.readouterr().err
+    assert shell.commands[-1][-1] == "echo boot"
 
 
 def test_an_offline_ct_without_a_terminal_and_without_yes_is_an_error(pve, tmp_path, monkeypatch, capsys):
@@ -1367,7 +1367,7 @@ def test_an_offline_ct_without_a_terminal_and_without_yes_is_an_error(pve, tmp_p
     assert cli.main(["ct", bootstrap_config(tmp_path, INTERNET_BLOCK), "--apply"]) == 1
 
     assert "Cannot ask here; pass --yes to run the scripts anyway" in capsys.readouterr().err
-    assert not any(c[-1] == "echo booted" for c in shell.commands)
+    assert not any(c[-1] == "echo boot" for c in shell.commands)
 
 
 def test_the_internet_settings_are_kept_in_a_stored_plan(pve, tmp_path):

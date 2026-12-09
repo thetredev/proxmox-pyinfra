@@ -404,19 +404,19 @@ def test_the_rendered_plan_shows_escape_sequences_instead_of_sending_them():
 
 def test_the_plan_lists_the_bootstrap_scripts_with_their_digests():
     plan = build(new_ct_responses())[0]
-    plan.desired["bootstrap"] = {"initial": ["\n  dnf -y install x\n  echo done\n"], "booted": ["true"]}
+    plan.desired["bootstrap"] = {"chroot": ["\n  dnf -y install x\n  echo done\n"], "boot": ["true"]}
 
     text = render_plan(plan)
 
     digest = hashlib.sha256(b"\n  dnf -y install x\n  echo done\n").hexdigest()
     assert "Bootstrap scripts (run as root on the node, after the CT is created):" in text
-    assert f"  initial 1/1: dnf -y install x ...  (3 line(s), sha256 {digest})" in text
-    assert "  booted 1/1: true  (1 line(s)," in text
+    assert f"  chroot 1/1: dnf -y install x ...  (3 line(s), sha256 {digest})" in text
+    assert "  boot 1/1: true  (1 line(s)," in text
 
 
 def test_an_existing_ct_lists_its_bootstrap_scripts_as_run_only_on_request():
     plan = build(alma_responses())[0]
-    plan.desired["bootstrap"] = {"initial": [], "booted": []}
+    plan.desired["bootstrap"] = {"chroot": [], "boot": []}
 
     text = render_plan(plan)
 

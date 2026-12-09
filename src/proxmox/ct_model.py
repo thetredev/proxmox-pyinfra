@@ -171,7 +171,7 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
         out["lxc"] = _canonical_lxc(config["lxc"][0])
     if "bootstrap" in config:
         body = config["bootstrap"][0]
-        bootstrap: dict[str, Any] = {key: list(body.get(key, [])) for key in ("initial", "booted")}
+        bootstrap: dict[str, Any] = {key: list(body.get(key, [])) for key in ("chroot", "boot")}
         if "timeout" in body:
             bootstrap["timeout"] = body["timeout"]
         if "internet" in body:

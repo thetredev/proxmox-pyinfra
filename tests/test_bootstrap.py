@@ -145,7 +145,7 @@ def run(block, *, shell=None, status="stopped", unprivileged=1, enter_after=0, a
 # --- the pieces ---------------------------------------------------------------------------
 
 
-def test_nspawn_runs_the_script_from_stdin_not_booted():
+def test_nspawn_runs_the_script_from_stdin_not_boot():
     command = nspawn_command("/mnt/ct", private_users=None)
     assert command == [
         "systemd-nspawn",
@@ -191,8 +191,8 @@ def test_the_script_timeout_defaults_and_is_checked_again():
 # --- the flow -----------------------------------------------------------------------------
 
 
-def test_initial_scripts_run_in_the_mounted_rootfs_then_the_ct_starts_then_booted_scripts_run():
-    events, shell, messages, _api = run({"initial": ["echo one", "echo two"], "booted": ["systemctl enable x"]})
+def test_initial_scripts_run_in_the_mounted_rootfs_then_the_ct_starts_then_boot_scripts_run():
+    events, shell, messages, _api = run({"chroot": ["echo one", "echo two"], "boot": ["systemctl enable x"]})
 
     assert events.log == [
         "shell: read config",  # its lxc.idmap lines, for the user namespace
@@ -215,12 +215,12 @@ def test_initial_scripts_run_in_the_mounted_rootfs_then_the_ct_starts_then_boote
 
 
 def test_scripts_never_travel_as_arguments():
-    _, shell, _, _ = run({"initial": ["secret-step"], "booted": ["another-step"]})
+    _, shell, _, _ = run({"chroot": ["secret-step"], "boot": ["another-step"]})
     assert not any("step" in argument for command in shell.argv for argument in command)
 
 
 def test_the_block_sets_how_long_a_script_may_run():
-    _, shell, _, _ = run({"initial": ["a"], "booted": ["b"], "timeout": 60})
+    _, shell, _, _ = run({"chroot": ["a"], "boot": ["b"], "timeout": 60})
     assert [
         timeout for command, timeout in zip(shell.argv, shell.timeouts, strict=True) if command[-1] == STDIN_SCRIPT
     ] == [
@@ -233,15 +233,15 @@ def test_a_script_that_runs_too_long_is_an_error():
     events = Events()
     _, api = node(events)
     shell = Shell(events, {"slow": ShellError("`pct exec ...` did not finish within 60 seconds; it was abandoned")})
-    with pytest.raises(ApplyError, match=r"bootstrap booted script 1: .*did not finish within 60 seconds"):
-        bootstrap_ct(api, shell, guest(), {"booted": ["slow"]}, progress=print)
+    with pytest.raises(ApplyError, match=r"bootstrap boot script 1: .*did not finish within 60 seconds"):
+        bootstrap_ct(api, shell, guest(), {"boot": ["slow"]}, progress=print)
 
 
 def test_a_custom_id_map_of_the_ct_is_used_for_nspawn():
     events = Events()
     _, api = node(events)
     shell = Shell(events, conf="arch: amd64\nlxc.idmap: u 0 200000 65536\nlxc.idmap: g 0 200000 65536\n")
-    bootstrap_ct(api, shell, guest(), {"initial": ["a"]}, progress=print)
+    bootstrap_ct(api, shell, guest(), {"chroot": ["a"]}, progress=print)
     (nspawn,) = [c for c in shell.commands if c[0] == "systemd-nspawn"]
     assert "--private-users=200000:65536" in nspawn
 
@@ -251,7 +251,7 @@ def test_an_id_map_nspawn_cannot_express_is_an_error_before_anything_is_mounted(
     _, api = node(events)
     shell = Shell(events, conf="lxc.idmap: u 0 100000 1000\nlxc.idmap: u 1000 1000 1\nlxc.idmap: g 0 100000 65536\n")
     with pytest.raises(ApplyError, match="CT 100 has its own ID map"):
-        bootstrap_ct(api, shell, guest(), {"initial": ["a"]}, progress=print)
+        bootstrap_ct(api, shell, guest(), {"chroot": ["a"]}, progress=print)
     assert "shell: pct mount" not in events.log
 
 
@@ -260,18 +260,18 @@ def test_a_config_file_that_cannot_be_read_over_ssh_is_an_error():
     _, api = node(events)
     shell = Shell(events, conf=ShellError("cannot read /etc/pve/nodes/pve/lxc/100.conf"))
     with pytest.raises(ApplyError, match=r"cannot read /etc/pve/nodes/pve/lxc/100\.conf"):
-        bootstrap_ct(api, shell, guest(), {"initial": ["a"]}, progress=print)
+        bootstrap_ct(api, shell, guest(), {"chroot": ["a"]}, progress=print)
 
 
 def test_a_privileged_ct_gets_no_user_namespace():
-    events, shell, _, _ = run({"initial": ["true"]}, unprivileged=0)
+    events, shell, _, _ = run({"chroot": ["true"]}, unprivileged=0)
     (nspawn,) = [c for c in shell.commands if c[0] == "systemd-nspawn"]
     assert not any(arg.startswith("--private-users") for arg in nspawn)
     assert "shell: read config" not in events.log  # a privileged CT has no ID map to read
 
 
 def test_a_running_ct_is_shut_down_before_its_initial_scripts():
-    events, _, messages, _ = run({"initial": ["true"]}, status="running")
+    events, _, messages, _ = run({"chroot": ["true"]}, status="running")
 
     assert events.log[:4] == [
         "api: POST status/shutdown",
@@ -279,17 +279,17 @@ def test_a_running_ct_is_shut_down_before_its_initial_scripts():
         "shell: pct mount",
         "shell: systemd-nspawn --quiet",
     ]
-    assert any("stopping it for the bootstrap (initial) scripts" in m for m in messages)
+    assert any("stopping it for the bootstrap (chroot) scripts" in m for m in messages)
 
 
 def test_without_initial_scripts_nothing_is_mounted_or_stopped():
-    events, shell, _, _ = run({"booted": ["true"]}, status="running")
+    events, shell, _, _ = run({"boot": ["true"]}, status="running")
     assert not any(c[0] == "systemd-nspawn" or c[:2] == ["pct", "mount"] for c in shell.commands)
     assert not any("shutdown" in e for e in events.log)
 
 
 def test_the_ct_is_started_even_without_scripts():
-    events, shell, messages, _ = run({"initial": [], "booted": []})
+    events, shell, messages, _ = run({"chroot": [], "boot": []})
     assert events.log == ["api: POST status/start"]
     assert shell.commands == []
     assert not any("Bootstrapping" in m for m in messages)
@@ -302,10 +302,10 @@ def test_a_running_ct_without_initial_scripts_is_left_running():
 
 
 def test_pct_exec_is_retried_until_it_gets_in_without_looking_at_the_network():
-    _events, shell, messages, api = run({"booted": ["true"]}, enter_after=3)
+    _events, shell, messages, api = run({"boot": ["true"]}, enter_after=3)
 
     assert shell.argv.count(["pct", "exec", "100", "--", "true"]) == 4  # 3 failures, then in
-    assert shell.commands[-1][-1] == "true"  # the booted script
+    assert shell.commands[-1][-1] == "true"  # the boot script
     assert messages.index("Bootstrapping CT 100 - alma ...") > messages.index("CT 100 - alma is running.")
     requested = [path for _, path, _ in api.requests]
     assert not any("interfaces" in path for path in requested)  # no address or internet check
@@ -316,7 +316,7 @@ def test_pct_exec_that_never_gets_in_is_an_error():
     with pytest.raises(
         ApplyError, match=r"pct exec cannot get into CT 100 after 120 seconds: container 100 not running"
     ):
-        run({"booted": ["true"]}, enter_after=10**6, clock=clock)
+        run({"boot": ["true"]}, enter_after=10**6, clock=clock)
     assert clock.now >= ENTER_TIMEOUT
     assert set(clock.sleeps) == {ENTER_POLL_INTERVAL}
 
@@ -335,7 +335,7 @@ def test_a_failing_enter_without_a_message():
             api,
             Silent(events),
             guest(),
-            {"booted": ["x"]},
+            {"boot": ["x"]},
             progress=print,
             enter_timeout=0,
             timing=Timing(sleep=lambda s: None),
@@ -343,28 +343,28 @@ def test_a_failing_enter_without_a_message():
 
 
 def test_a_failing_initial_script_stops_everything_but_still_unmounts():
-    with pytest.raises(ApplyError, match="bootstrap initial script 2 failed with exit status 3"):
+    with pytest.raises(ApplyError, match="bootstrap chroot script 2 failed with exit status 3"):
         events = Events()
         _, api = node(events)
         shell = Shell(events, {"bad": ("", "boom\n", 3)})
-        bootstrap_ct(api, shell, guest(), {"initial": ["good", "bad", "never"], "booted": ["x"]}, progress=print)
+        bootstrap_ct(api, shell, guest(), {"chroot": ["good", "bad", "never"], "boot": ["x"]}, progress=print)
     assert events.log[-1] == "shell: pct unmount"
     assert not any(c[-1] == "never" for c in shell.commands)
     assert "api: POST status/start" not in events.log
 
 
-def test_a_failing_booted_script_is_an_error():
-    with pytest.raises(ApplyError, match="bootstrap booted script 2 failed with exit status 1"):
+def test_a_failing_boot_script_is_an_error():
+    with pytest.raises(ApplyError, match="bootstrap boot script 2 failed with exit status 1"):
         events = Events()
         _, api = node(events)
         shell = Shell(events, {"bad": ("", "", 1)})
-        bootstrap_ct(api, shell, guest(), {"booted": ["good", "bad", "never"]}, progress=print)
+        bootstrap_ct(api, shell, guest(), {"boot": ["good", "bad", "never"]}, progress=print)
     assert not any(c[-1] == "never" for c in shell.commands)
 
 
 def test_the_output_of_the_scripts_is_shown_as_it_comes(capsys):
     _, _, messages, _ = run(
-        {"initial": ["a"], "booted": ["b"]},
+        {"chroot": ["a"], "boot": ["b"]},
         answers={"nspawn": ("from nspawn\n", "err line\n", 0), "exec": ("from exec\n", "", 0)},
     )
     assert capsys.readouterr().out == ""  # nothing is printed behind the caller's back
@@ -377,7 +377,7 @@ def test_script_output_can_go_elsewhere_and_cannot_drive_the_terminal():
     shell = Shell(events, {"b": ("10%\r50%\r100%\n\x1b]0;owned\x07title\n", "", 0)})
     lines: list[str] = []
     messages: list[str] = []
-    bootstrap_ct(api, shell, guest(), {"booted": ["b"]}, progress=messages.append, output=lines.append)
+    bootstrap_ct(api, shell, guest(), {"boot": ["b"]}, progress=messages.append, output=lines.append)
     assert lines == ["  | 100%", "  | \\x1b]0;owned\\x07title"]
     assert not any(m.startswith("  |") for m in messages)
 
@@ -387,7 +387,7 @@ def test_a_failed_mount_is_an_error_and_nothing_is_unmounted():
     _, api = node(events)
     shell = Shell(events, {"mount": ("", "CT is locked\n", 1)})
     with pytest.raises(ApplyError, match="pct mount 100 failed: CT is locked"):
-        bootstrap_ct(api, shell, guest(), {"initial": ["a"]}, progress=print)
+        bootstrap_ct(api, shell, guest(), {"chroot": ["a"]}, progress=print)
     assert "shell: pct unmount" not in events.log
 
 
@@ -395,7 +395,7 @@ def test_a_failed_unmount_is_only_a_warning(caplog):
     events = Events()
     _, api = node(events)
     shell = Shell(events, {"unmount": ("", "busy\n", 1)})
-    bootstrap_ct(api, shell, guest(), {"initial": ["a"]}, progress=print)
+    bootstrap_ct(api, shell, guest(), {"chroot": ["a"]}, progress=print)
     assert "pct unmount 100 failed: busy" in caplog.text
     assert "api: POST status/start" in events.log
 
@@ -404,8 +404,8 @@ def test_an_unmount_that_cannot_reach_the_node_does_not_hide_the_failed_script(c
     events = Events()
     _, api = node(events)
     shell = Shell(events, {"bad": ("", "", 3), "unmount": ShellError("SSH to root@pve:22 failed: gone")})
-    with pytest.raises(ApplyError, match="initial script 1 failed with exit status 3"):
-        bootstrap_ct(api, shell, guest(), {"initial": ["bad"]}, progress=print)
+    with pytest.raises(ApplyError, match="chroot script 1 failed with exit status 3"):
+        bootstrap_ct(api, shell, guest(), {"chroot": ["bad"]}, progress=print)
     assert "pct unmount 100 failed: SSH to root@pve:22 failed: gone" in caplog.text
 
 
@@ -415,7 +415,7 @@ def test_an_unreadable_config_is_an_error(error):
     responses, api = node(events)
     responses[f"{CT}/config"] = error
     with pytest.raises(ApplyError, match="cannot read the config of CT 100"):
-        bootstrap_ct(api, Shell(events), guest(), {"initial": ["a"]}, progress=print)
+        bootstrap_ct(api, Shell(events), guest(), {"chroot": ["a"]}, progress=print)
 
 
 def test_a_ct_that_vanished_is_an_error():
@@ -423,14 +423,14 @@ def test_a_ct_that_vanished_is_an_error():
     responses, api = node(events, status="running")
     responses["cluster/resources"] = []
     with pytest.raises(ApplyError, match="CT 100 no longer exists"):
-        bootstrap_ct(api, Shell(events), guest("running"), {"initial": ["a"]}, progress=print)
+        bootstrap_ct(api, Shell(events), guest("running"), {"chroot": ["a"]}, progress=print)
 
 
 def test_bootstrap_needs_the_ssh_login_to_the_node():
     events = Events()
     _, api = node(events)
     with pytest.raises(ConfigError, match="set PROXMOX_SSH_PUBKEY"):
-        bootstrap_ct(api, None, guest(), {"booted": ["a"]}, progress=print)
+        bootstrap_ct(api, None, guest(), {"boot": ["a"]}, progress=print)
     assert api.requests == []
 
 
@@ -474,7 +474,7 @@ def run_with_internet(internet, *, failures=0, confirm=None, block=None):
             api,
             shell,
             guest(),
-            block or {"booted": ["echo hi"]},
+            block or {"boot": ["echo hi"]},
             progress=messages.append,
             internet=internet,
             confirm_offline=confirm_offline if confirm is not None else None,
@@ -520,7 +520,7 @@ def test_without_a_check_nothing_is_pinged():
     assert not any(c[0] == "timeout" for c in shell.commands)
 
 
-def test_the_ct_has_to_ping_before_the_booted_scripts_run():
+def test_the_ct_has_to_ping_before_the_boot_scripts_run():
     events, shell, _, messages, _ = run_with_internet(InternetCheck(True, "example.org", 60))
 
     assert events.log[-3:] == ["shell: pct exec", "shell: ping", "shell: pct exec"]
@@ -561,20 +561,20 @@ def test_the_user_can_run_the_scripts_without_internet(caplog):
     _, shell, _, _, asked = run_with_internet(InternetCheck(True, "example.org", 0), failures=10**6, confirm=True)
 
     assert len(asked) == 1 and "no internet access yet: ping example.org failed" in asked[0]
-    assert "running the booted scripts without internet access" in caplog.text
+    assert "running the boot scripts without internet access" in caplog.text
     assert shell.commands[-1][-1] == "echo hi"
 
 
 def test_the_user_can_say_no():
-    with pytest.raises(ApplyError, match="the booted scripts did not run"):
+    with pytest.raises(ApplyError, match="the boot scripts did not run"):
         run_with_internet(InternetCheck(True, "example.org", 0), failures=10**6, confirm=False)
     _, shell, _, _, asked = run_with_internet.last
     assert len(asked) == 1
     assert not any(c[-1] == "echo hi" for c in shell.commands)
 
 
-def test_no_booted_scripts_means_no_check():
+def test_no_boot_scripts_means_no_check():
     _, shell, _, _, _ = run_with_internet(
-        InternetCheck(True, "example.org", 0), failures=10**6, block={"initial": ["a"]}
+        InternetCheck(True, "example.org", 0), failures=10**6, block={"chroot": ["a"]}
     )
     assert shell.pings == 0

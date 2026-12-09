@@ -341,7 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help=(
-            "with --apply: make the CT reach the internet (ping) before the `booted` scripts of the "
+            "with --apply: make the CT reach the internet (ping) before the `boot` scripts of the "
             "bootstrap block run, or not (--no-bootstrap-internet), whatever `bootstrap { internet "
             "{ check } }` says. If it cannot, you are asked whether to run them anyway"
         ),

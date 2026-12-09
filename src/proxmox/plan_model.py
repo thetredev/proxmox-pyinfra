@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, NamedTuple
 
-PLAN_VERSION = 2  # 2: signed (see planfile), and the validated configuration is part of the plan
+PLAN_VERSION = 3  # 3: bootstrap scripts are `chroot` and `boot` (2: signed, validated configuration in the plan)
 
 # The kinds are StrEnums: their members are strings, so plan files (MessagePack) and comparisons
 # with plain strings work as before. The ACTION_*/OP_*/CHECK_*/METHOD_* names are the members.

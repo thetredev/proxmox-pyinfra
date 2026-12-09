@@ -208,14 +208,14 @@ bootstrap {
     timeout = 60
   }
 
-  initial = [
+  chroot = [
     <<-EOT
     echo "not booted"
     dnf -y install epel-release
     EOT
   ]
 
-  booted = [
+  boot = [
     <<-EOT
     systemctl enable --now chronyd
     EOT

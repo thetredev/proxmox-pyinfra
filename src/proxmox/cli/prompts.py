@@ -49,13 +49,13 @@ def confirmer(assume_yes: bool) -> Confirm:
 
 
 def offline_confirmer(assume_yes: bool) -> ConfirmOffline:
-    """Ask whether the ``booted`` scripts should run although the CT has no internet access.
+    """Ask whether the ``boot`` scripts should run although the CT has no internet access.
 
     The default is no.
     """
 
     def confirm(problem: str) -> bool:
-        question = f"{problem}. Run the booted scripts anyway, without internet access?"
+        question = f"{problem}. Run the boot scripts anyway, without internet access?"
         if assume_yes:
             say(f"{question} yes (--yes)")
             return True

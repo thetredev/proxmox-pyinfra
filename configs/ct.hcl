@@ -638,28 +638,28 @@ network "net0" {
 ## on its standard input (never as a command-line argument, which every user of the node could
 ## read with `ps`); a command in it that reads standard input gets end-of-file. Its output is shown
 ## line by line while it runs.
-##   initial  run on the PVE host in the CT's root file system with `systemd-nspawn` (the CT is
+##   chroot   run on the PVE host in the CT's root file system with `systemd-nspawn` (the CT is
 ##            NOT booted; it is stopped, its volumes are mounted with `pct mount`, and it is
 ##            started again afterwards). For things that are easiest before the first boot.
-##   booted   run inside the booted, running CT with `pct exec`, as soon as `pct exec` gets in
+##   boot     run inside the booted, running CT with `pct exec`, as soon as `pct exec` gets in
 ##            (it is retried until then; the CT is not checked for an address, and for internet
 ##            only if the `internet` block below asks for it).
 ##   timeout  seconds each script may run (1 - 86400); a script that runs longer stops the apply
 ##            with an error (it may go on running on the node). Default: 1800.
-##   internet { }  (optional block, for `booted` only) make the CT prove internet access first:
+##   internet { }  (optional block, for `boot` only) make the CT prove internet access first:
 ##            check    true: the CT has to ping `host` (3 packets, from inside the CT, so it needs
-##                     `ping`) before the first `booted` script runs. Default: false (no check).
+##                     `ping`) before the first `boot` script runs. Default: false (no check).
 ##            host     what to ping. Default: google.com (`--ping` on the command line wins).
 ##            timeout  seconds to keep trying, polling every 2 seconds; 0 looks once. Default: 300.
-##            If the CT is still offline then, you are asked whether to run the `booted` scripts
+##            If the CT is still offline then, you are asked whether to run the `boot` scripts
 ##            anyway (default: no; `--yes` answers yes; without a terminal and without `--yes` the
 ##            apply stops with an error). `--bootstrap-internet` / `--no-bootstrap-internet` on the
-##            command line override `check`. `initial` is not affected: it runs on the node,
+##            command line override `check`. `chroot` is not affected: it runs on the node,
 ##            not in the CT's network.
 ## It runs as the last step of `proxmox ct <file> --apply` and only for a CT that this apply
 ## created (`--bootstrap` also runs it for an existing CT). If the block exists, the CT is
 ## running afterwards, whatever `boot` says. Needs the SSH login to the node (see `lxc` below) as
-## root, and the package `systemd-container` (systemd-nspawn) on the node for `initial`.
+## root, and the package `systemd-container` (systemd-nspawn) on the node for `chroot`.
 ## Not part of the CT's configuration: it is never compared with the node. The plan lists every
 ## script with its first line and SHA-256; they are listed again right before they run.
 ## An unprivileged CT's ID range for systemd-nspawn comes from its lxc.idmap lines if it has them
@@ -671,12 +671,12 @@ network "net0" {
 #     host    = "google.com"
 #     timeout = 300
 #   }
-#   initial = [
+#   chroot = [
 #     <<-EOT
 #     dnf -y install epel-release
 #     EOT
 #   ]
-#   booted = [
+#   boot = [
 #     <<-EOT
 #     systemctl enable --now chronyd
 #     EOT

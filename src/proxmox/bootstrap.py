@@ -1,12 +1,12 @@
 """The ``bootstrap`` block of a CT definition: shell scripts that run once, when a CT is created.
 
-``initial`` runs on the PVE host in the CT's root file system with ``systemd-nspawn`` while the
+``chroot`` runs on the PVE host in the CT's root file system with ``systemd-nspawn`` while the
 CT is stopped and NOT booted (the volumes are mounted with ``pct mount``). Then the CT is started
-and ``booted`` runs inside it with ``pct exec``. Everything runs on the node over the SSH login
+and ``boot`` runs inside it with ``pct exec``. Everything runs on the node over the SSH login
 of ``NodeShell`` (root); the package ``systemd-container`` has to be installed there for
-``initial``. The CT is never checked for an address or for internet access: ``pct exec`` is
+``chroot``. The CT is never checked for an address or for internet access: ``pct exec`` is
 simply tried until it gets in, unless the ``internet`` block (or ``--bootstrap-internet``) asks
-for a check: then the CT has to ping a host before ``booted`` runs, and if it cannot, the user is
+for a check: then the CT has to ping a host before ``boot`` runs, and if it cannot, the user is
 asked whether to go on without internet access.
 
 A script is sent on the standard input of ``sh -e`` (never as an argument, see ``proxmox.ssh``),
@@ -46,7 +46,7 @@ ConfirmOffline = Callable[[str], bool]
 
 @dataclass(frozen=True, slots=True)
 class InternetCheck:
-    """Whether the CT has to reach ``host`` before the ``booted`` scripts run, and for how long to try."""
+    """Whether the CT has to reach ``host`` before the ``boot`` scripts run, and for how long to try."""
 
     check: bool = False
     host: str = INTERNET_HOST
@@ -126,12 +126,12 @@ def bootstrap_ct(
     enter_timeout: float = ENTER_TIMEOUT,
     timing: Timing = DEFAULT_TIMING,
 ) -> None:
-    """Run the ``initial`` then the ``booted`` scripts of ``block``; the CT runs afterwards.
+    """Run the ``chroot`` then the ``boot`` scripts of ``block``; the CT runs afterwards.
 
     ``output`` gets each line the scripts print, while they run (default: ``progress``).
-    ``internet`` (default: no check) makes the CT ping a host before ``booted`` runs. If it
+    ``internet`` (default: no check) makes the CT ping a host before ``boot`` runs. If it
     cannot, ``confirm_offline`` is asked (with the reason) whether to run the scripts anyway;
-    without it, or if it says no, the ``booted`` scripts do not run.
+    without it, or if it says no, the ``boot`` scripts do not run.
 
     Raises ApplyError if a script fails or runs too long (the CT is left as it is), ``pct exec``
     never gets in or the internet check fails and is not overruled, ConfigError if there is no SSH
@@ -141,8 +141,8 @@ def bootstrap_ct(
         raise ConfigError(
             "bootstrap runs commands on the PVE node: set PROXMOX_SSH_PUBKEY (the SSH login to the node, as root)"
         )
-    initial = list(block.get("initial", []))
-    booted = list(block.get("booted", []))
+    chroot = list(block.get("chroot", []))
+    boot = list(block.get("boot", []))
     timeout = script_timeout(block)
     label = guest.label
     shown = output or progress
@@ -150,23 +150,23 @@ def bootstrap_ct(
     def show(line: str) -> None:
         shown(f"  | {terminal_line(line)}")
 
-    if initial:
+    if chroot:
         current = _current(api, guest)
         if current.status == GuestStatus.RUNNING:
-            progress(f"{label} is running; stopping it for the bootstrap (initial) scripts.")
+            progress(f"{label} is running; stopping it for the bootstrap (chroot) scripts.")
             stop_ct(api, current, force=False, progress=progress, timing=timing)
-        _run_initial(api, shell, guest, initial, progress, show, timeout)
+        _run_chroot(api, shell, guest, chroot, progress, show, timeout)
 
     start_ct(api, guest.node, guest.vmid, progress=progress, timing=timing)
 
-    if booted:
+    if boot:
         _enter(shell, guest, enter_timeout, timing)
         if internet is not None and internet.check:
             _require_internet(shell, guest, internet, confirm_offline, progress, timing)
         progress(f"Bootstrapping {label} ...")
-        for position, script in enumerate(booted, start=1):
-            progress(f"Running booted script {position}/{len(booted)} ...")
-            _run(shell, pct_exec_command(guest.vmid), script, f"booted script {position}", timeout, show)
+        for position, script in enumerate(boot, start=1):
+            progress(f"Running boot script {position}/{len(boot)} ...")
+            _run(shell, pct_exec_command(guest.vmid), script, f"boot script {position}", timeout, show)
 
 
 def _current(api: Api, guest: Guest) -> Guest:
@@ -191,7 +191,7 @@ def _private_users(api: Api, shell: Shell, guest: Guest) -> tuple[int, int] | No
         raise ApplyError(str(exc)) from exc
 
 
-def _run_initial(
+def _run_chroot(
     api: Api, shell: Shell, guest: Guest, scripts: list[str], progress: Progress, show: Output, timeout: float
 ) -> None:
     private_users = _private_users(api, shell, guest)
@@ -201,9 +201,9 @@ def _run_initial(
     root = mounted_root(stdout + stderr, guest.vmid)
     try:
         for position, script in enumerate(scripts, start=1):
-            progress(f"Running initial script {position}/{len(scripts)} in {root} (systemd-nspawn, not booted) ...")
+            progress(f"Running chroot script {position}/{len(scripts)} in {root} (systemd-nspawn, not booted) ...")
             command = nspawn_command(root, private_users=private_users)
-            _run(shell, command, script, f"initial script {position}", timeout, show)
+            _run(shell, command, script, f"chroot script {position}", timeout, show)
     finally:
         _unmount(shell, guest.vmid)  # also after a failed script: a mounted CT cannot be started
 
@@ -259,10 +259,10 @@ def _require_internet(
         timing.sleep(min(WAIT_INTERVAL, remaining))
 
     if confirm_offline is not None and confirm_offline(problem):
-        log.warning("running the booted scripts without internet access")
+        log.warning("running the boot scripts without internet access")
         return
     raise ApplyError(
-        f"{label} has no internet access after {internet.timeout:g} seconds: {problem}; the booted "
+        f"{label} has no internet access after {internet.timeout:g} seconds: {problem}; the boot "
         f"scripts did not run (--apply --bootstrap runs them again)"
     )
 

@@ -297,7 +297,7 @@ proxmox ct <config file> --apply --boot
 # (by default it only runs for a CT that this apply created). See "Bootstrapping a new CT".
 proxmox ct <config file> --apply --bootstrap
 
-# Make the CT reach the internet (ping, default google.com or `--ping <fqdn>`) before the `booted`
+# Make the CT reach the internet (ping, default google.com or `--ping <fqdn>`) before the `boot`
 # bootstrap scripts run, or not (`--no-bootstrap-internet`), whatever `bootstrap { internet { check } }`
 # says. If it cannot, you are asked whether to run them anyway (`--yes`: yes).
 proxmox ct <config file> --apply --bootstrap-internet
@@ -336,11 +336,11 @@ created a CT (cloud-init-like, without any state):
 
 ```hcl
 bootstrap {
-  initial = [<<-EOT
+  chroot = [<<-EOT
     dnf -y install epel-release
     EOT
   ]
-  booted = [<<-EOT
+  boot = [<<-EOT
     systemctl enable --now chronyd
     EOT
   ]
@@ -350,12 +350,12 @@ bootstrap {
 It is the last step of `--apply`, after the CT is applied (and planned and applied again if
 something was left):
 
-1. `initial`: the CT is stopped (shut down first if it runs), its volumes are mounted with
+1. `chroot`: the CT is stopped (shut down first if it runs), its volumes are mounted with
    `pct mount`, and each script runs on the PVE host in that root file system with
    `systemd-nspawn` (not booted), as `sh -e`. The volumes are unmounted afterwards, also after a
    failed script.
 2. The CT is started, whatever `boot` says.
-3. `booted`: `pct exec` is tried until it gets in (up to 2 minutes; the CT's address is not
+3. `boot`: `pct exec` is tried until it gets in (up to 2 minutes; the CT's address is not
    checked), then `Bootstrapping CT ... ` is printed and each script runs inside the CT as `sh -e`.
    Internet access is not checked either, unless you ask for it (see below).
 
@@ -377,7 +377,7 @@ created, never for an existing one, unless you pass `--bootstrap`.
 
 The block is not part of the CT's configuration and is never compared with the node.
 
-### Waiting for internet access before `booted`
+### Waiting for internet access before `boot`
 
 Scripts that install packages need a working network. Ask for a check with a nested block:
 
@@ -388,16 +388,16 @@ bootstrap {
     host    = "google.com"  # default: google.com
     timeout = 300           # seconds, default 300; 0 looks once
   }
-  booted = [...]
+  boot = [...]
 }
 ```
 
-Before the first `booted` script the CT has to ping `host` three times (run inside the CT with
+Before the first `boot` script the CT has to ping `host` three times (run inside the CT with
 `pct exec`, so the CT needs `ping`), retried every 2 seconds until `timeout`. If it still cannot,
-you are asked whether to run the `booted` scripts anyway (default: no). `--yes` answers yes; without
-a terminal and without `--yes` the apply stops with an error and no `booted` script runs
+you are asked whether to run the `boot` scripts anyway (default: no). `--yes` answers yes; without
+a terminal and without `--yes` the apply stops with an error and no `boot` script runs
 (`--apply --bootstrap` runs them again later). On the command line, `--bootstrap-internet` or
-`--no-bootstrap-internet` overrides `check`, and `--ping <fqdn>` overrides `host`. `initial` scripts
+`--no-bootstrap-internet` overrides `check`, and `--ping <fqdn>` overrides `host`. `chroot` scripts
 are never checked: they run on the node, not in the CT's network.
 
 ## What the configuration removes

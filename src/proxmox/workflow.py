@@ -37,7 +37,7 @@ class ApplyOptions:
     bootstrap_internet: bool | None = None  # overrides `bootstrap { internet { check } }`
     ping: str | None = None  # the host to ping for internet access
     confirm: Confirm = lambda guest: True  # is an existing CT with the same hostname meant?
-    confirm_offline: ConfirmOffline | None = None  # run booted scripts without internet?
+    confirm_offline: ConfirmOffline | None = None  # run boot scripts without internet?
 
 
 @dataclass(frozen=True, slots=True)

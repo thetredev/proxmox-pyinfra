@@ -357,23 +357,23 @@ def test_a_label_whose_body_is_not_a_block_is_left_to_validation():
 
 
 def test_bootstrap_blocks_merge_and_their_lists_are_replaced(write):
-    write("t.hcl", 'bootstrap {\n  initial = ["a"]\n  booted = ["b"]\n}\n')
-    main = write("m.hcl", 'includes = ["t.hcl"]\nhostname = "x"\nbootstrap {\n  booted = ["c"]\n}\n')
+    write("t.hcl", 'bootstrap {\n  chroot = ["a"]\n  boot = ["b"]\n}\n')
+    main = write("m.hcl", 'includes = ["t.hcl"]\nhostname = "x"\nbootstrap {\n  boot = ["c"]\n}\n')
 
-    assert load_ct_config(main)["bootstrap"] == [{"initial": ["a"], "booted": ["c"]}]
-    assert canonicalize(load_ct_config(main))["bootstrap"] == {"initial": ["a"], "booted": ["c"]}
+    assert load_ct_config(main)["bootstrap"] == [{"chroot": ["a"], "boot": ["c"]}]
+    assert canonicalize(load_ct_config(main))["bootstrap"] == {"chroot": ["a"], "boot": ["c"]}
 
 
 def test_the_internet_blocks_of_a_bootstrap_merge_option_by_option(write):
     write("t.hcl", 'bootstrap {\n  internet {\n    check = true\n    host = "a.example"\n  }\n}\n')
     main = write(
         "m.hcl",
-        'includes = ["t.hcl"]\nhostname = "x"\nbootstrap {\n  internet {\n    timeout = 9\n  }\n  booted = ["c"]\n}\n',
+        'includes = ["t.hcl"]\nhostname = "x"\nbootstrap {\n  internet {\n    timeout = 9\n  }\n  boot = ["c"]\n}\n',
     )
 
     assert canonicalize(load_ct_config(main))["bootstrap"] == {
-        "initial": [],
-        "booted": ["c"],
+        "chroot": [],
+        "boot": ["c"],
         "internet": {"check": True, "host": "a.example", "timeout": 9},
     }
 
@@ -381,7 +381,7 @@ def test_the_internet_blocks_of_a_bootstrap_merge_option_by_option(write):
 def test_the_timeout_of_the_scripts_is_canonical(write):
     main = write("m.hcl", 'hostname = "x"\nbootstrap {\n  timeout = 60\n}\n')
 
-    assert canonicalize(load_ct_config(main))["bootstrap"] == {"initial": [], "booted": [], "timeout": 60}
+    assert canonicalize(load_ct_config(main))["bootstrap"] == {"chroot": [], "boot": [], "timeout": 60}
 
 
 def test_the_config_and_its_digest_come_from_one_read_of_every_file(write, monkeypatch):

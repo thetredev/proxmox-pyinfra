@@ -230,7 +230,7 @@ IPSET = ("comment", "entry")
 IPSET_ENTRY = ("cidr", "nomatch", "comment")
 LXC = ("cgroup2",)
 CGROUP2 = ("devices_allow", "devices_deny")
-BOOTSTRAP_SCRIPTS = ("initial", "booted")
+BOOTSTRAP_SCRIPTS = ("chroot", "boot")
 BOOTSTRAP = (*BOOTSTRAP_SCRIPTS, "timeout", "internet")
 INTERNET = ("check", "host", "timeout")
 

@@ -378,10 +378,10 @@ def test_the_full_config_uses_every_schema_option(isolated_cwd):
 @pytest.mark.parametrize(
     ("block", "message"),
     [
-        ('bootstrap {\n  initial = "echo"\n}\n', "bootstrap: initial must be a list of strings"),
-        ("bootstrap {\n  booted = [1]\n}\n", "bootstrap: booted must be a list of strings"),
-        ('bootstrap {\n  booted = [""]\n}\n', "bootstrap: booted #1 is empty"),
-        ('bootstrap {\n  initial = ["a", " \\n"]\n}\n', "bootstrap: initial #2 is empty"),
+        ('bootstrap {\n  chroot = "echo"\n}\n', "bootstrap: chroot must be a list of strings"),
+        ("bootstrap {\n  boot = [1]\n}\n", "bootstrap: boot must be a list of strings"),
+        ('bootstrap {\n  boot = [""]\n}\n', "bootstrap: boot #1 is empty"),
+        ('bootstrap {\n  chroot = ["a", " \\n"]\n}\n', "bootstrap: chroot #2 is empty"),
         ('bootstrap {\n  later = ["a"]\n}\n', "unknown option"),
         ("bootstrap {\n}\nbootstrap {\n}\n", "only one bootstrap block is allowed"),
         ('bootstrap {\n  internet {\n    check = "yes"\n  }\n}\n', "bootstrap.internet: check must be true or false"),
@@ -408,8 +408,8 @@ def test_bootstrap_block_is_validated(isolated_cwd, block, message):
 
 
 def test_the_same_script_may_appear_twice(isolated_cwd):
-    path = write_file(isolated_cwd, "b.hcl", 'hostname = "x"\nbootstrap {\n  booted = ["true", "true"]\n}\n')
-    assert load_ct_config(path)["bootstrap"] == [{"booted": ["true", "true"]}]
+    path = write_file(isolated_cwd, "b.hcl", 'hostname = "x"\nbootstrap {\n  boot = ["true", "true"]\n}\n')
+    assert load_ct_config(path)["bootstrap"] == [{"boot": ["true", "true"]}]
 
 
 def test_the_internet_block_of_the_bootstrap_is_valid(isolated_cwd):
