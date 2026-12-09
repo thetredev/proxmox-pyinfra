@@ -39,6 +39,25 @@ test:
   coverage: '/TOTAL.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
   rules: *changes
 
+test:end2end:
+  stage: test
+  image: ${CI_REGISTRY}/thetre.dev/containers/alpine/main:base
+  tags:
+    - docker-sysbox
+  script:
+    - ls -lha /dev/kvm
+    - uv venv .venv
+    - source .venv/bin/activate
+    - uv sync
+    - pytest --end-to-end-only
+  artifacts:
+    paths:
+      - coverage
+    name: ${CI_PROJECT_NAME}__${CI_JOB_NAME}__coverage
+  coverage: '/TOTAL.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
+  rules:
+    - if: $CI_SERVER_HOST != "gitlab.com"
+
 # This will generate/download docs etc. in the future as well,
 # hence why we're collecting everything to deploy to pages here.
 pages:
