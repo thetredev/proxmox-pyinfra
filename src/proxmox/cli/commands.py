@@ -14,12 +14,20 @@ import sys
 from collections.abc import Callable
 from importlib.metadata import version as installed_version
 from pathlib import Path
+from typing import Any
 
 lazy from proxmoxer import ResourceException
 
 from proxmox.apply import replan
 from proxmox.cli.parser import STDIO
-from proxmox.cli.prompts import ask_how_to_stop, confirm_destroy, confirm_start, confirmer, offline_confirmer
+from proxmox.cli.prompts import (
+    ask_how_to_stop,
+    confirm_destroy,
+    confirm_rollback,
+    confirm_start,
+    confirmer,
+    offline_confirmer,
+)
 from proxmox.config import ConfigError, Settings
 from proxmox.configure import VIA_PCT, NodeLogin, check_infra_dir, find_ct
 from proxmox.ct import load_ct_config, load_ct_config_with_digest
@@ -32,12 +40,13 @@ from proxmox.plan import Confirm, Plan, PlanError, build_plan, find_target
 from proxmox.plan_model import CHECK_FAILED
 from proxmox.plan_render import headline, render_checks, render_plan, summary
 from proxmox.planfile import dumps, load_key, load_or_create_key, read_plan, read_plan_stream, write_plan
-from proxmox.power import STOP, power_ct, stop_ct
-from proxmox.pve import create_client, get_version
+from proxmox.power import SHUTDOWN, START, STOP, power_ct, stop_ct
+from proxmox.pve import Api, create_client, get_version
 from proxmox.remote import run_in_ct
 from proxmox.report import Reporter, hide_secrets, sanitize, use_color
 from proxmox.scaffold import scaffold_ct
 from proxmox.selfcheck import check_setup
+from proxmox.snapshot import SnapshotOptions, Snapshots, describe
 from proxmox.ssh import create_shell
 from proxmox.workflow import ApplyOptions, Connection, apply_and_report, configure_ct
 
@@ -377,7 +386,13 @@ def apply_options(args: argparse.Namespace) -> ApplyOptions:
         ping=args.ping if args.ping_given else None,  # None: the bootstrap block's host, else the default
         confirm=confirmer(_assume_yes(args)),
         confirm_offline=offline_confirmer(_assume_yes(args)),
+        snapshot=snapshot_options(args),
     )
+
+
+def snapshot_options(args: argparse.Namespace) -> SnapshotOptions:
+    """``--snapshots off|atomic|nested``; nested snapshots are only ever the user's explicit wish."""
+    return SnapshotOptions(enabled=args.snapshots != "off", nested=args.snapshots == "nested")
 
 
 def run_apply(args: argparse.Namespace, reporter: Reporter) -> int:
@@ -440,9 +455,69 @@ def run_destroy(args: argparse.Namespace, reporter: Reporter) -> int:
 
 def run_power(args: argparse.Namespace, reporter: Reporter) -> int:
     """``proxmox ct start|shutdown|stop|restart <id>``."""
+    options = snapshot_options(args)
     client = connect(Settings.from_env(), with_shell=False).client
     guest = find_ct(PveReader(client), vmid=args.id, hostname=None, node=None)
-    power_ct(client, guest, args.action, progress=reporter)
+    snapshots = Snapshots(client, options=options, progress=reporter)
+    snapshots.bind(guest.node, guest.vmid)
+
+    def power() -> int:
+        if _power_changes_nothing(guest, args.action):
+            power_ct(client, guest, args.action, progress=reporter)  # says that there is nothing to do
+            return 0
+        with snapshots.around(f"{args.action} of the CT"):
+            power_ct(client, guest, args.action, progress=reporter)
+        return 0
+
+    return snapshots.run(power)
+
+
+def _power_changes_nothing(guest: Guest, action: str) -> bool:
+    """A CT that already is as the action wants it is not changed, so it gets no snapshot."""
+    if action == START:
+        return guest.status == GuestStatus.RUNNING
+    return action in (SHUTDOWN, STOP) and guest.status == GuestStatus.STOPPED
+
+
+def _the_ct(args: argparse.Namespace, client: Api) -> Guest:
+    reference = args.ct
+    return find_ct(
+        PveReader(client),
+        vmid=reference if isinstance(reference, int) else None,
+        hostname=None if isinstance(reference, int) else reference,
+        node=None,
+    )
+
+
+def run_snapshot(args: argparse.Namespace, reporter: Reporter) -> int:
+    """``proxmox ct snapshot``: take a snapshot of the CT."""
+    client = connect(Settings.from_env(), with_shell=False).client
+    guest = _the_ct(args, client)
+    snapshots = Snapshots(client, progress=reporter)
+    snapshots.bind(guest.node, guest.vmid)
+    name = snapshots.create(args.description, args.name)
+    reporter(f"Took snapshot {name} of {guest.label}. Go back to it with `proxmox ct rollback {guest.vmid} -s {name}`.")
+    return 0
+
+
+def run_rollback(args: argparse.Namespace, reporter: Reporter) -> int:
+    """``proxmox ct rollback``: put the CT back to a snapshot (the newest unless named), after asking."""
+    client = connect(Settings.from_env(), with_shell=False).client
+    guest = _the_ct(args, client)
+    snapshots = Snapshots(client, progress=reporter)
+    snapshots.bind(guest.node, guest.vmid)
+    found = snapshots.entries()
+    if not found:
+        raise PlanError(f"{guest.label} has no snapshots")
+    names = [entry["name"] for entry in found]
+    name = args.snapshot or names[-1]
+    if name not in names:
+        raise PlanError(f"{guest.label} has no snapshot {name!r}; it has: {', '.join(describe(e) for e in found)}")
+    if not confirm_rollback(guest, name, _assume_yes(args)):
+        raise PlanError("not confirmed; nothing was rolled back")
+    reporter(f"Rolling {guest.label} back to snapshot {name} ...")
+    snapshots.rollback(name)
+    reporter(f"{guest.label} is back at snapshot {name}.")
     return 0
 
 
@@ -454,11 +529,20 @@ def run_configure(args: argparse.Namespace, reporter: Reporter) -> int:
     """
     if args.via == VIA_PCT and args.address is not None:
         raise ConfigError("--address has no meaning with --via pct")
+    options = snapshot_options(args)
     _require_file(args.config_file)
     desired = canonicalize(load_ct_config(args.config_file))
+    node = connect(Settings.from_env(), with_shell=True)
+    snapshots = Snapshots(node.client, options=options, progress=reporter)
+    return snapshots.run(lambda: _configure(args, node, reporter, desired, snapshots))
+
+
+def _configure(
+    args: argparse.Namespace, node: Connection, reporter: Reporter, desired: dict[str, Any], snapshots: Snapshots
+) -> int:
     vmid = desired.get("vmid")
     return configure_ct(
-        connect(Settings.from_env(), with_shell=True),
+        node,
         reporter,
         infra=args.infra,
         vmid=vmid,
@@ -471,6 +555,7 @@ def run_configure(args: argparse.Namespace, reporter: Reporter) -> int:
         via=args.via,
         start_stopped=(lambda guest: None) if args.boot else (lambda guest: confirm_start(guest, _assume_yes(args))),
         ping=args.ping,
+        snapshots=snapshots,
     )
 
 
@@ -485,6 +570,8 @@ COMMANDS = {
     "list": "run_list",
     "show": "run_show",
     "exec": "run_exec",
+    "snapshot": "run_snapshot",
+    "rollback": "run_rollback",
     "import": "run_import",
     "validate": "run_validate",
     "plan": "run_plan",

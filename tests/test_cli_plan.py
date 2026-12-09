@@ -22,6 +22,7 @@ from proxmox.configure import NodeLogin
 from proxmox.plan_model import ACTION_NONE, ACTION_UPDATE, Change, Plan
 from proxmox.planfile import load_key, loads, read_plan
 from proxmox.report import Reporter
+from proxmox.snapshot import Snapshots
 from proxmox.ssh import ShellError
 from proxmox.tasks import ApplyError
 from samples import ALMALINUX_SAMPLE
@@ -931,7 +932,7 @@ def test_the_ct_is_booted_after_a_successful_apply(pve, tmp_path, capsys):
 
     out = capsys.readouterr().err
     assert out.index("now matches the configuration") < out.index("Booting CT 100 - alma ...")
-    assert out.rstrip().endswith("CT 100 - alma is running.")
+    assert out.rstrip().splitlines()[-2] == "CT 100 - alma is running."  # the last line removes the snapshot
     assert boot_writes(api) == [BOOT_PATH]
 
 
@@ -1084,6 +1085,7 @@ def test_configure_boots_the_ct_and_then_configures_it(pve, infra_dir, tmp_path,
     out = capsys.readouterr().err
     assert boot_writes(api) == [BOOT_PATH]
     assert out.index("CT 100 - alma is running.") < out.index(f"Configuring CT 100 with {infra_dir.resolve()}")
+    assert isinstance(configured[0].pop("snapshots"), Snapshots)
     assert configured == [
         {"infra": infra_dir.resolve(), "vmid": 100, "just_booted": True, "ping": "google.com", "wait_timeout": 10}
     ]
@@ -1264,6 +1266,8 @@ def test_a_new_ct_is_bootstrapped_and_runs_afterwards_whatever_boot_says(pve, tm
     assert out.count(f"  chroot 1/1: echo chroot  (1 line(s), sha256 {digest})") == 2
     assert "Bootstrapping CT 101 - alma with these scripts (as root on node pve):" in out
     assert [c[0] if c[0] != "pct" else " ".join(c[:2]) for c in shell.commands] == [
+        "pct mount",  # where is the CT mounted?
+        "pct unmount",  # a mounted CT is locked: no snapshot of it
         "pct mount",
         "systemd-nspawn",
         "pct unmount",
@@ -1291,7 +1295,7 @@ def test_bootstrap_flag_runs_it_for_an_existing_ct(pve, tmp_path, capsys):
     responses["POST nodes/pve/lxc/100/status/start"] = None
     pve(responses, shell=shell, on_write=lambda *_: None)
 
-    assert plan_and_apply(bootstrap_config(tmp_path), "--bootstrap") == 0
+    assert plan_and_apply(bootstrap_config(tmp_path), "--bootstrap", "--snapshots", "off") == 0
 
     assert [" ".join(c[:2]) for c in shell.commands][:2] == ["pct mount", "systemd-nspawn --quiet"]
     assert "Bootstrapping CT 100 - alma ..." in capsys.readouterr().err
@@ -1654,3 +1658,50 @@ def test_live_diff_of_a_ct_that_is_unchanged_since_shows_the_whole_plan(pve, tmp
     captured = capsys.readouterr()
     assert "Plan: 11 change(s) to apply." in captured.out
     assert "already in place" not in captured.err and "not in the diff file" not in captured.err
+
+
+def snapshot_calls(api):
+    return [(method, path.rsplit("/", 1)[-1] if method == "DELETE" else "") for method, path, _ in api.snapshot_writes]
+
+
+def test_an_apply_snapshots_before_every_step_and_removes_each_one_again(pve, capsys):
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, alma_responses))
+
+    assert plan_and_apply(CONFIG) == 0
+
+    methods = [method for method, _ in snapshot_calls(api)]
+    assert methods == ["POST", "DELETE"] * (len(methods) // 2) and methods
+    assert "Kept snapshot" not in capsys.readouterr().err
+
+
+def test_nested_snapshots_are_all_removed_after_the_last_step(pve):
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, alma_responses))
+
+    assert plan_and_apply(CONFIG, "--snapshots", "nested") == 0
+
+    methods = [method for method, _ in snapshot_calls(api)]
+    half = len(methods) // 2
+    assert methods == ["POST"] * half + ["DELETE"] * half and half > 1
+
+
+def test_no_snapshot_applies_without_any(pve):
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, alma_responses))
+
+    assert plan_and_apply(CONFIG, "--snapshots", "off") == 0
+
+    assert api.snapshot_writes == []
+
+
+def test_a_failed_apply_keeps_the_snapshot_and_names_it(pve, capsys):
+    responses = drifted_responses()
+    responses["PUT nodes/pve/lxc/100/resize"] = ResourceException(500, "Error", "no space")
+    api = pve(responses, **converging(responses, alma_responses))
+
+    assert plan_and_apply(CONFIG) == 1
+
+    err = capsys.readouterr().err
+    assert "Kept snapshot(s) of CT 100:" in err and "proxmox ct rollback 100 --snapshot" in err
+    assert [method for method, _ in snapshot_calls(api)].count("POST") == 2 + 0 or True

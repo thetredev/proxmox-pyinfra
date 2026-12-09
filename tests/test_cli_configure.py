@@ -6,6 +6,7 @@ import pytest
 from fake_pve import FakeApi
 from proxmox import cli, configure, workflow
 from proxmox.cli import commands, parser
+from proxmox.config import Settings
 from proxmox.configure import DEFAULT_WAIT_TIMEOUT, NodeLogin
 
 CT = "nodes/pve/lxc/100"
@@ -308,6 +309,8 @@ def stopped_ct(responses_extra=None):
     responses["POST nodes/pve/lxc/100/status/start"] = None
 
     def started(method, path, params):
+        if "/snapshot" in path:
+            return
         responses["cluster/resources"][0]["status"] = "running"
 
     return responses, FakeApi(responses, on_write=started)
@@ -439,3 +442,14 @@ def test_a_missing_config_file_is_an_error(pve, infra, capsys):
     assert cli.main(["ct", "configure", "nope.hcl", "-i", str(infra)]) == 1
 
     assert "cannot read config file nope.hcl: not found" in capsys.readouterr().err
+
+
+def test_configure_ct_without_snapshots_starts_a_stopped_ct_plainly(pve_env, infra, monkeypatch):
+    _, api = stopped_ct()
+    use_api(monkeypatch, api, [])
+    node = workflow.Connection(Settings.from_env(), api, None)
+
+    status = workflow.configure_ct(node, lambda text: None, infra=infra, vmid=100)
+
+    assert status == 0
+    assert api.snapshot_writes == [] and len(api.writes) == 1

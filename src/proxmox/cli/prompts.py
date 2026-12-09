@@ -94,6 +94,17 @@ def ask_how_to_stop(guest: Guest, assume_yes: bool) -> str | None:
     return STOP if answer == STOP else None
 
 
+def confirm_rollback(guest: Guest, snapshot: str, assume_yes: bool) -> bool:
+    """Ask whether to throw away what the CT did since ``snapshot`` (default: no)."""
+    question = f"Roll {guest.label} back to snapshot {snapshot}? Everything since then is lost."
+    if assume_yes:
+        say(f"{question} yes (--yes)")
+        return True
+    if not can_ask():
+        raise PlanError(f"{question} Cannot ask here; pass --yes to roll back")
+    return ask(f"{question} [y/N]") in ("y", "yes")
+
+
 def confirm_start(guest: Guest, assume_yes: bool) -> None:
     """Ask whether to start a stopped CT for ``configure`` (default: yes); PlanError if not."""
     if assume_yes:

@@ -143,6 +143,33 @@ SSH port of the CT (default: 22)
 .TP
 \fB\-\-wait\-timeout\fR \fISECONDS\fR
 how long to wait for the CT to be running and online, and then for an SSH server to answer on one of its addresses (RFC 1918 / ULA first; a lone public interface only after that) (default: 10; 0: look once)
+.SS "proxmox ct snapshot"
+.nf
+proxmox ct snapshot [OPTIONS] ID|HOSTNAME
+.fi
+.PP
+Take a snapshot of a CT, with the routine every change of a CT takes its safety snapshot with. The snapshot stays until you remove it (in the Proxmox web interface); `ct rollback` goes back to it.
+.TP
+\fIID|HOSTNAME\fR
+the CT: its ID, or its exact name on the cluster (a number from 100 up is taken as an ID)
+.TP
+\fB\-n\fR, \fB\-\-name\fR \fINAME\fR
+the snapshot's name (default: proxmox\-DATE\-TIME\-1)
+.TP
+\fB\-m\fR, \fB\-\-description\fR \fIDESCRIPTION\fR
+the snapshot's description
+.SS "proxmox ct rollback"
+.nf
+proxmox ct rollback [OPTIONS] ID|HOSTNAME
+.fi
+.PP
+Put a CT back to the state of a snapshot (the newest one unless \-\-snapshot says which). Everything the CT did since is lost, so it asks first (\-\-yes answers yes). Proxmox decides whether a running CT may be rolled back, and what happens to newer snapshots.
+.TP
+\fIID|HOSTNAME\fR
+the CT: its ID, or its exact name on the cluster (a number from 100 up is taken as an ID)
+.TP
+\fB\-s\fR, \fB\-\-snapshot\fR \fINAME\fR
+the snapshot to go back to (default: the newest)
 .SS "proxmox ct validate"
 .nf
 proxmox ct validate [OPTIONS] CONFIG_FILE
@@ -198,6 +225,9 @@ proxmox ct apply [OPTIONS] DIFF_FILE
 .PP
 Apply a diff file (made by `ct plan \-\-output`), unless the node changed since the plan was made. Then bootstrap a new CT and boot or configure it, if asked to.
 .TP
+\fB\-\-snapshots\fR \fIoff|atomic|nested\fR
+off: take no snapshot. atomic: every change is preceded by a snapshot of the CT, removed again once the change succeeded, so they are never nested; the one of a failed change is kept for `ct rollback`. nested: keep the snapshots of the changes until everything succeeded, one on top of the other, and remove them all at the end (default: atomic)
+.TP
 \fIDIFF_FILE\fR
 the diff file; '\-' reads it from standard input (with \-\-plan: the CONFIG_FILE to plan)
 .TP
@@ -239,6 +269,9 @@ Configure the inside of a CT with pyinfra: wait until the CT is running and onli
 .TP
 \fICONFIG_FILE\fR
 the HCL2 definition of the CT
+.TP
+\fB\-\-snapshots\fR \fIoff|atomic|nested\fR
+off: take no snapshot. atomic: every change is preceded by a snapshot of the CT, removed again once the change succeeded, so they are never nested; the one of a failed change is kept for `ct rollback`. nested: keep the snapshots of the changes until everything succeeded, one on top of the other, and remove them all at the end (default: atomic)
 .TP
 \fB\-i\fR, \fB\-\-infra\fR \fIINFRA_DIR\fR
 the infra directory (contains deploy.py)
@@ -283,40 +316,52 @@ the CT's name on the cluster (exact match); `\-h NAME` works too
 also purge the CT from job configurations (backup, replication, HA) and destroy the unreferenced disks it owns
 .SS "proxmox ct start"
 .nf
-proxmox ct start ID
+proxmox ct start [OPTIONS] ID
 .fi
 .PP
 Start a stopped CT and wait until it runs.
 .TP
 \fIID\fR
 the CT's ID
+.TP
+\fB\-\-snapshots\fR \fIoff|atomic|nested\fR
+off: take no snapshot. atomic: every change is preceded by a snapshot of the CT, removed again once the change succeeded, so they are never nested; the one of a failed change is kept for `ct rollback`. nested: keep the snapshots of the changes until everything succeeded, one on top of the other, and remove them all at the end (default: atomic)
 .SS "proxmox ct shutdown"
 .nf
-proxmox ct shutdown ID
+proxmox ct shutdown [OPTIONS] ID
 .fi
 .PP
 Shut a CT down cleanly and wait until it is stopped.
 .TP
 \fIID\fR
 the CT's ID
+.TP
+\fB\-\-snapshots\fR \fIoff|atomic|nested\fR
+off: take no snapshot. atomic: every change is preceded by a snapshot of the CT, removed again once the change succeeded, so they are never nested; the one of a failed change is kept for `ct rollback`. nested: keep the snapshots of the changes until everything succeeded, one on top of the other, and remove them all at the end (default: atomic)
 .SS "proxmox ct stop"
 .nf
-proxmox ct stop ID
+proxmox ct stop [OPTIONS] ID
 .fi
 .PP
 Stop a CT at once (like pulling the plug) and wait until it is stopped.
 .TP
 \fIID\fR
 the CT's ID
+.TP
+\fB\-\-snapshots\fR \fIoff|atomic|nested\fR
+off: take no snapshot. atomic: every change is preceded by a snapshot of the CT, removed again once the change succeeded, so they are never nested; the one of a failed change is kept for `ct rollback`. nested: keep the snapshots of the changes until everything succeeded, one on top of the other, and remove them all at the end (default: atomic)
 .SS "proxmox ct restart"
 .nf
-proxmox ct restart ID
+proxmox ct restart [OPTIONS] ID
 .fi
 .PP
 Restart (reboot cleanly) a running CT and wait until it runs again.
 .TP
 \fIID\fR
 the CT's ID
+.TP
+\fB\-\-snapshots\fR \fIoff|atomic|nested\fR
+off: take no snapshot. atomic: every change is preceded by a snapshot of the CT, removed again once the change succeeded, so they are never nested; the one of a failed change is kept for `ct rollback`. nested: keep the snapshots of the changes until everything succeeded, one on top of the other, and remove them all at the end (default: atomic)
 .SH ENVIRONMENT
 Read from the environment and from a \fI.env\fR file in the working directory (the file wins).
 .TP

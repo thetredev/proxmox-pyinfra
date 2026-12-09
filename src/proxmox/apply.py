@@ -48,6 +48,7 @@ from proxmox.plan_model import (
 from proxmox.plan_render import render_plan, shown
 from proxmox.pve import Api
 from proxmox.report import Progress, redact
+from proxmox.snapshot import Snapshots
 from proxmox.ssh import Shell, ShellError
 from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing, api_errors, is_upid, run_task, wait_for_task
 
@@ -101,10 +102,13 @@ def apply_plan(
     color: bool = False,
     shell: Shell | None = None,
     timing: Timing = DEFAULT_TIMING,
+    snapshots: Snapshots | None = None,
 ) -> ApplyResult:
     """Apply ``plan`` through ``api`` (a proxmoxer API), reporting what happens to ``progress``.
 
-    ``shell`` is the SSH login to the node, which the raw LXC options need. Raises ApplyError
+    ``shell`` is the SSH login to the node, which the raw LXC options need. ``snapshots`` guards every step
+    except the creation of the CT (and the destruction of a disk, which a snapshot would keep alive): a
+    snapshot is taken first, see ``snapshot``. Raises ApplyError
     (ApplyInterrupted after Ctrl-C) when a step fails or is interrupted.
     """
     if not plan.ok:
@@ -130,6 +134,8 @@ def apply_plan(
     _validate_steps(steps, final.node, vmid)
     steps = _resolve_secrets(steps)
 
+    if snapshots is not None:
+        snapshots.bind(final.node, vmid)
     progress(f"\nApplying {len(steps)} step(s) to CT {vmid} on node {final.node}:")
     for index, step in enumerate(steps, start=1):
         progress(f"[{index}/{len(steps)}] {step.description}")
@@ -137,7 +143,7 @@ def apply_plan(
         applied = f"{index - 1} earlier step(s) were applied and are not rolled back"
         started = time.monotonic()
         try:
-            _run(api, step, shell, final.node, vmid, timing)
+            _run_guarded(api, step, shell, final.node, vmid, timing, snapshots, f"step {index}: {step.description}")
         except ApplyError as exc:
             raise ApplyError(f"{where} failed: {exc}; {applied}") from exc
         except KeyboardInterrupt as exc:
@@ -387,6 +393,37 @@ def _run_raw(shell: Shell | None, step: Step, node: str | None, vmid: int) -> No
         shell.write_ct_config(str(node), vmid, before, text)
     except ShellError as exc:
         raise ApplyError(str(exc)) from exc
+
+
+def _run_guarded(
+    api: Api,
+    step: Step,
+    shell: Shell | None,
+    node: str | None,
+    vmid: int,
+    timing: Timing,
+    snapshots: Snapshots | None,
+    what: str,
+) -> None:
+    """Run a step after a snapshot of the CT. Not the creation (there is nothing to snapshot yet) and not the
+    destruction of a disk (the snapshot would hold on to it)."""
+    creates = step.method == "POST" and step.path == f"nodes/{node}/lxc"
+    if snapshots is None or creates or step.method == METHOD_DESTROY:
+        _run(api, step, shell, node, vmid, timing)
+        return
+    with snapshots.around(what):
+        _run(api, _with_fresh_digest(api, step, node, vmid), shell, node, vmid, timing)
+
+
+def _with_fresh_digest(api: Api, step: Step, node: str | None, vmid: int) -> Step:
+    """Taking a snapshot changes the CT's config file, so Proxmox's digest (the lock of a config update) moves."""
+    if "digest" not in step.params:
+        return step
+    try:
+        digest = api(f"nodes/{node}/lxc/{vmid}/config").get().get("digest")
+    except api_errors() as exc:
+        raise ApplyError(f"cannot read the config digest of CT {vmid}: {exc}") from exc
+    return replace(step, params={**step.params, "digest": digest}) if digest else step
 
 
 def _run(api: Api, step: Step, shell: Shell | None, node: str | None, vmid: int, timing: Timing) -> None:

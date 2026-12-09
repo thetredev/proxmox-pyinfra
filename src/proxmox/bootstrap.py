@@ -30,6 +30,7 @@ from proxmox.ct_validation import MAX_SCRIPT_TIMEOUT, PING_HOST, check_variables
 from proxmox.power import start_ct, stop_ct
 from proxmox.pve import Api
 from proxmox.report import Output, Progress, terminal_line
+from proxmox.snapshot import Snapshots, guarded
 from proxmox.ssh import STDIN_SCRIPT, Shell, ShellError
 from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing
 
@@ -126,10 +127,12 @@ def bootstrap_ct(
     confirm_offline: ConfirmOffline | None = None,
     enter_timeout: float = ENTER_TIMEOUT,
     timing: Timing = DEFAULT_TIMING,
+    snapshots: Snapshots | None = None,
 ) -> None:
     """Run the ``chroot`` then the ``boot`` scripts of ``block``; the CT runs afterwards.
 
     ``output`` gets each line the scripts print, while they run (default: ``progress``).
+    ``snapshots`` (if given) takes a snapshot before every script, see ``snapshot``.
     ``internet`` (default: no check) makes the CT ping a host before ``boot`` runs. If it
     cannot, ``confirm_offline`` is asked (with the reason) whether to run the scripts anyway;
     without it, or if it says no, the ``boot`` scripts do not run.
@@ -157,7 +160,7 @@ def bootstrap_ct(
         if current.status == GuestStatus.RUNNING:
             progress(f"{label} is running; stopping it for the bootstrap (chroot) scripts.")
             stop_ct(api, current, force=False, progress=progress, timing=timing)
-        _run_chroot(api, shell, guest, chroot, progress, show, timeout)
+        _run_chroot(api, shell, guest, chroot, progress, show, timeout, snapshots)
 
     start_ct(api, guest.node, guest.vmid, progress=progress, timing=timing)
 
@@ -168,7 +171,8 @@ def bootstrap_ct(
         progress(f"Bootstrapping {label} ...")
         for position, script in enumerate(boot, start=1):
             progress(f"Running boot script {position}/{len(boot)} ...")
-            _run(shell, pct_exec_command(guest.vmid), script, f"boot script {position}", timeout, show)
+            with guarded(snapshots, f"bootstrap boot script {position}/{len(boot)}"):
+                _run(shell, pct_exec_command(guest.vmid), script, f"boot script {position}", timeout, show)
 
 
 def _current(api: Api, guest: Guest) -> Guest:
@@ -194,20 +198,49 @@ def _private_users(api: Api, shell: Shell, guest: Guest) -> tuple[int, int] | No
 
 
 def _run_chroot(
-    api: Api, shell: Shell, guest: Guest, scripts: list[str], progress: Progress, show: Output, timeout: float
+    api: Api,
+    shell: Shell,
+    guest: Guest,
+    scripts: list[str],
+    progress: Progress,
+    show: Output,
+    timeout: float,
+    snapshots: Snapshots | None,
 ) -> None:
     private_users = _private_users(api, shell, guest)
-    stdout, stderr, status = shell.run(["pct", "mount", str(guest.vmid)])
+    total = len(scripts)
+    if snapshots is None or not snapshots.options.enabled:
+        root = _mount(shell, guest.vmid)
+        try:
+            for position, script in enumerate(scripts, start=1):
+                progress(f"Running chroot script {position}/{total} in {root} (systemd-nspawn, not booted) ...")
+                command = nspawn_command(root, private_users=private_users)
+                _run(shell, command, script, f"chroot script {position}", timeout, show)
+        finally:
+            _unmount(shell, guest.vmid)  # also after a failed script: a mounted CT cannot be started
+        return
+
+    # A mounted CT is locked: a snapshot can be neither taken nor removed while it is mounted. So each script
+    # gets its own mount, inside its snapshot. A first mount tells where the CT is mounted.
+    root = _mount(shell, guest.vmid)
+    _unmount(shell, guest.vmid)
+    for position, script in enumerate(scripts, start=1):
+        progress(f"Running chroot script {position}/{total} in {root} (systemd-nspawn, not booted) ...")
+        with guarded(snapshots, f"bootstrap script {position}/{total}"):
+            mounted = _mount(shell, guest.vmid)
+            try:
+                command = nspawn_command(mounted, private_users=private_users)
+                _run(shell, command, script, f"chroot script {position}", timeout, show)
+            finally:
+                _unmount(shell, guest.vmid)
+
+
+def _mount(shell: Shell, vmid: int) -> str:
+    """``pct mount``: where the CT's file system is now."""
+    stdout, stderr, status = shell.run(["pct", "mount", str(vmid)])
     if status != 0:
-        raise ApplyError(f"pct mount {guest.vmid} failed: {_last_line(stderr or stdout, status)}")
-    root = mounted_root(stdout + stderr, guest.vmid)
-    try:
-        for position, script in enumerate(scripts, start=1):
-            progress(f"Running chroot script {position}/{len(scripts)} in {root} (systemd-nspawn, not booted) ...")
-            command = nspawn_command(root, private_users=private_users)
-            _run(shell, command, script, f"chroot script {position}", timeout, show)
-    finally:
-        _unmount(shell, guest.vmid)  # also after a failed script: a mounted CT cannot be started
+        raise ApplyError(f"pct mount {vmid} failed: {_last_line(stderr or stdout, status)}")
+    return mounted_root(stdout + stderr, vmid)
 
 
 def _unmount(shell: Shell, vmid: int) -> None:

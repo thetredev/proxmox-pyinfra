@@ -7,7 +7,7 @@ that did not succeed. The command line's choices come in as ``ApplyOptions``; me
 """
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from proxmox.apply import ApplyResult, apply_plan
@@ -16,13 +16,14 @@ from proxmox.config import ConfigError, Settings
 from proxmox.configure import DEFAULT_WAIT_TIMEOUT, INTERNET_HOST, VIA_AUTO, NodeLogin, check_internet, configure
 from proxmox.ct import config_digest, load_ct_config
 from proxmox.ct_model import canonicalize
-from proxmox.ct_state import Guest, PveReader
+from proxmox.ct_state import Guest, GuestStatus, PveReader
 from proxmox.plan import Confirm, plan_desired
 from proxmox.plan_model import ACTION_CREATE, Plan
 from proxmox.plan_render import bootstrap_lines, describe_change, render_plan
 from proxmox.power import start_ct
 from proxmox.pve import Api
 from proxmox.report import Reporter
+from proxmox.snapshot import SnapshotOptions, Snapshots, guarded
 from proxmox.ssh import Shell
 from proxmox.tasks import ApplyError
 
@@ -40,6 +41,8 @@ class ApplyOptions:
     wait_timeout: float = DEFAULT_WAIT_TIMEOUT  # seconds for the configured CT to be online / answer SSH
     confirm: Confirm = lambda guest: True  # is an existing CT with the same hostname meant?
     confirm_offline: ConfirmOffline | None = None  # run boot scripts without internet?
+    # --snapshots off|atomic|nested
+    snapshot: SnapshotOptions = field(default_factory=SnapshotOptions)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,13 +60,21 @@ def apply_and_report(plan: Plan, node: Connection, options: ApplyOptions, report
     ``boot = true``, ``options.boot`` or ``options.configure`` (which needs a running CT) boot it,
     with the CT ID the apply returned (also known for a CT that was just created).
     """
-    status, vmid = apply_rounds(plan, node, options, reporter)
+    snapshots = Snapshots(node.client, options=options.snapshot, progress=reporter)
+    return snapshots.run(lambda: _apply_and_follow(plan, node, options, reporter, snapshots))
+
+
+def _apply_and_follow(
+    plan: Plan, node: Connection, options: ApplyOptions, reporter: Reporter, snapshots: Snapshots
+) -> int:
+    status, vmid = apply_rounds(plan, node, options, reporter, snapshots=snapshots)
     if status != 0 or vmid is None:
         return status
-    bootstrapped = run_bootstrap(plan, node, vmid, options, reporter)
+    snapshots.bind(plan.node, vmid)
+    bootstrapped = run_bootstrap(plan, node, vmid, options, reporter, snapshots=snapshots)
     wants_running = plan.desired.get("boot") or options.boot or options.configure is not None
     if wants_running and not bootstrapped:
-        start_ct(node.client, plan.node, vmid, progress=reporter)
+        _boot(node, plan.node, vmid, reporter, snapshots)
     if options.configure is None:
         return status
     reporter(f"\nConfiguring CT {vmid} with {options.configure} ...")
@@ -75,10 +86,28 @@ def apply_and_report(plan: Plan, node: Connection, options: ApplyOptions, report
         just_booted=True,
         ping=options.ping or INTERNET_HOST,
         wait_timeout=options.wait_timeout,
+        snapshots=snapshots,
     )
 
 
-def run_bootstrap(plan: Plan, node: Connection, vmid: int, options: ApplyOptions, reporter: Reporter) -> bool:
+def _boot(node: Connection, node_name: str | None, vmid: int, reporter: Reporter, snapshots: Snapshots) -> None:
+    """Boot the CT; a snapshot only if that changes something (a CT that runs is left alone)."""
+    guest = PveReader(node.client).find_guest(vmid)
+    if guest is not None and guest.status == GuestStatus.RUNNING:
+        start_ct(node.client, node_name, vmid, progress=reporter)  # says that it runs already
+        return
+    with snapshots.around("booting the CT"):
+        start_ct(node.client, node_name, vmid, progress=reporter)
+
+
+def run_bootstrap(
+    plan: Plan,
+    node: Connection,
+    vmid: int,
+    options: ApplyOptions,
+    reporter: Reporter,
+    snapshots: Snapshots | None = None,
+) -> bool:
     """Run the ``bootstrap`` block, if there is one, for a CT that this apply created.
 
     ``options.bootstrap`` runs it for an existing CT as well. The CT runs afterwards (that is the
@@ -108,25 +137,37 @@ def run_bootstrap(plan: Plan, node: Connection, vmid: int, options: ApplyOptions
         output=reporter.output,
         internet=internet,
         confirm_offline=options.confirm_offline,
+        snapshots=snapshots,
     )
     return True
 
 
-def apply_rounds(plan: Plan, node: Connection, options: ApplyOptions, reporter: Reporter) -> tuple[int, int | None]:
+def apply_rounds(
+    plan: Plan, node: Connection, options: ApplyOptions, reporter: Reporter, snapshots: Snapshots | None = None
+) -> tuple[int, int | None]:
     """Apply the plan, then plan again and apply what is left; (exit status, CT ID)."""
-    result = _apply(plan, node, options.replan, options.confirm, reporter)
+    result = _apply(plan, node, options.replan, options.confirm, reporter, snapshots)
     if result.executed == 0:
         return 0, result.vmid
     if result.remaining:
         _report_remaining(result, reporter, "")
-        return apply_again(plan, result.vmid, node, options, reporter), result.vmid
+        return apply_again(plan, result.vmid, node, options, reporter, snapshots), result.vmid
     reporter(f"\nApplied {result.executed} step(s). CT {result.vmid} now matches the configuration.")
     return 0, result.vmid
 
 
-def _apply(plan: Plan, node: Connection, force: bool, confirm: Confirm, reporter: Reporter) -> ApplyResult:
+def _apply(
+    plan: Plan, node: Connection, force: bool, confirm: Confirm, reporter: Reporter, snapshots: Snapshots | None
+) -> ApplyResult:
     return apply_plan(
-        plan, node.client, shell=node.shell, force=force, confirm=confirm, progress=reporter, color=reporter.color
+        plan,
+        node.client,
+        shell=node.shell,
+        force=force,
+        confirm=confirm,
+        progress=reporter,
+        color=reporter.color,
+        snapshots=snapshots,
     )
 
 
@@ -146,7 +187,14 @@ def _changed_since(path: Path, sha256: str) -> str | None:
     return None if digest == sha256 else "it (or a file it includes) changed"
 
 
-def apply_again(plan: Plan, vmid: int | None, node: Connection, options: ApplyOptions, reporter: Reporter) -> int:
+def apply_again(
+    plan: Plan,
+    vmid: int | None,
+    node: Connection,
+    options: ApplyOptions,
+    reporter: Reporter,
+    snapshots: Snapshots | None = None,
+) -> int:
     """Plan the same configuration file again after an apply, and apply what is still left.
 
     Some things only settle once the first round is done (the order of firewall rules, for one),
@@ -172,7 +220,7 @@ def apply_again(plan: Plan, vmid: int | None, node: Connection, options: ApplyOp
         reporter(render_plan(second, color=reporter.color))
         reporter("error: not applying a plan that cannot be applied")
         return 1
-    result = _apply(second, node, False, options.confirm, reporter)
+    result = _apply(second, node, False, options.confirm, reporter, snapshots)
     if result.remaining:
         _report_remaining(result, reporter, " more")
         return 1
@@ -196,6 +244,7 @@ def configure_ct(
     start_stopped: Callable[[Guest], None] = lambda guest: None,
     just_booted: bool = False,
     ping: str = INTERNET_HOST,
+    snapshots: Snapshots | None = None,
 ) -> int:
     """Run the configure routine (``proxmox ct configure``) with the given settings.
 
@@ -212,7 +261,10 @@ def configure_ct(
 
     def start(guest: Guest) -> None:
         start_stopped(guest)
-        start_ct(node.client, guest.node, guest.vmid, progress=reporter)
+        if snapshots is not None:
+            snapshots.bind(guest.node, guest.vmid)
+        with guarded(snapshots, "booting the CT"):
+            start_ct(node.client, guest.node, guest.vmid, progress=reporter)
 
     return configure(
         infra=infra,
@@ -230,4 +282,5 @@ def configure_ct(
         start=None if just_booted else start,
         internet=(lambda guest: check_internet(shell.run, guest, ping)) if shell else None,
         internet_host=ping,
+        snapshots=snapshots,
     )

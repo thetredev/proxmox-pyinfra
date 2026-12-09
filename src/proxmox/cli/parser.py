@@ -4,7 +4,7 @@ The shape is ``proxmox [options] COMMAND [SUBCOMMAND] [arguments]``::
 
     proxmox version
     proxmox pve version
-    proxmox ct init|list|show|import|validate|plan|diff|apply|configure|destroy ...
+    proxmox ct init|list|show|import|exec|snapshot|rollback|validate|plan|diff|apply|configure|destroy ...
     proxmox ct start|shutdown|stop|restart ID
 
 The options ``-v``/``--verbose``, ``-q``/``--quiet``, ``--debug``, ``--log-file PATH``,
@@ -24,6 +24,7 @@ from proxmox.configure import DEFAULT_WAIT_TIMEOUT, INTERNET_HOST, VIA_AUTO, VIA
 from proxmox.ct_validation import MAX_VMID, MIN_VMID, PING_HOST
 from proxmox.power import ACTIONS as POWER_ACTIONS
 from proxmox.report import DEBUG, NORMAL, QUIET, VERBOSE
+from proxmox.snapshot import snapshot_name
 
 STDIO = Path("-")  # as an --output or diff file value: standard output / standard input (binary)
 
@@ -249,12 +250,70 @@ def _add_pve(subparsers: argparse._SubParsersAction) -> None:
     _leaf(commands, "version", "pve_version", "Print the running Proxmox VE version of the node.")
 
 
+SNAPSHOT_MODES = ("off", "atomic", "nested")
+
+
+def _snapshot_options(parser: argparse.ArgumentParser) -> None:
+    """``--snapshots`` of every command that changes a CT."""
+    parser.add_argument(
+        "--snapshots",
+        choices=SNAPSHOT_MODES,
+        default="atomic",
+        help=(
+            "off: take no snapshot. atomic: every change is preceded by a snapshot of the CT, removed again once "
+            "the change succeeded, so they are never nested; the one of a failed change is kept for `ct rollback`. "
+            "nested: keep the snapshots of the changes until everything succeeded, one on top of the other, and "
+            "remove them all at the end (default: atomic)"
+        ),
+    )
+
+
+def _ct_reference_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "ct",
+        type=ct_reference,
+        metavar="ID|HOSTNAME",
+        help="the CT: its ID, or its exact name on the cluster (a number from 100 up is taken as an ID)",
+    )
+
+
+def _add_snapshot(commands: argparse._SubParsersAction) -> None:
+    parser = _leaf(
+        commands,
+        "snapshot",
+        "snapshot",
+        "Take a snapshot of a CT, with the routine every change of a CT takes its safety snapshot with. "
+        "The snapshot stays until you remove it (in the Proxmox web interface); `ct rollback` goes back to it.",
+    )
+    _ct_reference_argument(parser)
+    parser.add_argument(
+        "-n", "--name", type=snapshot_name, metavar="NAME", help="the snapshot's name (default: proxmox-DATE-TIME-1)"
+    )
+    parser.add_argument("-m", "--description", default="proxmox-cli: ct snapshot", help="the snapshot's description")
+
+
+def _add_rollback(commands: argparse._SubParsersAction) -> None:
+    parser = _leaf(
+        commands,
+        "rollback",
+        "rollback",
+        "Put a CT back to the state of a snapshot (the newest one unless --snapshot says which). Everything the "
+        "CT did since is lost, so it asks first (--yes answers yes). Proxmox decides whether a running CT "
+        "may be rolled back, and what happens to newer snapshots.",
+    )
+    _ct_reference_argument(parser)
+    parser.add_argument(
+        "-s", "--snapshot", type=snapshot_name, metavar="NAME", help="the snapshot to go back to (default: the newest)"
+    )
+
+
 def _add_power(commands: argparse._SubParsersAction) -> None:
     for action in POWER_ACTIONS:
         text = POWER_HELP[str(action)]
         parser = _leaf(commands, str(action), "power", f"{text[0].upper()}{text[1:]}.")
         parser.add_argument("id", type=VMID_ARG, metavar="ID", help="the CT's ID")
         parser.set_defaults(action=str(action))
+        _snapshot_options(parser)
 
 
 def _config_argument(parser: argparse.ArgumentParser) -> None:
@@ -493,6 +552,7 @@ def _add_apply(commands: argparse._SubParsersAction) -> None:
         "plan was made. Then bootstrap a new CT and boot or configure it, if asked to.",
     )
     parser.set_defaults(ping_given=False)
+    _snapshot_options(parser)
     parser.add_argument(
         "diff_file",
         type=Path,
@@ -597,6 +657,7 @@ def _add_configure(commands: argparse._SubParsersAction) -> None:
         "Everything after -- is passed to pyinfra unchanged (e.g. -- --dry -vv).",
     )
     _config_argument(parser)
+    _snapshot_options(parser)
     parser.add_argument(
         "-i", "--infra", type=Path, required=True, metavar="INFRA_DIR", help="the infra directory (contains deploy.py)"
     )
@@ -723,7 +784,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     ct = subparsers.add_parser(
         "ct",
-        help="containers: init, list, show, import, validate, plan, diff, apply, configure, destroy, power commands",
+        help=(
+            "containers: init, list, show, import, exec, snapshot, rollback, validate, plan, diff, apply, "
+            "configure, destroy, power commands"
+        ),
     )
     commands = ct.add_subparsers(dest="subcommand", required=True, metavar="SUBCOMMAND")
     _add_init(commands)
@@ -731,6 +795,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_show(commands)
     _add_import(commands)
     _add_exec(commands)
+    _add_snapshot(commands)
+    _add_rollback(commands)
     _add_validate(commands)
     _add_plan(commands)
     _add_diff(commands)

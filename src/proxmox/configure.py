@@ -25,6 +25,7 @@ from proxmox.ct import load_ct_config
 from proxmox.ct_model import canonicalize
 from proxmox.ct_state import Guest, GuestStatus, PveReader, does_not_exist
 from proxmox.plan import PlanError
+from proxmox.snapshot import Snapshots, guarded
 from proxmox.ssh import ShellError
 from proxmox.tasks import DEFAULT_TIMING, Timing
 
@@ -769,11 +770,13 @@ def configure(
     start: Callable[[Guest], None] | None = None,
     internet: Callable[[Guest], str | None] | None = None,
     internet_host: str = INTERNET_HOST,
+    snapshots: Snapshots | None = None,
 ) -> int:
     """Find the CT, wait until it is online, then run pyinfra on ``infra``; pyinfra's exit status.
 
     ``start`` is called with a CT that is stopped (it asks the user and starts it, or raises);
-    without it a stopped CT is just waited for. This module never starts a CT itself.
+    without it a stopped CT is just waited for. This module never starts a CT itself. The pyinfra run
+    is one change: ``snapshots`` (if given) takes a snapshot before it.
     """
     infra = check_infra_dir(infra)
     hcl = _load_hcl(infra)
@@ -820,7 +823,13 @@ def configure(
         ssh_port=ssh_port,
         extra=extra,
     )
-    try:
-        return runner(argv, infra, clean_env(os.environ))
-    except OSError as exc:
-        raise ConfigError(f"cannot run pyinfra: {exc}") from exc
+    if snapshots is not None:
+        snapshots.bind(guest.node, guest.vmid)
+    with guarded(snapshots, "configuring the inside with pyinfra") as attempt:
+        try:
+            status = runner(argv, infra, clean_env(os.environ))
+        except OSError as exc:
+            raise ConfigError(f"cannot run pyinfra: {exc}") from exc
+        if status != 0:
+            attempt.failed()
+    return status

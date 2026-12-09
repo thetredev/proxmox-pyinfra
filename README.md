@@ -49,7 +49,7 @@ Prerequisites:
 **1. Prepare the Proxmox host**
 ```
 # create a new role ProxmoxCliGuestAdmin
-pveum role add ProxmoxCliGuestAdmin -privs "Datastore.AllocateSpace Datastore.Audit VM.Allocate VM.Audit VM.Backup VM.Config.CDROM VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network VM.Config.Options VM.PowerMgmt"
+pveum role add ProxmoxCliGuestAdmin -privs "Datastore.AllocateSpace Datastore.Audit VM.Allocate VM.Audit VM.Backup VM.Config.CDROM VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network VM.Config.Options VM.PowerMgmt VM.Snapshot"
 
 # create a new user and API token pair
 pveum user add pyinfra@pve --comment "proxmox CLI automation"
@@ -577,6 +577,43 @@ of the CT (an internal address first; `--address`, `--ssh-user`, `--ssh-port` an
 as for `ct configure`), `pct` uses `pct exec` (`pct enter` for a shell) on the node through SSH to the
 node (`PROXMOX_SSH_PUBKEY`; the agent key only, and the node must be in `known_hosts`), and `auto` takes
 `ssh` if an SSH server answers in the CT, else `pct`. It never starts the CT.
+
+## Snapshots
+
+Every command that changes a CT takes a snapshot of it first: each step of `ct apply` (not the creation
+of a new CT, which has nothing to snapshot yet, so the first snapshot comes directly after it), the
+each bootstrap script (described as "before bootstrap script 3/10"), booting, a pyinfra run of `ct configure`, and `ct start|shutdown|stop|restart` (not when
+the CT is in the wanted state already). By default every change has its own snapshot, removed again as soon
+as the change succeeded, so the snapshots are never nested:
+
+```
+snapshot, change 1, remove snapshot, snapshot, change 2, remove snapshot, snapshot, change 3, remove snapshot
+```
+
+If a change fails, its snapshot is kept and named, with the command that goes back to it. With `--snapshots nested`
+(only ever on your explicit request) the snapshots of the changes are kept one on top of the other and all
+removed after the last change succeeded; after a failure all stay:
+
+```
+snapshot, change 1, snapshot, change 2, snapshot, change 3, remove all snapshots of this run
+```
+
+A CT that is mounted for a `chroot` script is locked and cannot be snapshotted, so with snapshots each
+chroot script gets its own mount, inside its snapshot (without them the CT is mounted once for all scripts).
+Only snapshots this run made are removed, never one that was there before. `--snapshots off` takes none
+(for storage that cannot snapshot, bind mounts or a CT that must not have any). `ct destroy` takes none
+(the snapshots go with the CT), and a step that destroys the disk of a removed mount point runs without
+one, as the snapshot would keep the disk. With `--snapshots nested` that step can fail while the earlier snapshots
+still hold the disk.
+
+```
+proxmox ct snapshot alma                      # a snapshot of your own, named proxmox-DATE-TIME-1
+proxmox ct snapshot 100 -n before-upgrade -m "before the dist upgrade"
+proxmox ct rollback alma                      # back to the newest snapshot (asks; --yes answers yes)
+proxmox ct rollback 100 -s before-upgrade
+proxmox ct apply plan.bin --snapshots nested   # keep the snapshots until everything succeeded
+proxmox ct apply plan.bin --snapshots off
+```
 
 ## Bootstrapping a new CT
 

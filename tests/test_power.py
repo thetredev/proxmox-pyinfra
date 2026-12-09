@@ -41,6 +41,8 @@ def node(status="running", *, lag=0):
     responses[f"{CT}/status/current"] = current
 
     def written(method, path, params):
+        if "/snapshot" in path:
+            return
         target = {"start": "running", "shutdown": "stopped", "stop": "stopped", "reboot": "running"}
         state["pending"] = target[path.rsplit("/", 1)[1]]
         state["reads"] = 0

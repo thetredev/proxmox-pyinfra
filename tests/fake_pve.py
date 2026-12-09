@@ -132,7 +132,12 @@ class FakeApi:
 
     @property
     def writes(self) -> list[tuple[str, str, dict[str, Any]]]:
-        return [request for request in self.requests if request[0] != "GET"]
+        """The changes of the CT; the safety snapshots around them are in ``snapshot_writes``."""
+        return [r for r in self.requests if r[0] != "GET" and "/snapshot" not in r[1]]
+
+    @property
+    def snapshot_writes(self) -> list[tuple[str, str, dict[str, Any]]]:
+        return [r for r in self.requests if r[0] != "GET" and "/snapshot" in r[1]]
 
     def request(self, method: str, path: str, params: dict[str, Any]) -> Any:
         self.requests.append((method, path, params))

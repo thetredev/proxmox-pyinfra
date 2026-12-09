@@ -1,3 +1,5 @@
+import time
+
 import pytest
 import requests
 
@@ -17,8 +19,11 @@ from proxmox.bootstrap import (
 )
 from proxmox.config import ConfigError
 from proxmox.ct_state import Guest
+from proxmox.snapshot import Snapshots
 from proxmox.ssh import STDIN_SCRIPT, ShellError
 from proxmox.tasks import Timing
+
+NO_SLEEP = Timing(sleep=lambda seconds: None)
 
 CT = "nodes/pve/lxc/100"
 MOUNT_OUTPUT = "mounted CT 100 in '/var/lib/lxc/100/rootfs'\n"
@@ -125,20 +130,20 @@ class Clock:
         self.now += seconds
 
 
-def run(block, *, shell=None, status="stopped", unprivileged=1, enter_after=0, answers=None, clock=None):
+def run(
+    block, *, shell=None, status="stopped", unprivileged=1, enter_after=0, answers=None, clock=None, snapshot=False
+):
     events = Events()
     _responses, api = node(events, status=status, unprivileged=unprivileged)
     shell = shell or Shell(events, answers, enter_after)
     clock = clock or Clock()
     messages: list[str] = []
-    bootstrap_ct(
-        api,
-        shell,
-        guest(status),
-        block,
-        progress=messages.append,
-        timing=Timing(sleep=clock.sleep, monotonic=clock.monotonic),
-    )
+    timing = Timing(sleep=clock.sleep, monotonic=clock.monotonic)
+    snapshots = None
+    if snapshot:
+        snapshots = Snapshots(api, progress=messages.append, timing=timing, clock=lambda: 1_800_000_000.0)
+        snapshots.bind("pve", 100)
+    bootstrap_ct(api, shell, guest(status), block, progress=messages.append, timing=timing, snapshots=snapshots)
     return events, shell, messages, api
 
 
@@ -604,3 +609,61 @@ def test_an_undefined_variable_stops_before_anything_runs():
 def test_invalid_variables_in_a_block_are_rejected():
     with pytest.raises(ConfigError, match="variables must be a map"):
         run({"variables": ["A=1"], "boot": ["true"]})
+
+
+def test_every_script_gets_a_snapshot_that_says_which_script_it_is_before():
+    _events, _shell, messages, api = run({"chroot": ["a", "b"], "boot": ["c"]}, snapshot=True)
+
+    taken = [
+        params["description"]
+        for method, path, params in api.requests
+        if method == "POST" and path.endswith("/snapshot")
+    ]
+    assert taken == [
+        "proxmox-cli: before bootstrap script 1/2",
+        "proxmox-cli: before bootstrap script 2/2",
+        "proxmox-cli: before bootstrap boot script 1/1",
+    ]
+    running = messages.index("Running chroot script 1/2 in /var/lib/lxc/100/rootfs (systemd-nspawn, not booted) ...")
+    assert messages[running + 1].startswith("--> snapshot: proxmox-") and messages[running + 1].endswith(
+        ", proxmox-cli: before bootstrap script 1/2"
+    )
+
+
+def test_a_snapshot_is_never_taken_or_removed_while_the_ct_is_mounted():
+    events, _shell, messages, _api = run({"chroot": ["a", "b"]}, snapshot=True)
+
+    mounted = False
+    for entry in events.log:
+        if entry == "shell: pct mount":
+            mounted = True
+        elif entry == "shell: pct unmount":
+            mounted = False
+        elif "snapshot" in entry:
+            assert not mounted, f"{entry} while the CT was mounted: Proxmox says `CT is locked (mounted)`"
+    assert [e for e in events.log if e.startswith("api:")][:4] == [
+        "api: POST snapshot",
+        f"api: DELETE snapshot/{_snapshot_name(events.log)}",
+        "api: POST snapshot",
+        "api: DELETE snapshot/" + _snapshot_name(events.log, 1),
+    ]
+    assert events.log.count("shell: pct mount") == 3  # one to learn where the CT is mounted, one per script
+    assert any("Running chroot script 2/2 in /var/lib/lxc/100/rootfs" in m for m in messages)
+
+
+def _snapshot_name(log, index=0):
+    return f"proxmox-{time.strftime('%Y%m%d-%H%M%S', time.localtime(1_800_000_000.0))}-{index + 1}"
+
+
+def test_a_failing_script_with_snapshots_unmounts_and_keeps_the_snapshot():
+    events = Events()
+    _, api = node(events)
+    shell = Shell(events, {"bad": ("", "boom\n", 3)})
+    snapshots = Snapshots(api, progress=print, timing=NO_SLEEP, clock=lambda: 1_800_000_000.0)
+    snapshots.bind("pve", 100)
+
+    with pytest.raises(ApplyError, match="bootstrap chroot script 1 failed"):
+        bootstrap_ct(api, shell, guest(), {"chroot": ["bad"]}, progress=print, snapshots=snapshots)
+
+    assert events.log[-1] == "shell: pct unmount"
+    assert len(snapshots.kept) == 1
