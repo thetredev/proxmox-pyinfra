@@ -62,6 +62,21 @@ proxmox pve version
 .fi
 .PP
 Print the running Proxmox VE version of the node.
+.SS "proxmox ct init"
+.nf
+proxmox ct init [OPTIONS] [DIR]
+.fi
+.PP
+Create a starting point for a new CT in DIR: NAME.hcl (a minimal definition that validates; the values that depend on your node are marked CHANGE) and infra/deploy.py (a minimal pyinfra deploy for `ct configure`). Existing files are never overwritten: an existing NAME.hcl is an error, an existing infra/deploy.py is kept. Needs no connection to the node.
+.TP
+\fB\-n\fR, \fB\-\-name\fR \fINAME\fR
+the CT's hostname, and the file's name
+.TP
+\fB\-t\fR, \fB\-\-type\fR \fIct|vm\fR
+what to create (default: ct); vm is not managed yet and is refused
+.TP
+\fIDIR\fR
+where to create the files (default: .)
 .SS "proxmox ct validate"
 .nf
 proxmox ct validate [OPTIONS] CONFIG_FILE

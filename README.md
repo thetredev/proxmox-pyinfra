@@ -324,6 +324,24 @@ the tool. When you change either in a checkout, regenerate it with
 `./genman.sh` in the repository root (a bash script that runs `uv run python -m proxmox.manpage` and rewrites
 `src/proxmox/data/proxmox.1`). Commit the result; a test fails if the page is stale.
 
+### Containers: init
+
+```
+# Create web.hcl (a minimal CT definition) and infra/deploy.py (a minimal pyinfra deploy) in the
+# current directory, or in DIR. `--type ct` is the default; `--type vm` is refused: VMs are not managed yet.
+proxmox ct init --name web
+proxmox ct init -n web ~/work/web
+```
+
+`web.hcl` validates as it is; the values that depend on your node (the template, the storage, the
+bridge) are marked `CHANGE`. Nothing is overwritten: an existing `web.hcl` is an error, and an
+existing `infra/deploy.py` is kept (several CTs may share one `infra` directory). Then:
+
+```
+proxmox ct validate web.hcl
+proxmox ct apply web.hcl --plan --configure infra
+```
+
 ### Containers: validate, plan, apply
 
 ```

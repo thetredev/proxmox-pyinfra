@@ -30,6 +30,7 @@ from proxmox.planfile import dumps, load_key, load_or_create_key, read_plan, rea
 from proxmox.power import STOP, power_ct, stop_ct
 from proxmox.pve import create_client, get_version
 from proxmox.report import Reporter, hide_secrets, use_color
+from proxmox.scaffold import scaffold_ct
 from proxmox.selfcheck import check_setup
 from proxmox.ssh import create_shell
 from proxmox.workflow import ApplyOptions, Connection, apply_and_report, configure_ct
@@ -97,6 +98,20 @@ def _assume_yes(args: argparse.Namespace) -> bool:
 def _require_file(path: Path) -> None:
     if not path.exists():
         raise ConfigError(f"cannot read config file {path.as_posix()}: not found")
+
+
+def run_init(args: argparse.Namespace, reporter: Reporter) -> int:
+    """``proxmox ct init``: write ``NAME.hcl`` and ``infra/deploy.py`` into the directory."""
+    if args.type != "ct":
+        raise ConfigError("only containers (--type ct) are managed so far; --type vm is not implemented yet")
+    args.dir.mkdir(parents=True, exist_ok=True)
+    for created in scaffold_ct(args.name, args.dir):
+        reporter(f"{'Kept (exists)' if created.kept else 'Created'} {created.path}")
+    reporter(
+        f"Next: edit the CHANGE lines of {args.dir / (args.name + '.hcl')}, then "
+        f"`proxmox ct validate`, `proxmox ct plan` and `proxmox ct apply --plan`."
+    )
+    return 0
 
 
 def run_validate(args: argparse.Namespace, reporter: Reporter) -> int:
@@ -288,6 +303,7 @@ COMMANDS = {
     "doc_install": "run_doc_install",
     "version": "print_tool_version",
     "pve_version": "print_pve_version",
+    "init": "run_init",
     "validate": "run_validate",
     "plan": "run_plan",
     "apply": "run_apply",

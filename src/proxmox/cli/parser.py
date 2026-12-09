@@ -4,7 +4,7 @@ The shape is ``proxmox [options] COMMAND [SUBCOMMAND] [arguments]``::
 
     proxmox version
     proxmox pve version
-    proxmox ct validate|plan|apply|configure|destroy ...
+    proxmox ct init|validate|plan|apply|configure|destroy ...
     proxmox ct start|shutdown|stop|restart ID
 
 The options ``-v``/``--verbose``, ``-q``/``--quiet``, ``--debug``, ``--log-file PATH``,
@@ -257,6 +257,29 @@ def _add_power(commands: argparse._SubParsersAction) -> None:
 
 def _config_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("config_file", type=Path, metavar="CONFIG_FILE", help="the HCL2 definition of the CT")
+
+
+def _add_init(commands: argparse._SubParsersAction) -> None:
+    parser = _leaf(
+        commands,
+        "init",
+        "init",
+        "Create a starting point for a new CT in DIR: NAME.hcl (a minimal definition that validates; the values "
+        "that depend on your node are marked CHANGE) and infra/deploy.py (a minimal pyinfra deploy for "
+        "`ct configure`). Existing files are never overwritten: an existing NAME.hcl is an error, an existing "
+        "infra/deploy.py is kept. Needs no connection to the node.",
+    )
+    parser.add_argument("-n", "--name", required=True, metavar="NAME", help="the CT's hostname, and the file's name")
+    parser.add_argument(
+        "-t",
+        "--type",
+        choices=("ct", "vm"),
+        default="ct",
+        help="what to create (default: ct); vm is not managed yet and is refused",
+    )
+    parser.add_argument(
+        "dir", nargs="?", type=Path, default=Path("."), metavar="DIR", help="where to create the files (default: .)"
+    )
 
 
 def _add_validate(commands: argparse._SubParsersAction) -> None:
@@ -549,9 +572,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     ct = subparsers.add_parser(
         "ct",
-        help="containers: validate, plan, apply, configure, destroy, start, shutdown, stop, restart",
+        help="containers: init, validate, plan, apply, configure, destroy, start, shutdown, stop, restart",
     )
     commands = ct.add_subparsers(dest="subcommand", required=True, metavar="SUBCOMMAND")
+    _add_init(commands)
     _add_validate(commands)
     _add_plan(commands)
     _add_apply(commands)

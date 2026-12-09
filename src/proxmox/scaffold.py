@@ -1,0 +1,120 @@
+"""``proxmox ct init``: a starting point for a new CT: its HCL2 file and an infra directory for pyinfra.
+
+Creates ``<dir>/<name>.hcl`` (a minimal CT definition that passes ``proxmox ct validate``; the values
+that depend on your node are marked) and ``<dir>/infra/deploy.py`` (a minimal, idempotent pyinfra
+deploy for ``proxmox ct configure``). Nothing that already exists is overwritten: an existing
+``<name>.hcl`` is an error, an existing ``infra/deploy.py`` is kept.
+"""
+
+import re
+from dataclasses import dataclass
+from importlib.metadata import requires
+from pathlib import Path
+
+from proxmox.config import ConfigError
+from proxmox.ct_validation import validate_hostname
+
+INFRA_DIR = "infra"
+DEPLOY_FILE = "deploy.py"
+
+CT_TEMPLATE = """\
+# {name}: a container managed by `proxmox ct plan|apply`. Every option is documented in configs/ct.hcl
+# of the proxmox-cli repository and in `proxmox doc`.
+#
+#   proxmox ct validate {name}.hcl
+#   proxmox ct plan {name}.hcl
+#   proxmox ct apply {name}.hcl --plan --configure {infra}   # create it, then run {infra}/{deploy}
+
+hostname   = "{name}"
+ostype     = "centos"
+# CHANGE: a template that exists on your node (`pveam list local`; `pveam download local <file>`).
+ostemplate = "local:vztmpl/almalinux-9-default_20240911_amd64.tar.xz"
+boot       = true
+
+# CHANGE: the keys that may log in as root (needed by `proxmox ct configure` over SSH).
+# ssh_public_keys = ["ssh-ed25519 AAAA... you@host"]
+
+cpu {{
+  cores = 1
+}}
+
+memory {{
+  dedicated = 512
+}}
+
+rootfs {{
+  # CHANGE: a storage on your node that holds container volumes.
+  storage = "local-lvm"
+  size    = "8G"
+}}
+
+network "net0" {{
+  name   = "eth0"
+  # CHANGE: the bridge of your node.
+  bridge = "vmbr0"
+  ip     = "dhcp"
+}}
+"""
+
+DEPLOY_TEMPLATE = '''\
+"""The pyinfra deploy of {name} (and whatever else shares this directory).
+
+Requires pyinfra {pyinfra} to be installed (proxmox-cli installs it; the requirement is the one in its pyproject.toml).
+
+Run it with:  proxmox ct configure {name}.hcl --infra {infra} [-- --dry]
+Keep every operation idempotent: a second run must change nothing.
+Available as `host.data`: pve_vmid, pve_node, pve_hostname, pve_address (see the README).
+"""
+
+from io import StringIO
+
+from pyinfra import host
+from pyinfra.operations import files
+
+files.put(
+    name="Say who manages this CT",
+    src=StringIO(f"{{host.data.get('pve_hostname', 'this CT')}} is managed by proxmox-cli\\n"),
+    dest="/etc/motd",
+)
+
+# More operations, for an EL (AlmaLinux) CT; `apt` is the Debian/Ubuntu counterpart:
+#
+# from pyinfra.operations import dnf, systemd
+#
+# dnf.packages(name="Install chrony", packages=["chrony"], update=True)
+# systemd.service(name="Run chrony", service="chronyd", running=True, enabled=True)
+'''
+
+
+def pyinfra_requirement() -> str:
+    """The version requirement on pyinfra that ``proxmox-cli`` declares (``pyproject.toml``), e.g. ``>=3.11.3``."""
+    for requirement in requires("proxmox-cli") or []:
+        match = re.fullmatch(r"pyinfra\s*([<>=!~][^;]*?)\s*(?:;.*)?", requirement)
+        if match:
+            return match[1].replace(" ", "")
+    raise ConfigError("proxmox-cli does not declare a pyinfra requirement")  # cannot happen: it is a dependency
+
+
+@dataclass(frozen=True, slots=True)
+class Created:
+    path: Path
+    kept: bool  # True: it existed and was left alone
+
+
+def scaffold_ct(name: str, directory: Path) -> list[Created]:
+    """Write ``<directory>/<name>.hcl`` and ``<directory>/infra/deploy.py``; the files, in that order.
+
+    Raises ConfigError for an invalid name or an existing ``<name>.hcl``.
+    """
+    validate_hostname(name)
+    config = directory / f"{name}.hcl"
+    deploy = directory / INFRA_DIR / DEPLOY_FILE
+    if config.exists():
+        raise ConfigError(f"{config} already exists; choose another --name or remove the file")
+    names = {"name": name, "infra": INFRA_DIR, "deploy": DEPLOY_FILE, "pyinfra": pyinfra_requirement()}
+    deploy.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(CT_TEMPLATE.format(**names), encoding="utf-8")
+    kept = deploy.exists()
+    if not kept:
+        deploy.write_text(DEPLOY_TEMPLATE.format(**names), encoding="utf-8")
+    return [Created(config, False), Created(deploy, kept)]

@@ -321,7 +321,7 @@ def _is_clean_absolute_path(path: str) -> bool:
 
 def _validate_scalars(data: Mapping[str, Any]) -> None:
     if "hostname" in data:
-        _validate_hostname(data["hostname"])
+        validate_hostname(data["hostname"])
     if "ostype" in data:
         _check_choice("config", "ostype", data["ostype"], OSTYPES)
     if "architecture" in data:
@@ -356,7 +356,7 @@ def _validate_scalars(data: Mapping[str, Any]) -> None:
             _check_pattern("config", "tags entry", tag, _TAG, "letters, digits, '_', '+', '.' or '-'")
 
 
-def _validate_hostname(value: Any) -> None:
+def validate_hostname(value: Any) -> None:
     hostname = _check_str("config", "hostname", value)
     labels = hostname.split(".")
     if len(hostname) > _MAX_DOMAIN_LENGTH or not all(_DOMAIN_LABEL.fullmatch(x) for x in labels):
