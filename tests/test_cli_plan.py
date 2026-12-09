@@ -16,6 +16,7 @@ from plan_samples import drifted_responses, new_ct_responses
 from proxmox import cli, report, workflow
 from proxmox.cli import commands
 from proxmox.cli.main import error_locations
+from proxmox.cli.parser import parse_arguments
 from proxmox.config import ConfigError, Settings
 from proxmox.configure import NodeLogin
 from proxmox.plan_model import ACTION_NONE, ACTION_UPDATE, Change, Plan
@@ -1518,3 +1519,138 @@ def test_apply_plan_needs_a_config_file(pve, capsys):
     assert cli.main(["ct", "apply", "missing.hcl", "--plan"]) == 1
 
     assert "cannot read config file missing.hcl: not found" in capsys.readouterr().err
+
+
+# --- ct diff -----------------------------------------------------------------------------
+
+
+def test_diff_prints_the_stored_plan_without_touching_the_node(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    capsys.readouterr()
+    api = pve(drifted_responses())  # a node that must not be asked
+
+    assert cli.main(["ct", "diff", str(path)]) == 0
+
+    captured = capsys.readouterr()
+    assert "Changes:" in captured.out and "~ memory" in captured.out
+    assert f"Diff file made {read_plan(path, load_key()).created} from {CONFIG}" in captured.err
+    assert api.requests == [] and api.writes == []
+
+
+def test_diff_prints_what_plan_printed(pve, tmp_path, capsys):
+    pve(drifted_responses())
+    assert cli.main(["ct", "plan", CONFIG, "--yes"]) == 0
+    printed = capsys.readouterr().out
+    path = stored_plan(pve, tmp_path)
+    capsys.readouterr()
+
+    assert cli.main(["ct", "diff", str(path)]) == 0
+
+    assert capsys.readouterr().out == printed
+
+
+def test_diff_reads_standard_input(pve, tmp_path, capsys, monkeypatch):
+    path = stored_plan(pve, tmp_path)
+    capsys.readouterr()
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(path.read_bytes())))
+
+    assert cli.main(["ct", "diff", "-"]) == 0
+
+    assert "Changes:" in capsys.readouterr().out
+
+
+def test_diff_of_a_file_from_another_machine_needs_trust(pve, tmp_path, capsys, monkeypatch):
+    path = stored_plan(pve, tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "another-machine"))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "diff", str(path)]) == 1
+    assert "this machine has no plan key" in capsys.readouterr().err
+
+    assert cli.main(["ct", "diff", str(path), "--trust-plan"]) == 0
+    assert "Changes:" in capsys.readouterr().out
+
+
+def test_diff_of_a_missing_or_damaged_file_is_an_error(tmp_path, capsys):
+    assert cli.main(["ct", "diff", str(tmp_path / "missing.bin")]) == 1
+    assert "cannot read diff file" in capsys.readouterr().err
+    broken = tmp_path / "broken.bin"
+    broken.write_bytes(b"hello")
+    assert cli.main(["ct", "diff", str(broken)]) == 1
+
+
+def test_diff_of_a_plan_with_a_failed_check_exits_with_1(pve, tmp_path, capsys):
+    from proxmox.plan_model import CHECK_FAILED, Check
+    from proxmox.planfile import dumps, load_or_create_key
+
+    path = stored_plan(pve, tmp_path)
+    plan = read_plan(path, load_key())
+    plan.checks.append(Check("bridge", CHECK_FAILED, "no such bridge"))
+    path.write_bytes(dumps(plan, load_or_create_key()))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "diff", str(path)]) == 1
+    assert "[FAILED] bridge: no such bridge" in capsys.readouterr().out
+
+
+# --- ct diff --live ----------------------------------------------------------------------
+
+
+def test_live_diff_of_a_ct_that_matches_now_has_nothing_left(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    capsys.readouterr()
+    api = pve(alma_responses())
+
+    assert cli.main(["ct", "diff", str(path), "--live"]) == 0
+
+    captured = capsys.readouterr()
+    assert "Changes:" not in captured.out and "CT 100 - alma on node pve matches the configuration." in captured.out
+    assert "11 of 11 change(s) of the diff file are already in place, left out: " in captured.err
+    assert "not in the diff file" not in captured.err
+    assert api.writes == [] and all(method == "GET" for method, _, _ in api.requests)
+
+
+def test_live_diff_leaves_out_what_is_in_place_and_shows_what_changed_since(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    capsys.readouterr()
+    responses = drifted_responses()
+    config = responses["nodes/pve/lxc/100/config"]
+    config["memory"] = 512  # fixed online: the diff file wanted this
+    config["cores"] = 4  # changed since the diff file was made
+    pve(responses)
+
+    assert cli.main(["ct", "diff", str(path), "--online"]) == 0
+
+    captured = capsys.readouterr()
+    assert "memory.dedicated" not in captured.out and "~ memory.swap" in captured.out  # the swap is still to do
+    assert "~ cpu.cores: 4 -> 1" in captured.out
+    assert "left out:" in captured.err and "memory.dedicated" in captured.err.split("left out:")[1]
+    assert "cpu.cores" in captured.err.split("not in the diff file")[1]
+
+
+def test_live_has_a_short_option_and_two_long_names():
+    for option in ("-l", "--live", "--online"):
+        assert parse_arguments(["ct", "diff", "x.bin", option]).live is True
+    assert parse_arguments(["ct", "diff", "x.bin"]).live is False
+
+
+def test_live_diff_of_a_ct_that_was_destroyed_says_what_the_plan_is_now(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    capsys.readouterr()
+    pve(new_ct_responses())
+
+    assert cli.main(["ct", "diff", str(path), "-l"]) == 0
+
+    assert "was made to update the CT; with the node as it is now it is to create" in capsys.readouterr().err
+
+
+def test_live_diff_of_a_ct_that_is_unchanged_since_shows_the_whole_plan(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    capsys.readouterr()
+    pve(drifted_responses())
+
+    assert cli.main(["ct", "diff", str(path), "--live"]) == 0
+
+    captured = capsys.readouterr()
+    assert "Plan: 11 change(s) to apply." in captured.out
+    assert "already in place" not in captured.err and "not in the diff file" not in captured.err

@@ -540,6 +540,25 @@ scripts as root on it. So:
   `configs/ct.hcl`) keep the password out of the plan: it is read when the plan is applied.
 - The plan shows the bootstrap scripts it would run (first line, size and SHA-256 of each).
 
+To review a diff file before you apply it, print it again with `ct diff`:
+
+```
+proxmox ct diff plan.bin           # the plan, as `ct plan` printed it; `-` reads standard input
+proxmox ct diff plan.bin --trust-plan   # a file that is not signed with this machine's key
+
+# Read the CT from the node (like `ct show`) and merge it with the diff file: the stored configuration
+# planned against the CT as it is now. `--online` is the same as `--live`, `-l` the short form.
+proxmox ct diff plan.bin --live
+```
+
+With `--live`, what the diff file would change and the node already has is left out of the plan, and
+what the CT got since (changes made online after the diff file was made) is in it. Two lines on standard
+error name the paths that were left out and the ones that are new. It only reads the node, like `ct plan`.
+
+Without `--live`, `ct diff` checks the signature and the stored plan like `ct apply` does, but it reads
+nothing from the node and changes nothing: you see the state at the time the file was made, and
+`ct apply` checks the node again. The exit status is 1 if a check of the plan failed, as for `ct plan`.
+
 ## Bootstrapping a new CT
 
 A `bootstrap` block holds shell scripts that run once, when `proxmox ct apply` has

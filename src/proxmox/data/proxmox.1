@@ -152,6 +152,21 @@ save the plan to a (binary, signed) diff file that `ct apply` uses, instead of p
 .TP
 \fB\-\-destroy\-removed\-disks\fR
 also DESTROY the disk of every mount point that the configuration removes (without this, Proxmox keeps it as an unused disk of the CT). A diff file carries the decision.
+.SS "proxmox ct diff"
+.nf
+proxmox ct diff [OPTIONS] DIFF_FILE
+.fi
+.PP
+Print the plan stored in a diff file (made by `ct plan \-\-output`) again, as `ct plan` printed it, without applying it: to review a diff file you got from somewhere else. The signature is checked (a file from another machine needs \-\-trust\-plan). It shows the state when the file was made; nothing is read from the node, and `ct apply` checks the node again. With \-\-live the CT is read from the node and only what the diff file would still change is shown.
+.TP
+\fB\-l\fR, \fB\-\-live\fR, \fB\-\-online\fR
+read the CT from the node (like `ct show`) and show the diff file merged with it: the stored configuration planned against the CT as it is now. Changes that are already in place are left out; changes the CT got since are shown. Only reads the node
+.TP
+\fIDIFF_FILE\fR
+the diff file; '\-' reads it from standard input
+.TP
+\fB\-\-trust\-plan\fR
+show a diff file that is not signed with this machine's plan key (~/.config/proxmox/plan.key)
 .SS "proxmox ct apply"
 .nf
 proxmox ct apply [OPTIONS] DIFF_FILE

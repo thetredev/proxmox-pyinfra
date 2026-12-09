@@ -168,10 +168,19 @@ def _verified_plan(
     progress("The node changed since the plan was made (--replan):")
     progress("\n".join(f"  {line}" for line in drift.lines))
     progress("Planning the stored configuration again against the node as it is now.\n")
+    fresh = replan(plan, reader, confirm=confirm)
+    if not fresh.ok:
+        failed = "; ".join(check.detail for check in fresh.failed_checks)
+        raise ApplyError(f"the configuration cannot be applied to the node as it is now: {failed}")
+    return fresh, True
+
+
+def replan(plan: Plan, reader: PveReader, *, confirm: Confirm) -> Plan:
+    """The configuration a plan was made from, planned again against the node as it is now."""
     desired = dict(plan.desired)
     if plan.vmid is not None:
         desired["vmid"] = plan.vmid
-    fresh = plan_desired(
+    return plan_desired(
         desired,
         reader,
         config_path=plan.config_file,
@@ -179,10 +188,6 @@ def _verified_plan(
         confirm=confirm,
         destroy_volumes=any(step.method == METHOD_DESTROY for step in plan.steps),
     )
-    if not fresh.ok:
-        failed = "; ".join(check.detail for check in fresh.failed_checks)
-        raise ApplyError(f"the configuration cannot be applied to the node as it is now: {failed}")
-    return fresh, True
 
 
 def _find_drift(plan: Plan, reader: PveReader) -> Drift:

@@ -17,6 +17,7 @@ from pathlib import Path
 
 lazy from proxmoxer import ResourceException
 
+from proxmox.apply import replan
 from proxmox.cli.parser import STDIO
 from proxmox.cli.prompts import ask_how_to_stop, confirm_destroy, confirm_start, confirmer, offline_confirmer
 from proxmox.config import ConfigError, Settings
@@ -274,6 +275,54 @@ def run_plan(args: argparse.Namespace, reporter: Reporter) -> int:
     return 0
 
 
+def read_diff_file(path: Path, *, trust: bool) -> Plan:
+    """The plan in a diff file (``-``: standard input); its signature is checked unless ``trust``."""
+    key = load_key()
+    if path == STDIO:
+        return read_plan_stream(sys.stdin.buffer, key, trust=trust)
+    return read_plan(path, key, trust=trust)
+
+
+def _paths(plan: Plan) -> list[str]:
+    return [change.path for change in plan.changes]
+
+
+def _live_diff(plan: Plan, args: argparse.Namespace, reporter: Reporter) -> Plan:
+    """The plan of the diff file merged with the live CT: the stored configuration planned against it now.
+
+    What the diff file would change and the node already has is left out; what the CT got since is in.
+    """
+    node = connect(Settings.from_env(), with_shell=True)
+    fresh = replan(plan, PveReader(node.client, node.shell), confirm=confirmer(_assume_yes(args)))
+    stored, now = _paths(plan), _paths(fresh)
+    reporter(f"Diff file made {plan.created} from {plan.config_file}; merged with the live CT, nothing is applied.")
+    if plan.action != fresh.action:
+        reporter(f"The diff file was made to {plan.action} the CT; with the node as it is now it is to {fresh.action}.")
+    done = [path for path in stored if path not in now]
+    if done:
+        reporter(
+            f"{len(done)} of {len(stored)} change(s) of the diff file are already in place, left out: {', '.join(done)}"
+        )
+    since = [path for path in now if path not in stored]
+    if since:
+        reporter(f"{len(since)} change(s) are not in the diff file (the CT changed since): {', '.join(since)}")
+    return fresh
+
+
+def run_diff(args: argparse.Namespace, reporter: Reporter) -> int:
+    """``proxmox ct diff``: print a stored plan again; exit status 1 if it cannot be applied.
+
+    With ``--live`` the plan is merged with the live CT first (the node is read, never written).
+    """
+    plan = read_diff_file(args.diff_file, trust=args.trust_plan)
+    if args.live:
+        plan = _live_diff(plan, args, reporter)
+    else:
+        reporter(f"Diff file made {plan.created} from {plan.config_file}; it is not applied and the node is not read.")
+    print(render_plan(plan, color=use_color(sys.stdout)))
+    return 0 if plan.ok else 1
+
+
 def apply_options(args: argparse.Namespace) -> ApplyOptions:
     """The apply's options (and which options go with ``--plan``).
 
@@ -306,11 +355,7 @@ def run_apply(args: argparse.Namespace, reporter: Reporter) -> int:
             reporter(render_plan(plan, color=reporter.color))
             raise PlanError("not applying a plan that cannot be applied")
         return apply_and_report(plan, node, options, reporter)
-    key = load_key()
-    if args.diff_file == STDIO:
-        plan = read_plan_stream(sys.stdin.buffer, key, trust=args.trust_plan)
-    else:
-        plan = read_plan(args.diff_file, key, trust=args.trust_plan)
+    plan = read_diff_file(args.diff_file, trust=args.trust_plan)
     return apply_and_report(plan, connect(Settings.from_env(), with_shell=True), options, reporter)
 
 
@@ -408,6 +453,7 @@ COMMANDS = {
     "import": "run_import",
     "validate": "run_validate",
     "plan": "run_plan",
+    "diff": "run_diff",
     "apply": "run_apply",
     "destroy": "run_destroy",
     "power": "run_power",

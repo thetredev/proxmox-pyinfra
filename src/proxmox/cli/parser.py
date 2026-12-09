@@ -4,7 +4,7 @@ The shape is ``proxmox [options] COMMAND [SUBCOMMAND] [arguments]``::
 
     proxmox version
     proxmox pve version
-    proxmox ct init|list|show|import|validate|plan|apply|configure|destroy ...
+    proxmox ct init|list|show|import|validate|plan|diff|apply|configure|destroy ...
     proxmox ct start|shutdown|stop|restart ID
 
 The options ``-v``/``--verbose``, ``-q``/``--quiet``, ``--debug``, ``--log-file PATH``,
@@ -408,6 +408,39 @@ def _add_plan(commands: argparse._SubParsersAction) -> None:
     )
 
 
+def _add_diff(commands: argparse._SubParsersAction) -> None:
+    parser = _leaf(
+        commands,
+        "diff",
+        "diff",
+        "Print the plan stored in a diff file (made by `ct plan --output`) again, as `ct plan` printed it, "
+        "without applying it: to review a diff file you got from somewhere else. The signature is checked "
+        "(a file from another machine needs --trust-plan). It shows the state when the file was made; "
+        "nothing is read from the node, and `ct apply` checks the node again. With --live the CT is read "
+        "from the node and only what the diff file would still change is shown.",
+    )
+    parser.add_argument(
+        "-l",
+        "--live",
+        "--online",
+        dest="live",
+        action="store_true",
+        help=(
+            "read the CT from the node (like `ct show`) and show the diff file merged with it: the stored "
+            "configuration planned against the CT as it is now. Changes that are already in place are left "
+            "out; changes the CT got since are shown. Only reads the node"
+        ),
+    )
+    parser.add_argument(
+        "diff_file", type=Path, metavar="DIFF_FILE", help="the diff file; '-' reads it from standard input"
+    )
+    parser.add_argument(
+        "--trust-plan",
+        action="store_true",
+        help="show a diff file that is not signed with this machine's plan key (~/.config/proxmox/plan.key)",
+    )
+
+
 def _add_apply(commands: argparse._SubParsersAction) -> None:
     parser = _leaf(
         commands,
@@ -647,7 +680,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ct = subparsers.add_parser(
         "ct",
-        help="containers: init, list, show, import, validate, plan, apply, configure, destroy, power commands",
+        help="containers: init, list, show, import, validate, plan, diff, apply, configure, destroy, power commands",
     )
     commands = ct.add_subparsers(dest="subcommand", required=True, metavar="SUBCOMMAND")
     _add_init(commands)
@@ -656,6 +689,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_import(commands)
     _add_validate(commands)
     _add_plan(commands)
+    _add_diff(commands)
     _add_apply(commands)
     _add_configure(commands)
     _add_destroy(commands)
