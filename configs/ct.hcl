@@ -652,6 +652,15 @@ network "net0" {
 ##            script where the shell needs it ("{{ NAME }}"). A placeholder without a variable is an
 ##            error (also in `ct validate`); `\{{ NAME }}` stays the literal text `{{ NAME }}`. The
 ##            plan lists the names only (the SHA-256 of a script is the one of the script as written).
+##            An operator after the name reads the value in one of YAML's multiline styles
+##            (https://yaml-multiline.info): `{{ NAME | }}` literal block (line breaks stay),
+##            `{{ NAME > }}` folded block (a line break becomes a space, a blank line a line break; lines
+##            starting with whitespace are not folded), `{{ NAME plain }}`, `{{ NAME ' }}` and
+##            `{{ NAME " }}` plain, single-quoted and double-quoted scalars (folded; `"` has YAML's
+##            escapes). `|` and `>` take a chomping sign for the line breaks at the end (none: one if
+##            the value ends with one; `-`: none; `+`: all) and an indentation digit 1-9 (leading spaces
+##            to remove from every line), e.g. `{{ NAME >- }}`, `{{ NAME |2+ }}`. An HCL heredoc has no
+##            line break at its end. For a list as a heredoc: `dnf -y install {{ PACKAGES > }}`.
 ##   timeout  seconds each script may run (1 - 86400); a script that runs longer stops the apply
 ##            with an error (it may go on running on the node). Default: 1800.
 ##   internet { }  (optional block, for `boot` only) make the CT prove internet access first:

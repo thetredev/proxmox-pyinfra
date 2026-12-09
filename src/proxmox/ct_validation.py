@@ -27,6 +27,7 @@ from proxmox.pve_firewall_data import (
     PROTOCOL_NUMBERS,
     SERVICE_NAMES,
 )
+from proxmox.scalars import OPERATOR, PLAIN, apply_operator
 from proxmox.schema import Kind
 
 OSTYPES = frozenset(
@@ -94,8 +95,12 @@ _INTERNET_KEYS = schema.INTERNET
 _MAX_INTERNET_TIMEOUT = 86400  # seconds
 MAX_SCRIPT_TIMEOUT = 86400  # seconds a bootstrap script may be given
 VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-# `{{ NAME }}` in a bootstrap script; `\{{ NAME }}` (group 1) is the literal text `{{ NAME }}`
-PLACEHOLDER = re.compile(r"(\\)?\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+# `{{ NAME }}` in a bootstrap script; `\{{ NAME }}` (group 1) is the literal text `{{ NAME }}`. An operator
+# after the name (group 3: | > ' ", with chomping and indentation indicators; group 4: the word plain) reads
+# the value in one of YAML's multiline scalar styles, see `scalars`
+PLACEHOLDER = re.compile(
+    r"(\\)?\{\{\s*([A-Za-z_][A-Za-z0-9_]*)(?:\s*(" + OPERATOR + r")|\s+(" + PLAIN + r")\b)?\s*\}\}"
+)
 _LXC_KEYS = schema.LXC
 _CGROUP2_KEYS = schema.CGROUP2
 
@@ -657,8 +662,9 @@ def check_variables(value: Any) -> dict[str, str]:
 def render_script(script: str, variables: Mapping[str, str], what: str) -> str:
     """``script`` with every ``{{ NAME }}`` replaced by the variable's value (``\\{{ NAME }}`` stays literal).
 
-    The values are inserted as they are: quote them in the script where the shell needs it.
-    Raises ConfigError for a placeholder without a variable.
+    An operator after the name reads the value in a YAML multiline style first: ``{{ NAME > }}``, ``{{ NAME |- }}``,
+    ``{{ NAME plain }}``, ... (see ``scalars``). Otherwise the values are inserted as they are: quote them in the
+    script where the shell needs it. Raises ConfigError for a placeholder without a variable or a bad operator.
     """
 
     def replace(match: re.Match[str]) -> str:
@@ -668,7 +674,10 @@ def render_script(script: str, variables: Mapping[str, str], what: str) -> str:
         if name not in variables:
             known = ", ".join(sorted(variables)) or "none"
             raise ConfigError(f"bootstrap: {what} uses {{{{ {name} }}}}, which is not in variables (defined: {known})")
-        return variables[name]
+        operator = match.group(3) or match.group(4)
+        if operator is None:
+            return variables[name]
+        return apply_operator(variables[name], operator, f"bootstrap: {what}, {{{{ {name} {operator} }}}}")
 
     return PLACEHOLDER.sub(replace, script)
 

@@ -682,6 +682,39 @@ bootstrap {
 }
 ```
 
+A multi-line value (a heredoc, say) can be read in one of YAML's multiline styles by an operator after the
+name, as described on [yaml-multiline.info](https://yaml-multiline.info): `{{ NAME > }}` folds the lines onto
+one, so a list of packages becomes a command line:
+
+```hcl
+bootstrap {
+  variables = {
+    PACKAGES = <<-EOT
+    bash-completion
+    net-tools
+    vim
+    EOT
+  }
+  chroot = ["dnf -y install {{ PACKAGES > }}"]   # dnf -y install bash-completion net-tools vim
+}
+```
+
+| Operator | Reads the value as |
+| --- | --- |
+| `{{ NAME }}` | use the value as is |
+| `{{ NAME \| }}` | literal block: line breaks stay |
+| `{{ NAME > }}` | folded block: a line break becomes a space, a blank line a line break, lines that start with whitespace are not folded |
+| `{{ NAME plain }}` | plain scalar: folded, whitespace around line breaks and at both ends goes |
+| `{{ NAME ' }}` | single-quoted scalar: folded like plain, whitespace at both ends stays, `''` is a `'` |
+| `{{ NAME " }}` | double-quoted scalar: folded like `'`, plus the escapes (`\n`, `\t`, `\\`, `\xNN`, `\uNNNN`, ...); a backslash at the end of a line joins it to the next without a space |
+
+`|` and `>` take YAML's chomping indicator for the line breaks at the end: nothing (clip: one, if the
+value ends with one), `-` (strip: none, `{{ NAME >- }}`) or `+` (keep: all), and an indentation indicator,
+a digit 1-9 (`{{ NAME \|2- }}`, in either order with the sign), which removes that many leading spaces from
+every line. The line breaks at the end are counted in the value as it is: an HCL heredoc has none at its end
+(HCL drops the last one), a quoted string keeps what it has. A result with a NUL character, an unknown escape
+or a bad header is an error, also in `ct validate`. `\{{ NAME > }}` is still the literal text.
+
 `proxmox` does the replacing, so the variables live in Python only: the shell sees the finished
 script, not variables or environment. Values (strings, numbers, booleans) are inserted as they are;
 quote them in the script where the shell needs it. A `{{ NAME }}` without a variable is an error,
