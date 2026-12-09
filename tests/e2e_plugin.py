@@ -3,6 +3,9 @@
 ``pytest --end-to-end`` boots the Proxmox lab VM (see ``e2e_lab``) once, runs the tests of ``tests/e2e/`` against
 it as the last tests of the run, and shuts the VM down. Without the option they are skipped and the VM never
 starts. They call ``proxmox.cli.main`` in this process, so they are part of the coverage results.
+
+``pytest --end-to-end-only`` runs the end-to-end tests and nothing else (same VM); the coverage gate of that run is
+``END_TO_END_COVERAGE`` (80 %), since the end-to-end tests alone do not reach the 98 % of the whole suite.
 """
 
 from pathlib import Path
@@ -12,16 +15,25 @@ import pytest
 from e2e_lab import LabConfig, e2e_environment, prerequisites
 
 OPTION = "--end-to-end"
+ONLY_OPTION = "--end-to-end-only"
 E2E_DIR = Path(__file__).parent / "e2e"
 MARKER = "end_to_end"
+END_TO_END_COVERAGE = 80  # the coverage gate of a run with --end-to-end-only (the whole suite: 98, see pyproject)
 
 
 def enabled(config: pytest.Config) -> bool:
-    return bool(config.getoption("end_to_end"))
+    """Whether the end-to-end tests run (``--end-to-end`` or ``--end-to-end-only``)."""
+    return bool(config.getoption("end_to_end") or config.getoption("end_to_end_only"))
+
+
+def only(config: pytest.Config) -> bool:
+    """Whether nothing but the end-to-end tests runs (``--end-to-end-only``)."""
+    return bool(config.getoption("end_to_end_only"))
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.getgroup("end-to-end").addoption(
+    group = parser.getgroup("end-to-end")
+    group.addoption(
         OPTION,
         action="store_true",
         default=False,
@@ -31,6 +43,16 @@ def pytest_addoption(parser: pytest.Parser) -> None:
             "/var/lib/pve-lab/pve.qcow2) and run the tests of tests/e2e/ against it, last, with coverage"
         ),
     )
+    group.addoption(
+        ONLY_OPTION,
+        action="store_true",
+        default=False,
+        dest="end_to_end_only",
+        help=(
+            f"developer only: like {OPTION}, but run the tests of tests/e2e/ and nothing else; the coverage gate of "
+            f"that run is {END_TO_END_COVERAGE} %"
+        ),
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -38,7 +60,11 @@ def pytest_configure(config: pytest.Config) -> None:
     if enabled(config):
         problems = prerequisites(LabConfig.from_env(e2e_environment()))
         if problems:
-            raise pytest.UsageError(f"{OPTION}: " + "; ".join(problems))
+            option = ONLY_OPTION if only(config) else OPTION
+            raise pytest.UsageError(f"{option}: " + "; ".join(problems))
+    if only(config):
+        # pytest-cov reads its gate when the run ends; the whole-suite gate of pyproject would fail this run
+        config.option.cov_fail_under = END_TO_END_COVERAGE
 
 
 def is_end_to_end(path: Path) -> bool:
@@ -52,4 +78,10 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
         item.add_marker(MARKER)
         if not enabled(config):
             item.add_marker(pytest.mark.skip(reason=f"end-to-end tests need {OPTION}"))
+    if only(config):
+        others = [item for item in items if item not in end_to_end]
+        items[:] = end_to_end
+        if others:
+            config.hook.pytest_deselected(items=others)
+        return
     items[:] = [item for item in items if item not in end_to_end] + end_to_end

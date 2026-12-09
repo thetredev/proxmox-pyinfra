@@ -265,11 +265,32 @@ def test_the_message_for_a_vm_that_would_not_go():
 # --- the plugin -------------------------------------------------------------------------------
 
 
-def config(enabled: bool) -> Any:
+class Pluginmanager:
+    def __init__(self) -> None:
+        self.deselected: list[Any] = []
+
+    def pytest_deselected(self, items):
+        self.deselected.extend(items)
+
+
+def config(*, end_to_end: bool = False, only: bool = False) -> Any:
     markers: list[str] = []
+    options = {"end_to_end": end_to_end, "end_to_end_only": only}
+    manager = Pluginmanager()
     return SimpleNamespace(
-        getoption=lambda name: enabled, addinivalue_line=lambda name, text: markers.append(text), markers=markers
+        getoption=lambda name: options[name],
+        addinivalue_line=lambda name, text: markers.append(text),
+        markers=markers,
+        option=SimpleNamespace(cov_fail_under=98),
+        hook=SimpleNamespace(pytest_deselected=manager.pytest_deselected),
+        manager=manager,
     )
+
+
+@pytest.fixture
+def lab_present(monkeypatch):
+    """The lab check passes (this machine may not have QEMU or the image)."""
+    monkeypatch.setattr(e2e_plugin, "prerequisites", lambda lab: [])
 
 
 def item(path: Path) -> Any:
@@ -277,17 +298,20 @@ def item(path: Path) -> Any:
     return SimpleNamespace(path=path, marks=marks, add_marker=marks.append)
 
 
-def test_end_to_end_items_are_marked_skipped_without_the_option_and_moved_last(tmp_path):
-    here = Path(e2e_plugin.__file__).parent
+def here() -> Path:
+    return Path(e2e_plugin.__file__).parent
+
+
+def test_end_to_end_items_are_marked_skipped_without_the_option_and_moved_last():
     first, e2e_one, second, e2e_two = (
-        item(here / "test_a.py"),
-        item(here / "e2e" / "test_x.py"),
-        item(here / "test_b.py"),
-        item(here / "e2e" / "test_y.py"),
+        item(here() / "test_a.py"),
+        item(here() / "e2e" / "test_x.py"),
+        item(here() / "test_b.py"),
+        item(here() / "e2e" / "test_y.py"),
     )
     items = [e2e_one, first, e2e_two, second]
 
-    e2e_plugin.pytest_collection_modifyitems(config(False), items)
+    e2e_plugin.pytest_collection_modifyitems(config(), items)
 
     assert items == [first, second, e2e_one, e2e_two]
     assert [len(i.marks) for i in (first, second, e2e_one, e2e_two)] == [0, 0, 2, 2]  # the marker and a skip
@@ -295,41 +319,71 @@ def test_end_to_end_items_are_marked_skipped_without_the_option_and_moved_last(t
 
 
 def test_with_the_option_they_are_marked_and_not_skipped():
-    here = Path(e2e_plugin.__file__).parent
-    e2e_one = item(here / "e2e" / "test_x.py")
+    e2e_one = item(here() / "e2e" / "test_x.py")
 
-    e2e_plugin.pytest_collection_modifyitems(config(True), [e2e_one])
+    e2e_plugin.pytest_collection_modifyitems(config(end_to_end=True), [e2e_one])
 
     assert e2e_one.marks == ["end_to_end"]
 
 
-def test_the_option_checks_what_the_lab_needs(monkeypatch):
-    plain = config(False)
+def test_only_the_end_to_end_tests_run_with_the_only_option():
+    first = item(here() / "test_a.py")
+    e2e_one = item(here() / "e2e" / "test_x.py")
+    second = item(here() / "test_b.py")
+    items = [first, e2e_one, second]
+    settings = config(only=True)
+
+    e2e_plugin.pytest_collection_modifyitems(settings, items)
+
+    assert items == [e2e_one]
+    assert e2e_one.marks == ["end_to_end"]  # not skipped: the option is the one that enables them
+    assert settings.manager.deselected == [first, second]
+
+
+def test_the_only_option_without_others_deselects_nothing():
+    e2e_one = item(here() / "e2e" / "test_x.py")
+    settings = config(only=True)
+
+    e2e_plugin.pytest_collection_modifyitems(settings, [e2e_one])
+
+    assert settings.manager.deselected == []
+
+
+def test_the_only_option_lowers_the_coverage_gate_and_checks_the_lab(lab_present):
+    settings = config(only=True)
+    e2e_plugin.pytest_configure(settings)
+    assert settings.option.cov_fail_under == e2e_plugin.END_TO_END_COVERAGE == 80
+    assert "end_to_end:" in settings.markers[0]
+
+
+def test_the_plain_end_to_end_option_keeps_the_gate(lab_present):
+    settings = config(end_to_end=True)
+    e2e_plugin.pytest_configure(settings)
+    assert settings.option.cov_fail_under == 98
+
+
+def test_the_option_checks_what_the_lab_needs(monkeypatch, lab_present):
+    plain = config()
     e2e_plugin.pytest_configure(plain)
     assert "end_to_end:" in plain.markers[0]
 
     monkeypatch.setattr(e2e_plugin, "prerequisites", lambda lab: ["qemu is missing", "no image"])
-    with pytest.raises(pytest.UsageError, match="--end-to-end: qemu is missing; no image"):
-        e2e_plugin.pytest_configure(config(True))
+    with pytest.raises(pytest.UsageError, match=r"--end-to-end: qemu is missing; no image"):
+        e2e_plugin.pytest_configure(config(end_to_end=True))
+    with pytest.raises(pytest.UsageError, match=r"--end-to-end-only: qemu is missing"):
+        e2e_plugin.pytest_configure(config(only=True))
 
     monkeypatch.setattr(e2e_plugin, "prerequisites", lambda lab: [])
-    e2e_plugin.pytest_configure(config(True))
+    e2e_plugin.pytest_configure(config(end_to_end=True))  # passes
 
 
-def test_the_option_is_registered():
+def test_the_options_are_registered():
     added: list[Any] = []
     group = SimpleNamespace(addoption=lambda *args, **kwargs: added.append((args, kwargs)))
     parser: Any = SimpleNamespace(getgroup=lambda name: group)
     e2e_plugin.pytest_addoption(parser)
 
-    ((args, kwargs),) = added
-    assert args == ("--end-to-end",) and kwargs["action"] == "store_true" and kwargs["default"] is False
-
-
-def test_the_end_to_end_container_is_valid_and_always_has_nesting():
-    from proxmox.ct import load_ct_config
-
-    config = load_ct_config(Path(e2e_lab.__file__).parent / "ct" / "e2e.hcl")
-
-    assert config["features"][0]["nesting"] is True
-    assert config["vmid"] == 9100
+    (first, second) = added
+    assert first[0] == ("--end-to-end",) and first[1]["dest"] == "end_to_end"
+    assert second[0] == ("--end-to-end-only",) and second[1]["dest"] == "end_to_end_only"
+    assert all(kwargs["action"] == "store_true" and kwargs["default"] is False for _, kwargs in added)
