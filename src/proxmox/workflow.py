@@ -226,7 +226,7 @@ def configure_ct(
         wait_timeout=wait_timeout,
         progress=reporter,  # flushed at once: before pyinfra's own output
         via=via,
-        node_login=NodeLogin(ssh.host, ssh.user, ssh.port) if ssh else None,
+        node_login=NodeLogin(ssh.host, ssh.user, ssh.port, ssh.public_key) if ssh else None,
         start=None if just_booted else start,
         internet=(lambda guest: check_internet(shell.run, guest, ping)) if shell else None,
         internet_host=ping,

@@ -119,6 +119,30 @@ also write the options that have their Proxmox default value (left out by defaul
 .TP
 \fB\-o\fR, \fB\-\-output\fR \fIFILE\fR
 the file to write (default: HOSTNAME.hcl in the current directory)
+.SS "proxmox ct exec"
+.nf
+proxmox ct exec [OPTIONS] ID|HOSTNAME
+.fi
+.PP
+Run a command in a running CT, or open a shell in it (no command), with the terminal handed to ssh: `proxmox ct exec 100 \-\- ls \-l /etc`, `proxmox ct console alma`. Everything after \-\- is the command, and its exit status is the command's. The CT is reached like `ct configure` does: over SSH to the CT's address (an internal address first) or, if no SSH server answers there, with pct exec through SSH to the node. Never starts the CT.
+.TP
+\fIID|HOSTNAME\fR
+the CT: its ID, or its exact name on the cluster (a number from 100 up is taken as an ID)
+.TP
+\fB\-\-via\fR \fIauto|ssh|pct\fR
+ssh (to the CT), pct (pct exec through SSH to the node as PROXMOX_SSH_USER, root) or auto: ssh if an SSH server answers in the CT, else pct (default: auto)
+.TP
+\fB\-\-address\fR \fIHOST\fR
+connect to this host/IP instead of the CT's own address
+.TP
+\fB\-\-ssh\-user\fR \fIUSER\fR
+SSH user in the CT (default: root)
+.TP
+\fB\-\-ssh\-port\fR \fIPORT\fR
+SSH port of the CT (default: 22)
+.TP
+\fB\-\-wait\-timeout\fR \fISECONDS\fR
+how long to wait for the CT to be running and online, and then for an SSH server to answer on one of its addresses (RFC 1918 / ULA first; a lone public interface only after that) (default: 10; 0: look once)
 .SS "proxmox ct validate"
 .nf
 proxmox ct validate [OPTIONS] CONFIG_FILE

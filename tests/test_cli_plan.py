@@ -1072,7 +1072,7 @@ def test_configure_ct_runs_the_configure_routine(monkeypatch, pve_env, infra_dir
 
     assert status == 3
     assert (calls[0]["vmid"], calls[0]["via"], calls[0]["wait_timeout"]) == (105, "auto", 10)
-    assert calls[0]["node_login"] == NodeLogin("pve.example.invalid", "root", 22)
+    assert calls[0]["node_login"] == NodeLogin("pve.example.invalid", "root", 22, key)
     calls[0]["progress"]("hello")
 
 

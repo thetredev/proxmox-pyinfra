@@ -21,7 +21,7 @@ from proxmox.apply import replan
 from proxmox.cli.parser import STDIO
 from proxmox.cli.prompts import ask_how_to_stop, confirm_destroy, confirm_start, confirmer, offline_confirmer
 from proxmox.config import ConfigError, Settings
-from proxmox.configure import VIA_PCT, check_infra_dir, find_ct
+from proxmox.configure import VIA_PCT, NodeLogin, check_infra_dir, find_ct
 from proxmox.ct import load_ct_config, load_ct_config_with_digest
 from proxmox.ct_hcl import Rendered, render_ct
 from proxmox.ct_model import canonicalize
@@ -34,6 +34,7 @@ from proxmox.plan_render import headline, render_checks, render_plan, summary
 from proxmox.planfile import dumps, load_key, load_or_create_key, read_plan, read_plan_stream, write_plan
 from proxmox.power import STOP, power_ct, stop_ct
 from proxmox.pve import create_client, get_version
+from proxmox.remote import run_in_ct
 from proxmox.report import Reporter, hide_secrets, sanitize, use_color
 from proxmox.scaffold import scaffold_ct
 from proxmox.selfcheck import check_setup
@@ -212,6 +213,39 @@ def run_import(args: argparse.Namespace, reporter: Reporter) -> int:
     path.write_text(rendered.text, encoding="utf-8")
     reporter(f"Wrote {path} from {guest.label}. Check it with `proxmox ct validate` and `proxmox ct plan`.")
     return 0
+
+
+def run_exec(args: argparse.Namespace, reporter: Reporter) -> int:
+    """``proxmox ct exec`` / ``ct console``: run a command (or a shell) in the CT; its exit status."""
+    if args.via == VIA_PCT and args.address is not None:
+        raise ConfigError("--address has no meaning with --via pct")
+    settings = Settings.from_env()
+    node = connect(settings, with_shell=False)
+    reader = PveReader(node.client)
+    reference = args.ct
+    guest = find_ct(
+        reader,
+        vmid=reference if isinstance(reference, int) else None,
+        hostname=None if isinstance(reference, int) else reference,
+        node=None,
+    )
+    login = None
+    if settings.ssh is not None:
+        ssh = settings.ssh
+        login = NodeLogin(ssh.host, ssh.user, ssh.port, ssh.public_key)
+    return run_in_ct(
+        reader,
+        guest,
+        args.command,
+        via=args.via,
+        address=args.address,
+        ssh_user=args.ssh_user,
+        ssh_port=args.ssh_port,
+        wait_timeout=args.wait_timeout,
+        node_login=login,
+        progress=reporter,
+        tty=sys.stdin.isatty() and sys.stdout.isatty(),
+    )
 
 
 def run_validate(args: argparse.Namespace, reporter: Reporter) -> int:
@@ -450,6 +484,7 @@ COMMANDS = {
     "init": "run_init",
     "list": "run_list",
     "show": "run_show",
+    "exec": "run_exec",
     "import": "run_import",
     "validate": "run_validate",
     "plan": "run_plan",

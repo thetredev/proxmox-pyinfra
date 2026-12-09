@@ -275,7 +275,7 @@ def test_the_node_login_comes_from_the_ssh_settings(pve, infra, monkeypatch, tmp
     assert cli.main(["ct", "configure", "--via", "pct", "ct100.hcl", "--infra", str(infra)]) == 0
 
     assert calls[0]["via"] == "pct"
-    assert calls[0]["node_login"] == NodeLogin("pve.example.invalid", "admin", 2222)
+    assert calls[0]["node_login"] == NodeLogin("pve.example.invalid", "admin", 2222, key)
 
 
 def test_without_ssh_settings_there_is_no_node_login(pve, infra, monkeypatch):

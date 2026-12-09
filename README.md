@@ -559,6 +559,25 @@ Without `--live`, `ct diff` checks the signature and the stored plan like `ct ap
 nothing from the node and changes nothing: you see the state at the time the file was made, and
 `ct apply` checks the node again. The exit status is 1 if a check of the plan failed, as for `ct plan`.
 
+## Running a command in a CT
+
+`ct exec` runs a command in a running CT, and `ct console` (an alias) opens a shell in it. The
+terminal is handed to `ssh`, so shells, `top` and editors work as in any SSH session; the exit status is
+the command's. Everything after `--` is the command.
+
+```
+proxmox ct exec 100 -- ls -l /etc       # by ID
+proxmox ct exec alma -- systemctl status sshd   # by name
+proxmox ct console alma                 # a shell
+proxmox ct exec alma --via pct -- id    # pct exec on the node, through SSH to the node
+```
+
+The CT is reached as `ct configure` does (`--via auto|ssh|pct`, default `auto`): `ssh` goes to an address
+of the CT (an internal address first; `--address`, `--ssh-user`, `--ssh-port` and `--wait-timeout`
+as for `ct configure`), `pct` uses `pct exec` (`pct enter` for a shell) on the node through SSH to the
+node (`PROXMOX_SSH_PUBKEY`; the agent key only, and the node must be in `known_hosts`), and `auto` takes
+`ssh` if an SSH server answers in the CT, else `pct`. It never starts the CT.
+
 ## Bootstrapping a new CT
 
 A `bootstrap` block holds shell scripts that run once, when `proxmox ct apply` has

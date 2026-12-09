@@ -104,6 +104,7 @@ class NodeLogin:
     host: str
     user: str = "root"
     port: int = 22
+    public_key: Path | None = None  # the public key file of the SSH agent key (for a local `ssh -i`)
 
 
 @dataclass(frozen=True, slots=True)
@@ -683,6 +684,45 @@ def choose_connection(
     return Target(guest, None, VIA_PCT, node_login)
 
 
+def choose_target(
+    reader: PveReader,
+    online: Online,
+    *,
+    address: str | None,
+    via: str,
+    ssh_port: int,
+    wait_timeout: float,
+    node_login: NodeLogin | None,
+    progress: Progress,
+    timing: Timing = DEFAULT_TIMING,
+    ssh_probe: Callable[[str, int], bool] | None = None,
+) -> Target:
+    """How to reach the (online) CT: the given ``address`` or ``pct exec``, else the address of the CT on which
+    an SSH server answers (``find_ssh_address``); ``pct exec`` if none does, unless ``via`` is ``ssh``."""
+    guest = online.guest
+    if address or via == VIA_PCT:
+        return choose_connection(
+            guest,
+            via=via,
+            addresses=[address] if address else [],
+            ssh_port=ssh_port,
+            node_login=node_login,
+            progress=progress,
+            ssh_probe=ssh_probe,
+        )
+    found = find_ssh_address(
+        reader, online, port=ssh_port, timeout=wait_timeout, progress=progress, timing=timing, ssh_probe=ssh_probe
+    )
+    if found is not None:
+        return Target(guest, found)
+    if via == VIA_SSH:
+        raise PlanError(_no_ssh_address(guest, online, wait_timeout, ssh_port))
+    progress(f"No SSH server answers in {_label(guest)}; falling back to pct exec")
+    return choose_connection(
+        guest, via=VIA_PCT, addresses=[], ssh_port=ssh_port, node_login=node_login, progress=progress
+    )
+
+
 def _no_ssh_address(guest: Guest, online: Online, timeout: float, port: int) -> str:
     if not online.waited_for:
         return (
@@ -757,29 +797,19 @@ def configure(
     user_inventory = inventory_has_hosts(infra, run=probe)
     if user_inventory:
         target = Target(guest, None)
-    elif address or via == VIA_PCT:
-        target = choose_connection(
-            guest,
+    else:
+        target = choose_target(
+            reader,
+            online,
+            address=address,
             via=via,
-            addresses=[address] if address else [],
             ssh_port=ssh_port,
+            wait_timeout=wait_timeout,
             node_login=node_login,
             progress=progress,
+            timing=timing,
             ssh_probe=ssh_probe,
         )
-    else:
-        found = find_ssh_address(
-            reader, online, port=ssh_port, timeout=wait_timeout, progress=progress, timing=timing, ssh_probe=ssh_probe
-        )
-        if found is not None:
-            target = Target(guest, found)
-        elif via == VIA_SSH:
-            raise PlanError(_no_ssh_address(guest, online, wait_timeout, ssh_port))
-        else:
-            progress(f"No SSH server answers in {_label(guest)}; falling back to pct exec")
-            target = choose_connection(
-                guest, via=VIA_PCT, addresses=[], ssh_port=ssh_port, node_login=node_login, progress=progress
-            )
 
     progress(f"Configuring {_label(guest)} on node {guest.node} via {describe_connection(target)}")
     argv = build_argv(

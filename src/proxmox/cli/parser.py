@@ -165,17 +165,19 @@ def _hostname_short_option(arguments: list[str]) -> list[str]:
 def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     """The command and its arguments; argparse exits on a usage error, as usual.
 
-    Everything after the first ``--`` of ``ct configure`` goes to pyinfra unchanged.
+    Everything after the first ``--`` of ``ct configure`` goes to pyinfra unchanged, of ``ct exec`` is the command.
     """
     extra: list[str] = []
     if arguments[:2] == ["ct", "destroy"]:
         arguments = _hostname_short_option(arguments)
-    if arguments[:2] == ["ct", "configure"] and "--" in arguments:
+    if arguments[:2] in (["ct", "configure"], ["ct", "exec"], ["ct", "console"]) and "--" in arguments:
         cut = arguments.index("--")
         arguments, extra = arguments[:cut], arguments[cut + 1 :]
     args = build_parser().parse_args(arguments)
     if args.run == "configure":
         args.pyinfra_args = extra
+    elif args.run == "exec":
+        args.command = extra
     return args
 
 
@@ -314,6 +316,47 @@ def _add_show(commands: argparse._SubParsersAction) -> None:
         "need the SSH login (PROXMOX_SSH_PUBKEY).",
     )
     _ct_argument(parser)
+
+
+def _add_exec(commands: argparse._SubParsersAction) -> None:
+    parser = _leaf(
+        commands,
+        "exec",
+        "exec",
+        "Run a command in a running CT, or open a shell in it (no command), with the terminal handed to ssh: "
+        "`proxmox ct exec 100 -- ls -l /etc`, `proxmox ct console alma`. Everything after -- is the command, "
+        "and its exit status is the command's. The CT is reached like `ct configure` does: over SSH to the CT's "
+        "address (an internal address first) or, if no SSH server answers there, with pct exec through SSH to "
+        "the node. Never starts the CT.",
+        aliases=["console"],
+    )
+    parser.add_argument(
+        "ct",
+        type=ct_reference,
+        metavar="ID|HOSTNAME",
+        help="the CT: its ID, or its exact name on the cluster (a number from 100 up is taken as an ID)",
+    )
+    parser.add_argument(
+        "--via",
+        choices=VIA_CHOICES,
+        default=VIA_AUTO,
+        help=(
+            "ssh (to the CT), pct (pct exec through SSH to the node as PROXMOX_SSH_USER, root) or auto: ssh "
+            "if an SSH server answers in the CT, else pct (default: auto)"
+        ),
+    )
+    parser.add_argument("--address", metavar="HOST", help="connect to this host/IP instead of the CT's own address")
+    parser.add_argument("--ssh-user", default="root", metavar="USER", help="SSH user in the CT (default: root)")
+    parser.add_argument(
+        "--ssh-port",
+        type=bounded_int(1, 65535),
+        default=22,
+        metavar="PORT",
+        help="SSH port of the CT (default: 22)",
+    )
+    parser.add_argument(
+        "--wait-timeout", type=bounded_int(0), default=DEFAULT_WAIT_TIMEOUT, metavar="SECONDS", help=_WAIT_TIMEOUT_HELP
+    )
 
 
 def _add_import(commands: argparse._SubParsersAction) -> None:
@@ -687,6 +730,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_list(commands)
     _add_show(commands)
     _add_import(commands)
+    _add_exec(commands)
     _add_validate(commands)
     _add_plan(commands)
     _add_diff(commands)
