@@ -7,6 +7,7 @@ and creates the API client and the SSH shell, so tests replace ``create_client``
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -14,13 +15,16 @@ from collections.abc import Callable
 from importlib.metadata import version as installed_version
 from pathlib import Path
 
+lazy from proxmoxer import ResourceException
+
 from proxmox.cli.parser import STDIO
 from proxmox.cli.prompts import ask_how_to_stop, confirm_destroy, confirm_start, confirmer, offline_confirmer
 from proxmox.config import ConfigError, Settings
 from proxmox.configure import VIA_PCT, check_infra_dir, find_ct
 from proxmox.ct import load_ct_config, load_ct_config_with_digest
+from proxmox.ct_hcl import Rendered, render_ct
 from proxmox.ct_model import canonicalize
-from proxmox.ct_state import GuestStatus, PveReader
+from proxmox.ct_state import Guest, GuestStatus, PveReader
 from proxmox.destroy import destroy_ct, referenced_disks
 from proxmox.manual import install_page
 from proxmox.plan import Confirm, Plan, PlanError, build_plan, find_target
@@ -29,7 +33,7 @@ from proxmox.plan_render import headline, render_checks, render_plan, summary
 from proxmox.planfile import dumps, load_key, load_or_create_key, read_plan, read_plan_stream, write_plan
 from proxmox.power import STOP, power_ct, stop_ct
 from proxmox.pve import create_client, get_version
-from proxmox.report import Reporter, hide_secrets, use_color
+from proxmox.report import Reporter, hide_secrets, sanitize, use_color
 from proxmox.scaffold import scaffold_ct
 from proxmox.selfcheck import check_setup
 from proxmox.ssh import create_shell
@@ -111,6 +115,101 @@ def run_init(args: argparse.Namespace, reporter: Reporter) -> int:
         f"Next: edit the CHANGE lines of {args.dir / (args.name + '.hcl')}, then "
         f"`proxmox ct validate`, `proxmox ct plan` and `proxmox ct apply --plan`."
     )
+    return 0
+
+
+def run_list(args: argparse.Namespace, reporter: Reporter) -> int:
+    """``proxmox ct list``: the containers of the node (not the virtual machines), by ID."""
+    client = connect(Settings.from_env(), with_shell=False).client
+    guests = sorted((guest for guest in PveReader(client).guests() if guest.is_ct), key=lambda guest: guest.vmid)
+    if args.json:
+        rows = [{"id": g.vmid, "name": g.name, "status": g.status, "node": g.node} for g in guests]
+        print(json.dumps(rows, indent=2))
+    elif guests:
+        table = [("ID", "NAME", "STATUS", "NODE")] + [
+            (str(g.vmid), sanitize(g.name or "-"), sanitize(g.status or "-"), sanitize(g.node)) for g in guests
+        ]
+        widths = [max(len(row[column]) for row in table) for column in range(4)]
+        for row in table:
+            print("  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip())
+    else:
+        reporter("No containers.")
+    return 0
+
+
+def _options_note(args: argparse.Namespace) -> list[str]:
+    """The header lines that say what ``--unique`` and ``--with-defaults`` did (or would do)."""
+    unique = (
+        "No MAC addresses, and new volumes (storage, size) instead of the existing ones (--unique)."
+        if args.unique
+        else "MAC addresses and the existing volumes are written; --unique leaves them out."
+    )
+    defaults = (
+        "Options at their Proxmox default are written too (--with-defaults)."
+        if args.with_defaults
+        else "Options at their Proxmox default are left out; --with-defaults writes them."
+    )
+    return [unique, defaults]
+
+
+def _live_definition(args: argparse.Namespace, reporter: Reporter) -> tuple[Guest, Rendered]:
+    """The CT of ``args.ct`` as HCL2 text; what could not be read or written is reported as a warning."""
+    node = connect(Settings.from_env(), with_shell=True)
+    reader = PveReader(node.client, node.shell)
+    reference = args.ct
+    guest = find_ct(
+        reader,
+        vmid=reference if isinstance(reference, int) else None,
+        hostname=None if isinstance(reference, int) else reference,
+        node=None,
+    )
+    with_lxc = node.shell is not None
+    try:
+        current = reader.read_ct(guest, with_firewall=True, with_lxc=with_lxc)
+    except ResourceException as exc:  # a token without the right to see the firewall
+        reporter(
+            f"warning: the firewall could not be read ({exc.status_code} {exc.status_message}; does the token have "
+            "VM.Audit?): it is not in the definition"
+        )
+        current = reader.read_ct(guest, with_firewall=False, with_lxc=with_lxc)
+    if not with_lxc:
+        reporter("warning: raw lxc options are not in the definition: they are read over SSH (set PROXMOX_SSH_PUBKEY)")
+    rendered = render_ct(
+        current.canonical,
+        vmid=guest.vmid,
+        unique=args.unique,
+        with_defaults=args.with_defaults,
+        header=[
+            f"{guest.label} on node {guest.node}, as `proxmox ct show` / `ct import` found it.",
+            "",
+            "Review it before use. Not here, because the node does not report it: ostemplate, password,",
+            "ssh_public_keys (a new CT from this file needs them).",
+            *_options_note(args),
+        ],
+    )
+    for item in rendered.skipped:
+        reporter(f"warning: left out of the definition: {item}")
+    return guest, rendered
+
+
+def run_show(args: argparse.Namespace, reporter: Reporter) -> int:
+    """``proxmox ct show``: the live CT as an HCL2 definition on standard output."""
+    print(_live_definition(args, reporter)[1].text, end="")
+    return 0
+
+
+_FILE_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
+
+
+def run_import(args: argparse.Namespace, reporter: Reporter) -> int:
+    """``proxmox ct import``: the live CT as an HCL2 file (never over an existing one)."""
+    guest, rendered = _live_definition(args, reporter)
+    name = guest.name if guest.name and _FILE_SAFE_NAME.fullmatch(guest.name) else f"ct-{guest.vmid}"
+    path = args.output if args.output is not None else Path(f"{name}.hcl")
+    if path.exists():
+        raise ConfigError(f"{path} already exists and is not overwritten; choose another file with --output")
+    path.write_text(rendered.text, encoding="utf-8")
+    reporter(f"Wrote {path} from {guest.label}. Check it with `proxmox ct validate` and `proxmox ct plan`.")
     return 0
 
 
@@ -304,6 +403,9 @@ COMMANDS = {
     "version": "print_tool_version",
     "pve_version": "print_pve_version",
     "init": "run_init",
+    "list": "run_list",
+    "show": "run_show",
+    "import": "run_import",
     "validate": "run_validate",
     "plan": "run_plan",
     "apply": "run_apply",

@@ -77,6 +77,48 @@ what to create (default: ct); vm is not managed yet and is refused
 .TP
 \fIDIR\fR
 where to create the files (default: .)
+.SS "proxmox ct list"
+.nf
+proxmox ct list [OPTIONS]
+.fi
+.PP
+List the containers of the node: ID, name, status and node (to look up an ID for \-\-id). Virtual machines are not listed. Only reads.
+.TP
+\fB\-j\fR, \fB\-\-json\fR
+print the list as JSON
+.SS "proxmox ct show"
+.nf
+proxmox ct show [OPTIONS] ID|HOSTNAME
+.fi
+.PP
+Print the live configuration of a CT as an HCL2 definition (the reverse of `ct plan`: planning that text finds nothing to change). Only reads. What the node does not report (ostemplate, password, ssh_public_keys) is not in it, values equal to the Proxmox default are left out, and raw lxc options need the SSH login (PROXMOX_SSH_PUBKEY).
+.TP
+\fIID|HOSTNAME\fR
+the CT: its ID, or its exact name on the cluster (a number from 100 up is taken as an ID)
+.TP
+\fB\-u\fR, \fB\-\-unique\fR
+leave out what makes the CT unique, like the unique option of a Proxmox restore: no MAC addresses, and storage and size (a new volume) instead of the volume that exists. Without it they are written
+.TP
+\fB\-d\fR, \fB\-\-with\-defaults\fR
+also write the options that have their Proxmox default value (left out by default)
+.SS "proxmox ct import"
+.nf
+proxmox ct import [OPTIONS] ID|HOSTNAME
+.fi
+.PP
+Write the live configuration of a CT to an HCL2 file, to manage a CT that was made by hand (the same text as `ct show`). An existing file is never overwritten. Only reads the node.
+.TP
+\fIID|HOSTNAME\fR
+the CT: its ID, or its exact name on the cluster (a number from 100 up is taken as an ID)
+.TP
+\fB\-u\fR, \fB\-\-unique\fR
+leave out what makes the CT unique, like the unique option of a Proxmox restore: no MAC addresses, and storage and size (a new volume) instead of the volume that exists. Without it they are written
+.TP
+\fB\-d\fR, \fB\-\-with\-defaults\fR
+also write the options that have their Proxmox default value (left out by default)
+.TP
+\fB\-o\fR, \fB\-\-output\fR \fIFILE\fR
+the file to write (default: HOSTNAME.hcl in the current directory)
 .SS "proxmox ct validate"
 .nf
 proxmox ct validate [OPTIONS] CONFIG_FILE

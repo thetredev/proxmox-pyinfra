@@ -342,6 +342,54 @@ proxmox ct validate web.hcl
 proxmox ct apply web.hcl --plan --configure infra
 ```
 
+### Containers: list, show, import
+
+```
+# The containers of the node: ID, name, status, node (to look up an ID for `-i`). `-j` prints JSON.
+# Virtual machines are not listed.
+proxmox ct list
+
+# The live configuration of a CT as an HCL2 definition, on standard output. The CT is given by its
+# ID or its exact name (a number from 100 up is an ID).
+proxmox ct show 100
+proxmox ct show alma
+
+# The same, written to a file (default: HOSTNAME.hcl in the current directory; `-o` picks another).
+# An existing file is never overwritten. Use it to take over a CT that was made by hand.
+proxmox ct import 100
+proxmox ct import alma -o ~/work/alma.hcl
+
+# Leave out what makes the CT unique (`-u`), as the "unique" option does when you restore a CT in the
+# web UI; write the options that have their Proxmox default too (`-d`). Both work with `show` and
+# `import`, together (`-ud`, `--unique --with-defaults`) and in any order.
+proxmox ct show 100 --unique
+proxmox ct import 100 --with-defaults
+proxmox ct import 100 -u -d
+```
+
+`show` and `import` are the reverse of `ct plan`: planning the written file against the same CT finds
+nothing to change. They only read the node. The file holds the CT's `vmid`, `hostname` and what the
+node reports, including what the node generated: each network's MAC address (`mac_address`) and the
+volume of the root file system and of every mount point (`volume` and `size`).
+
+- `--unique` (`-u`) leaves that out: no MAC addresses, and `storage` and `size` (a new volume) instead
+  of the volume that exists. Use it to make a copy of a CT: an applied file creates a new CT with its
+  own MAC addresses and disks instead of pointing at the old CT's.
+- Values equal to the Proxmox default are left out (the file is the whole truth, so a missing option
+  means the default). `--with-defaults` (`-d`) writes every option that has a default, also those the
+  node does not report.
+
+A description of several lines is written as a `<<-EOT` heredoc. Where a heredoc would not read back
+unchanged (the text has `"` or `\`, ends with a newline, or every line is indented), it is written as a
+quoted string with `\n` instead.
+
+Not in the file, because the node does not report it: `ostemplate`, `password`, `ssh_public_keys` (a new
+CT from the file needs them), and `bootstrap`.
+
+Raw `lxc` options are read over SSH and need `PROXMOX_SSH_PUBKEY`; the firewall needs the `VM.Audit`
+privilege. Without either, a warning says that part is missing. A text that HCL2 cannot write literally
+(one containing `%{`) is left out, named in a warning and in a comment at the top of the file.
+
 ### Containers: validate, plan, apply
 
 ```

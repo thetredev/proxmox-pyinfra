@@ -4,7 +4,7 @@ The shape is ``proxmox [options] COMMAND [SUBCOMMAND] [arguments]``::
 
     proxmox version
     proxmox pve version
-    proxmox ct init|validate|plan|apply|configure|destroy ...
+    proxmox ct init|list|show|import|validate|plan|apply|configure|destroy ...
     proxmox ct start|shutdown|stop|restart ID
 
 The options ``-v``/``--verbose``, ``-q``/``--quiet``, ``--debug``, ``--log-file PATH``,
@@ -257,6 +257,81 @@ def _add_power(commands: argparse._SubParsersAction) -> None:
 
 def _config_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("config_file", type=Path, metavar="CONFIG_FILE", help="the HCL2 definition of the CT")
+
+
+def ct_reference(text: str) -> int | str:
+    """An argparse ``type`` for a CT given by ID or by name: a number in the ID range is an ID, else a hostname."""
+    if text.isdecimal() and MIN_VMID <= int(text) <= MAX_VMID:
+        return int(text)
+    if not text or text.startswith("-"):
+        raise argparse.ArgumentTypeError(f"not a CT ID or hostname: {text!r}")
+    return text
+
+
+def _add_list(commands: argparse._SubParsersAction) -> None:
+    parser = _leaf(
+        commands,
+        "list",
+        "list",
+        "List the containers of the node: ID, name, status and node (to look up an ID for --id). "
+        "Virtual machines are not listed. Only reads.",
+    )
+    parser.add_argument("-j", "--json", action="store_true", help="print the list as JSON")
+
+
+def _ct_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "ct",
+        type=ct_reference,
+        metavar="ID|HOSTNAME",
+        help="the CT: its ID, or its exact name on the cluster (a number from 100 up is taken as an ID)",
+    )
+    parser.add_argument(
+        "-u",
+        "--unique",
+        action="store_true",
+        help=(
+            "leave out what makes the CT unique, like the unique option of a Proxmox restore: no MAC addresses, "
+            "and storage and size (a new volume) instead of the volume that exists. Without it they are written"
+        ),
+    )
+    parser.add_argument(
+        "-d",
+        "--with-defaults",
+        action="store_true",
+        help="also write the options that have their Proxmox default value (left out by default)",
+    )
+
+
+def _add_show(commands: argparse._SubParsersAction) -> None:
+    parser = _leaf(
+        commands,
+        "show",
+        "show",
+        "Print the live configuration of a CT as an HCL2 definition (the reverse of `ct plan`: planning that "
+        "text finds nothing to change). Only reads. What the node does not report (ostemplate, password, "
+        "ssh_public_keys) is not in it, values equal to the Proxmox default are left out, and raw lxc options "
+        "need the SSH login (PROXMOX_SSH_PUBKEY).",
+    )
+    _ct_argument(parser)
+
+
+def _add_import(commands: argparse._SubParsersAction) -> None:
+    parser = _leaf(
+        commands,
+        "import",
+        "import",
+        "Write the live configuration of a CT to an HCL2 file, to manage a CT that was made by hand "
+        "(the same text as `ct show`). An existing file is never overwritten. Only reads the node.",
+    )
+    _ct_argument(parser)
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        metavar="FILE",
+        help="the file to write (default: HOSTNAME.hcl in the current directory)",
+    )
 
 
 def _add_init(commands: argparse._SubParsersAction) -> None:
@@ -572,10 +647,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     ct = subparsers.add_parser(
         "ct",
-        help="containers: init, validate, plan, apply, configure, destroy, start, shutdown, stop, restart",
+        help="containers: init, list, show, import, validate, plan, apply, configure, destroy, power commands",
     )
     commands = ct.add_subparsers(dest="subcommand", required=True, metavar="SUBCOMMAND")
     _add_init(commands)
+    _add_list(commands)
+    _add_show(commands)
+    _add_import(commands)
     _add_validate(commands)
     _add_plan(commands)
     _add_apply(commands)
