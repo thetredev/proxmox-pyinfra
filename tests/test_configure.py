@@ -1336,6 +1336,22 @@ def test_a_stopped_ct_is_handed_to_start_before_the_wait(infra):
     assert [(g.vmid, g.status) for g in started] == [(100, "stopped")]
 
 
+def test_a_stopped_ct_is_started_although_the_cluster_list_does_not_show_its_state_yet(infra):
+    responses = online_responses()
+    responses["cluster/resources"] = resources("unknown")  # a CT that was created a moment ago
+    responses["nodes/pve/lxc/100/status/current"] = {"status": "stopped"}
+    started = []
+
+    def start(guest):
+        started.append(guest)
+        responses["cluster/resources"] = resources()
+        responses["nodes/pve/lxc/100/status/current"] = {"status": "running"}
+
+    run_configure(infra, FakeApi(responses), start=start)
+
+    assert [(g.vmid, g.status) for g in started] == [(100, "stopped")]  # what the CT says, not the list
+
+
 def test_start_is_not_called_for_a_running_ct(infra):
     run_configure(infra, FakeApi(online_responses()), start=lambda guest: pytest.fail("running"))
 

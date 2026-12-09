@@ -156,3 +156,23 @@ def test_read_ct_passes_on_ssh_errors():
 
     with pytest.raises(ShellError, match="boom"):
         reader.read_ct(ALMA, with_firewall=False, with_lxc=True)
+
+
+def test_the_current_status_is_the_one_the_ct_reports_not_the_one_of_the_cluster_list():
+    responses = alma_responses()
+    responses["cluster/resources"][0]["status"] = "stopped"  # the list lags behind a start
+    responses["nodes/pve/lxc/100/status/current"] = {"status": "running"}
+    reader = PveReader(FakeApi(responses))
+    listed = reader.find_guest(100)
+
+    assert listed is not None and listed.status == "stopped"
+    assert reader.with_current_status(listed).status == "running"
+
+
+def test_a_ct_that_reports_no_status_keeps_the_listed_one():
+    responses = alma_responses()
+    responses["nodes/pve/lxc/100/status/current"] = {}
+    reader = PveReader(FakeApi(responses))
+    listed = reader.find_guest(100)
+
+    assert listed is not None and reader.with_current_status(listed) == listed

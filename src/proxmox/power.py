@@ -43,9 +43,11 @@ def start_ct(api: Api, node: str | None, vmid: int, *, progress: Progress, timin
 
     Nothing else is touched: a CT that runs is left running, and ``boot = false`` never stops one.
     """
-    guest = PveReader(api).find_guest(vmid)
+    reader = PveReader(api)
+    guest = reader.find_guest(vmid)
     if guest is None or not guest.is_ct:
         raise ApplyError(f"cannot boot CT {vmid}: it does not exist")
+    guest = reader.with_current_status(guest)  # not the cluster list: it still says "stopped" right after a start
     if guest.status == GuestStatus.RUNNING:
         progress(f"{guest.label} is already running.")
         return False

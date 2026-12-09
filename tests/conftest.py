@@ -8,6 +8,13 @@ import pytest
 
 from proxmox import pve
 
+pytest_plugins = ["e2e_plugin"]  # --end-to-end: the tests of tests/e2e/, against a lab VM
+
+
+def is_end_to_end(request: pytest.FixtureRequest) -> bool:
+    """The end-to-end tests talk to a real (lab) node: the guards below do not apply to them."""
+    return request.node.get_closest_marker("end_to_end") is not None
+
 
 @pytest.fixture(autouse=True)
 def isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -21,13 +28,15 @@ def isolated_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture(autouse=True)
-def no_real_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+def no_real_sleep(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> list[float]:
     """Tests never sleep: ``time.sleep`` returns at once (the code looks it up when it sleeps).
 
     A test that asks for more than 30 seconds in total is stuck in a wait loop with the real
     clock: it fails instead of running until the loop's timeout. Tests that wait pass a ``Timing``.
     """
     asked: list[float] = []
+    if is_end_to_end(request):
+        return asked
 
     def sleep(seconds: float) -> None:
         asked.append(seconds)
@@ -50,12 +59,15 @@ def reset_logging():
 
 
 @pytest.fixture(autouse=True)
-def forbid_real_pve(monkeypatch: pytest.MonkeyPatch) -> None:
+def forbid_real_pve(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Make it impossible for a test to talk to a real Proxmox API.
 
     Tests that need a client use ``fake_proxmox_api`` (which replaces this guard) or patch
     ``proxmox.cli.commands.create_client`` with a fake.
     """
+
+    if is_end_to_end(request):
+        return
 
     def refuse(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("a test tried to create a real Proxmox API client")
@@ -64,11 +76,14 @@ def forbid_real_pve(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def forbid_network(monkeypatch: pytest.MonkeyPatch) -> None:
+def forbid_network(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     """Make it impossible for a test to open a network connection by accident (SSH probes).
 
     A test that needs a real connection to a local socket passes its own ``connect``.
     """
+
+    if is_end_to_end(request):
+        return
 
     def refuse(*args: Any, **kwargs: Any) -> None:
         raise AssertionError(f"a test tried to open a network connection: {args}")

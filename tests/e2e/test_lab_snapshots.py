@@ -1,0 +1,260 @@
+"""Every variant of the snapshots, against the Proxmox lab VM (``pytest --end-to-end``; developers only).
+
+Each test uses its own container ID (90001, 90002, ...), so the tests never share a CT and none depends on
+what another left behind. The lab's API token needs VM.Snapshot, and the storage has to be able to snapshot.
+"""
+
+import re
+
+import pytest
+
+from e2e_cts import SNAPSHOT_LINE, run, snapshot_lines
+from proxmox import cli
+
+# TLS is never verified in these tests (like curl -k), so urllib3 warns on every request
+pytestmark = pytest.mark.filterwarnings("ignore::urllib3.exceptions.InsecureRequestWarning")
+
+MEMORY = "\nmemory {\n  dedicated = 256\n}\n"
+BOOTSTRAP_TRUE = '\nbootstrap {\n  boot = ["true", "true"]\n}\n'
+BOOTSTRAP_FAILS = '\nbootstrap {\n  boot = ["exit 1"]\n}\n'
+
+
+def steps_of(err: str) -> int:
+    """How many steps the apply says it runs (``Applying N step(s) to CT ...``)."""
+    found = re.search(r"Applying (\d+) step", err)
+    assert found, err
+    return int(found[1])
+
+
+def change(cts, capsys, vmid, *options):
+    """Create CT ``vmid``, then apply a change of two kinds (memory, a bigger root disk): the second apply's output."""
+    status, _ = cts.create(vmid, MEMORY)
+    assert status == 0
+    changed = cts.file(vmid, "\nmemory {\n  dedicated = 384\n}\n", size="2G")
+    diff = cts.directory / f"change{vmid}.bin"
+    assert cli.main(["ct", "plan", str(changed), "--yes", "--output", str(diff)]) == 0
+    return run(capsys, "ct", "apply", str(diff), "--yes", *options)
+
+
+# --- ct apply: the three modes ------------------------------------------------------------------
+
+
+def test_atomic_snapshots_each_step_and_removes_each_one_again(cts, lab_api, capsys):
+    status, err = change(cts, capsys, 90001)
+
+    assert status == 0, err
+    steps = steps_of(err)
+    assert steps >= 2
+    assert len(snapshot_lines(err)) == steps
+    assert err.count("Removed snapshot proxmox-") == steps  # one at a time, never nested
+    assert lab_api.snapshots(90001) == []
+    assert str(lab_api.config(90001)["memory"]) == "384"
+
+
+def test_nested_keeps_the_snapshots_until_the_end_and_removes_them_all(cts, lab_api, capsys):
+    status, err = change(cts, capsys, 90002, "--snapshots", "nested")
+
+    assert status == 0, err
+    assert len(snapshot_lines(err)) == steps_of(err)
+    assert "Removed snapshot proxmox-" not in err  # not one by one
+    assert "Removed the snapshots of this run." in err
+    assert lab_api.snapshots(90002) == []
+
+
+def test_off_takes_no_snapshot(cts, lab_api, capsys):
+    status, err = change(cts, capsys, 90003, "--snapshots", "off")
+
+    assert status == 0, err
+    assert SNAPSHOT_LINE not in err and "Removed snapshot" not in err
+    assert lab_api.snapshots(90003) == []
+    assert str(lab_api.config(90003)["memory"]) == "384"
+
+
+def test_a_new_ct_is_only_snapshotted_after_it_was_created(cts, lab_api, capsys):
+    capsys.readouterr()
+    status, _ = cts.create(90004, MEMORY, "--snapshots", "nested")  # create only: nothing to snapshot
+    err = capsys.readouterr().err
+
+    assert status == 0
+    assert SNAPSHOT_LINE not in err
+    assert lab_api.snapshots(90004) == []
+
+
+# --- bootstrap ------------------------------------------------------------------------------------
+
+
+def test_every_bootstrap_script_has_its_own_snapshot(lab_ssh_env, cts, lab_api, capsys):
+    capsys.readouterr()
+    status, _ = cts.create(90005, BOOTSTRAP_TRUE)
+    err = capsys.readouterr().err
+
+    assert status == 0, err
+    lines = snapshot_lines(err)
+    assert len(lines) == 2
+    assert lines[0].endswith("proxmox-cli: before bootstrap boot script 1/2")
+    assert lines[1].endswith("proxmox-cli: before bootstrap boot script 2/2")
+    assert err.count("Removed snapshot proxmox-") == 2
+    assert lab_api.snapshots(90005) == []
+
+
+def test_nested_bootstrap_snapshots_are_removed_at_the_end(lab_ssh_env, cts, lab_api, capsys):
+    capsys.readouterr()
+    status, _ = cts.create(90006, BOOTSTRAP_TRUE, "--snapshots", "nested")
+    err = capsys.readouterr().err
+
+    assert status == 0, err
+    assert len(snapshot_lines(err)) == 2 and "Removed the snapshots of this run." in err
+    assert lab_api.snapshots(90006) == []
+
+
+def test_a_chroot_script_is_snapshotted_while_the_ct_is_not_mounted(lab_ssh_env, cts, lab_api, capsys):
+    capsys.readouterr()
+    status, _ = cts.create(90007, '\nbootstrap {\n  chroot = ["true", "true"]\n}\n')
+    err = capsys.readouterr().err
+
+    if "systemd-nspawn: command not found" in err:
+        pytest.skip("the lab image lacks systemd-nspawn (package systemd-container); install it to run this test")
+    assert status == 0, err  # a mounted CT is locked: the snapshots are taken between the mounts
+    lines = snapshot_lines(err)
+    assert [line.rsplit(", ", 1)[1] for line in lines] == [
+        "proxmox-cli: before bootstrap script 1/2",
+        "proxmox-cli: before bootstrap script 2/2",
+    ]
+    assert lab_api.snapshots(90007) == []
+
+
+def test_a_failed_bootstrap_script_keeps_its_snapshot_and_rollback_goes_back(lab_ssh_env, cts, lab_api, capsys):
+    capsys.readouterr()
+    status, _ = cts.create(90008, BOOTSTRAP_FAILS)
+    err = capsys.readouterr().err
+
+    assert status == 1
+    assert "Kept snapshot(s) of CT 90008:" in err and "proxmox ct rollback 90008 --snapshot" in err
+    (name,) = lab_api.snapshots(90008)
+    assert name.startswith("proxmox-")
+
+    status, err = run(capsys, "ct", "stop", "90008", "--snapshots", "off")  # a running CT cannot be rolled back
+    assert status == 0, err
+    status, err = run(capsys, "ct", "rollback", "90008", "--snapshot", name, "--yes")
+    assert status == 0, err
+    assert f"back at snapshot {name}" in err
+    assert lab_api.snapshots(90008) == [name]  # a rollback does not remove it
+
+
+# --- ct snapshot, ct rollback -----------------------------------------------------------------------
+
+
+def test_snapshot_and_rollback_commands(cts, lab_api, capsys):
+    status, _ = cts.create(90009, MEMORY)
+    assert status == 0
+
+    status, err = run(capsys, "ct", "snapshot", "90009", "--name", "e2e-first", "-m", "the first")
+    assert status == 0, err
+    assert f"{SNAPSHOT_LINE}e2e-first, the first" in err
+    lab_api.set_config(90009, memory=512)
+    lab_api.wait_until_listed_as("e2e-ct-90009")  # the cluster list shows the default name for a while
+    assert run(capsys, "ct", "snapshot", "e2e-ct-90009", "-n", "e2e-second")[0] == 0  # by host name
+    lab_api.set_config(90009, memory=768)
+    assert lab_api.snapshots(90009) == ["e2e-first", "e2e-second"]
+
+    status, err = run(capsys, "ct", "rollback", "90009", "--yes")  # the newest
+    assert status == 0, err
+    assert "back at snapshot e2e-second" in err
+    assert str(lab_api.config(90009)["memory"]) == "512"
+
+    status, err = run(capsys, "ct", "rollback", "90009", "-s", "e2e-first", "--yes")
+    assert status == 0, err
+    assert str(lab_api.config(90009)["memory"]) == "256"
+
+
+def test_rollback_refuses_what_cannot_be_done(cts, lab_api, capsys):
+    assert cts.create(90010, MEMORY)[0] == 0
+    status, err = run(capsys, "ct", "rollback", "90010", "--yes")
+    assert status == 1 and "has no snapshots" in err
+
+    assert run(capsys, "ct", "snapshot", "90010", "--name", "e2e-only")[0] == 0
+    status, err = run(capsys, "ct", "rollback", "90010", "-s", "nope", "--yes")
+    assert status == 1 and "has no snapshot 'nope'; it has: e2e-only" in err
+    status, err = run(capsys, "ct", "rollback", "90010")  # no terminal, no --yes
+    assert status == 1 and "pass --yes to roll back" in err
+    assert lab_api.snapshots(90010) == ["e2e-only"]
+
+
+# --- the power commands -----------------------------------------------------------------------------
+
+
+def test_power_commands_snapshot_atomically_and_skip_what_changes_nothing(cts, lab_api, capsys):
+    assert cts.create(90011, MEMORY)[0] == 0
+
+    status, err = run(capsys, "ct", "start", "90011")
+    assert status == 0, err
+    assert len(snapshot_lines(err)) == 1 and "Removed snapshot proxmox-" in err
+
+    status, err = run(capsys, "ct", "start", "90011")  # it runs already
+    assert status == 0, err
+    assert snapshot_lines(err) == [] and "already running" in err
+
+    status, err = run(capsys, "ct", "shutdown", "90011")
+    assert status == 0, err
+    assert len(snapshot_lines(err)) == 1
+
+    status, err = run(capsys, "ct", "stop", "90011")  # it is stopped already
+    assert status == 0 and snapshot_lines(err) == [] and "already stopped" in err
+    assert lab_api.snapshots(90011) == []
+
+
+def test_a_nested_power_command_removes_its_snapshot_at_the_end(cts, lab_api, capsys):
+    assert cts.create(90012, MEMORY)[0] == 0
+
+    status, err = run(capsys, "ct", "start", "90012", "--snapshots", "nested")
+
+    assert status == 0, err
+    assert len(snapshot_lines(err)) == 1 and "Removed the snapshots of this run." in err
+    assert lab_api.snapshots(90012) == []
+
+
+def test_a_power_command_without_snapshots(cts, lab_api, capsys):
+    assert cts.create(90013, MEMORY)[0] == 0
+
+    status, err = run(capsys, "ct", "start", "90013", "--snapshots", "off")
+
+    assert status == 0, err
+    assert SNAPSHOT_LINE not in err
+    assert lab_api.snapshots(90013) == []
+
+
+def test_a_restart_is_snapshotted_too(cts, lab_api, capsys):
+    assert cts.create(90014, MEMORY)[0] == 0
+    assert run(capsys, "ct", "start", "90014", "--snapshots", "off")[0] == 0
+
+    status, err = run(capsys, "ct", "restart", "90014")
+
+    assert status == 0, err
+    assert len(snapshot_lines(err)) == 1
+    assert lab_api.snapshots(90014) == []
+
+
+# --- ct configure -----------------------------------------------------------------------------------
+
+NETWORK = '\nnetwork "net0" {\n  name   = "eth0"\n  bridge = "vmbr0"\n  ip     = "10.3.3.50/24"\n}\n'
+DEPLOY = 'from pyinfra.operations import server\n\nserver.shell(name="e2e: nothing to do", commands=["true"])\n'
+
+
+def test_configure_snapshots_the_boot_and_the_pyinfra_run(lab_ssh_env, cts, lab_api, tmp_path, capsys):
+    status, config = cts.create(90015, MEMORY + NETWORK)
+    assert status == 0
+    infra = tmp_path / "infra"
+    infra.mkdir()
+    (infra / "deploy.py").write_text(DEPLOY, encoding="utf-8")
+
+    # the lab has no internet: --ping its bridge; pyinfra asks before it executes: its own -y
+    options = ["--boot", "--via", "pct", "--ping", "10.3.3.15", "--", "-y"]
+    status, err = run(capsys, "ct", "configure", str(config), "--infra", str(infra), *options)
+
+    assert status == 0, err
+    lines = snapshot_lines(err)
+    assert [line.rsplit(", ", 1)[1] for line in lines] == [
+        "proxmox-cli: before booting the CT",
+        "proxmox-cli: before configuring the inside with pyinfra",
+    ]
+    assert lab_api.snapshots(90015) == []

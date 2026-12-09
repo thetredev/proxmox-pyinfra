@@ -1,0 +1,335 @@
+"""The helpers of the end-to-end tests (``e2e_lab``, ``e2e_plugin``), tested without any VM."""
+
+import http.client
+import shutil
+import socket
+import subprocess
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+import e2e_lab
+import e2e_plugin
+from e2e_lab import LabConfig, LabError, LabVm, qemu_command, unclean_shutdown_message
+
+
+def test_the_qemu_command_never_writes_the_image_and_forwards_the_ports():
+    config = LabConfig(image=Path("/lab/pve.qcow2"), cpus=3, memory=2048, api_port=18006, ssh_port=12206)
+
+    command = qemu_command(config, Path("/tmp/x/monitor.sock"))
+
+    assert command[0] == "qemu-system-x86_64" and "-enable-kvm" in command
+    assert "file=/lab/pve.qcow2,format=qcow2,snapshot=on,if=virtio" in command
+    nic = command[command.index("-nic") + 1]
+    assert "hostfwd=tcp:127.0.0.1:18006-10.3.3.15:8006" in nic and "hostfwd=tcp:127.0.0.1:12206-10.3.3.15:22" in nic
+    assert command[command.index("-smp") + 1] == "3" and command[command.index("-m") + 1] == "2048"
+    assert command[command.index("-monitor") + 1] == "unix:/tmp/x/monitor.sock,server=on,wait=off"
+    assert command[command.index("-display") + 1] == "none"
+
+
+def test_the_settings_come_from_the_environment_and_the_dot_env_file_wins(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("PROXMOX_E2E_IMAGE=/from-file.qcow2\nPROXMOX_E2E_TOKEN_VALUE=\n", encoding="utf-8")
+    environ = {"PROXMOX_E2E_IMAGE": "/from-env.qcow2", "PROXMOX_E2E_USER": "me@pam", "PROXMOX_E2E_TOKEN_VALUE": "t"}
+
+    settings = e2e_lab.e2e_environment(env_file, environ)
+
+    assert settings.get("PROXMOX_E2E_IMAGE") == "/from-file.qcow2"  # the file wins
+    assert settings.get("PROXMOX_E2E_USER") == "me@pam" and settings.get("PROXMOX_E2E_TOKEN_VALUE") == "t"
+    assert LabConfig.from_env(settings).image == Path("/from-file.qcow2")
+    assert e2e_lab.e2e_environment(tmp_path / "none", {}).get("PROXMOX_E2E_IMAGE") is None
+    assert Path(e2e_lab.__file__).resolve().parent.parent / ".env" == e2e_lab.ENV_FILE  # the repository's
+
+
+def test_the_image_comes_from_the_environment():
+    assert LabConfig.from_env({}).image == Path("/var/lib/pve-lab/pve.qcow2")
+    assert LabConfig.from_env({"PROXMOX_E2E_IMAGE": "/x.qcow2"}).image == Path("/x.qcow2")
+
+
+def test_prerequisites(tmp_path):
+    image = tmp_path / "pve.qcow2"
+    image.write_text("x")
+    kvm = tmp_path / "kvm"
+    kvm.write_text("")
+    everything = {"qemu-system-x86_64": "/usr/bin/q", "ssh-keyscan": "/usr/bin/k"}
+
+    assert e2e_lab.prerequisites(LabConfig(image=image), which=everything.get, kvm=kvm) == []
+
+    problems = e2e_lab.prerequisites(
+        LabConfig(image=tmp_path / "none"), which=lambda name: None, kvm=tmp_path / "nokvm"
+    )
+    assert len(problems) == 4
+    assert "qemu-system-x86_64 is not installed" in problems[0]
+    assert "is not usable" in problems[1] and "does not exist (set PROXMOX_E2E_IMAGE)" in problems[2]
+    assert "ssh-keyscan is not installed" in problems[3]
+
+
+class FakeConnection:
+    answer: Any = 200
+
+    def __init__(self, host, port, timeout, context):
+        self.address = (host, port)
+
+    def request(self, method, path):
+        assert (method, path) == ("GET", "/api2/json/version")
+        if isinstance(self.answer, Exception):
+            raise self.answer
+
+    def getresponse(self):
+        return SimpleNamespace(status=self.answer)
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [(200, 200), (401, 401), (ConnectionRefusedError(), 0), (http.client.BadStatusLine("x"), 0)],
+)
+def test_the_api_status(monkeypatch, answer, expected):
+    FakeConnection.answer = answer
+    monkeypatch.setattr(http.client, "HTTPSConnection", FakeConnection)
+    assert e2e_lab.api_status(8006) == expected
+
+
+def test_host_keys_are_known_hosts_lines(monkeypatch):
+    output = "# 127.0.0.1:2206 SSH-2.0-OpenSSH\n[127.0.0.1]:2206 ssh-ed25519 AAAA\n\n[127.0.0.1]:2206 ssh-rsa BBBB\n"
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: SimpleNamespace(stdout=output, argv=argv))
+
+    assert e2e_lab.scan_host_keys(2206) == "[127.0.0.1]:2206 ssh-ed25519 AAAA\n[127.0.0.1]:2206 ssh-rsa BBBB\n"
+
+
+@pytest.mark.parametrize("error", [OSError("no ssh-keyscan"), subprocess.TimeoutExpired("ssh-keyscan", 10)])
+def test_no_host_keys_without_an_answer(monkeypatch, error):
+    def fail(argv, **kwargs):
+        raise error
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    assert e2e_lab.scan_host_keys(2206) == ""
+
+
+def test_a_command_reaches_the_monitor_socket():
+    directory = Path(tempfile.mkdtemp(prefix="e2e-test-"))  # a short path: socket paths are limited
+    try:
+        path = directory / "m.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(str(path))
+            server.listen(1)
+            e2e_lab.send_to_monitor(path, "system_powerdown")
+            connection, _ = server.accept()
+            assert connection.recv(100) == b"system_powerdown\n"
+            connection.close()
+    finally:
+        shutil.rmtree(directory)
+
+
+class FakeProcess:
+    def __init__(self, *, exits_after: int | None = None):
+        self.pid = 4242
+        self.polls = 0
+        self.exits_after = exits_after  # polls until it is gone (None: never)
+        self.exited = False
+
+    def poll(self):
+        self.polls += 1
+        if self.exits_after is not None and self.polls > self.exits_after:
+            self.exited = True
+        return 0 if self.exited else None
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+        self.slept: list[float] = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+def make_vm(process=None, *, api=lambda port: 200, ssh=lambda port: "keys\n", monitor=None, **config):
+    clock = Clock()
+    popped: list[Any] = []
+
+    def popen(argv, **kwargs):
+        popped.append((argv, kwargs))
+        return process or FakeProcess()
+
+    sent: list[str] = []
+    vm = LabVm(
+        LabConfig(**config),
+        popen=popen,
+        api_probe=api,
+        ssh_probe=ssh,
+        monitor=monitor or (lambda path, command: sent.append(command)),
+        clock=clock.monotonic,
+        sleep=clock.sleep,
+    )
+    return vm, clock, popped, sent
+
+
+def test_start_runs_qemu_detached_with_a_monitor_socket():
+    vm, _, popped, _ = make_vm()
+
+    vm.start()
+
+    argv, kwargs = popped[0]
+    assert argv[0] == "qemu-system-x86_64" and f"unix:{vm.socket_path}," in argv[argv.index("-monitor") + 1]
+    assert kwargs["start_new_session"] is True and kwargs["stdin"] == subprocess.DEVNULL
+    assert vm.pid == 4242 and vm.alive()
+    shutil.rmtree(vm.workdir)
+
+
+def test_a_vm_that_was_not_started_has_no_socket_and_no_pid():
+    vm, _, _, _ = make_vm()
+    assert vm.pid is None and not vm.alive()
+    with pytest.raises(LabError, match="was not started"):
+        vm.socket_path  # noqa: B018
+    assert vm.shutdown() is True  # nothing to shut down
+
+
+def test_waiting_until_the_api_and_ssh_answer():
+    answers = iter([0, 0, 401])
+    keys = iter(["", "[127.0.0.1]:2206 ssh-ed25519 AAAA\n"])
+    vm, clock, _, _ = make_vm(api=lambda port: next(answers), ssh=lambda port: next(keys))
+    vm.start()
+
+    assert vm.wait_until_ready() == "[127.0.0.1]:2206 ssh-ed25519 AAAA\n"
+
+    assert clock.slept == [2, 2, 2]  # twice for the API, once for SSH
+    shutil.rmtree(vm.workdir)
+
+
+def test_waiting_times_out():
+    vm, _, _, _ = make_vm(api=lambda port: 0, boot_timeout=5)
+    vm.start()
+    with pytest.raises(LabError, match=r"timeout after 5 s waiting for the Proxmox API"):
+        vm.wait_until_ready()
+    shutil.rmtree(vm.workdir)
+
+
+def test_waiting_notices_a_qemu_that_exited():
+    vm, _, _, _ = make_vm(FakeProcess(exits_after=0), ssh=lambda port: "")
+    vm.start()
+    with pytest.raises(LabError, match="QEMU exited unexpectedly while waiting for SSH"):
+        vm.wait_until_ready()
+    shutil.rmtree(vm.workdir, ignore_errors=True)
+
+
+def test_a_clean_shutdown_presses_the_power_button_and_waits_for_qemu():
+    vm, _, _, sent = make_vm(FakeProcess(exits_after=3))
+    vm.start()
+    workdir = vm.workdir
+
+    assert vm.shutdown() is True
+
+    assert sent == ["system_powerdown"]
+    assert workdir is not None and not workdir.exists()  # the socket directory is removed
+
+
+def test_a_guest_that_does_not_power_off_is_not_killed():
+    process = FakeProcess()
+    vm, clock, _, sent = make_vm(process, shutdown_timeout=10)
+    vm.start()
+
+    assert vm.shutdown() is False
+
+    assert sent == ["system_powerdown"] and clock.now >= 10 and not process.exited
+    assert vm.workdir is not None and vm.workdir.exists()
+    shutil.rmtree(vm.workdir)
+
+
+def test_an_unreachable_monitor_is_an_unclean_shutdown():
+    def broken(path, command):
+        raise ConnectionRefusedError
+
+    vm, _, _, _ = make_vm(monitor=broken)
+    vm.start()
+    assert vm.shutdown() is False
+    shutil.rmtree(vm.workdir)
+
+
+def test_the_message_for_a_vm_that_would_not_go():
+    assert unclean_shutdown_message(4242) == (
+        "Couldn't cleanly shutdown the Proxmox end-to-end testing VM.\nKill it yourself with: kill -9 4242"
+    )
+    assert unclean_shutdown_message(None).endswith("kill -9 <pid>")
+
+
+# --- the plugin -------------------------------------------------------------------------------
+
+
+def config(enabled: bool) -> Any:
+    markers: list[str] = []
+    return SimpleNamespace(
+        getoption=lambda name: enabled, addinivalue_line=lambda name, text: markers.append(text), markers=markers
+    )
+
+
+def item(path: Path) -> Any:
+    marks: list[Any] = []
+    return SimpleNamespace(path=path, marks=marks, add_marker=marks.append)
+
+
+def test_end_to_end_items_are_marked_skipped_without_the_option_and_moved_last(tmp_path):
+    here = Path(e2e_plugin.__file__).parent
+    first, e2e_one, second, e2e_two = (
+        item(here / "test_a.py"),
+        item(here / "e2e" / "test_x.py"),
+        item(here / "test_b.py"),
+        item(here / "e2e" / "test_y.py"),
+    )
+    items = [e2e_one, first, e2e_two, second]
+
+    e2e_plugin.pytest_collection_modifyitems(config(False), items)
+
+    assert items == [first, second, e2e_one, e2e_two]
+    assert [len(i.marks) for i in (first, second, e2e_one, e2e_two)] == [0, 0, 2, 2]  # the marker and a skip
+    assert e2e_one.marks[0] == "end_to_end" and e2e_one.marks[1].name == "skip"
+
+
+def test_with_the_option_they_are_marked_and_not_skipped():
+    here = Path(e2e_plugin.__file__).parent
+    e2e_one = item(here / "e2e" / "test_x.py")
+
+    e2e_plugin.pytest_collection_modifyitems(config(True), [e2e_one])
+
+    assert e2e_one.marks == ["end_to_end"]
+
+
+def test_the_option_checks_what_the_lab_needs(monkeypatch):
+    plain = config(False)
+    e2e_plugin.pytest_configure(plain)
+    assert "end_to_end:" in plain.markers[0]
+
+    monkeypatch.setattr(e2e_plugin, "prerequisites", lambda lab: ["qemu is missing", "no image"])
+    with pytest.raises(pytest.UsageError, match="--end-to-end: qemu is missing; no image"):
+        e2e_plugin.pytest_configure(config(True))
+
+    monkeypatch.setattr(e2e_plugin, "prerequisites", lambda lab: [])
+    e2e_plugin.pytest_configure(config(True))
+
+
+def test_the_option_is_registered():
+    added: list[Any] = []
+    group = SimpleNamespace(addoption=lambda *args, **kwargs: added.append((args, kwargs)))
+    parser: Any = SimpleNamespace(getgroup=lambda name: group)
+    e2e_plugin.pytest_addoption(parser)
+
+    ((args, kwargs),) = added
+    assert args == ("--end-to-end",) and kwargs["action"] == "store_true" and kwargs["default"] is False
+
+
+def test_the_end_to_end_container_is_valid_and_always_has_nesting():
+    from proxmox.ct import load_ct_config
+
+    config = load_ct_config(Path(e2e_lab.__file__).parent / "ct" / "e2e.hcl")
+
+    assert config["features"][0]["nesting"] is True
+    assert config["vmid"] == 9100

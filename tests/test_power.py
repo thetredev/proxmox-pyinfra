@@ -274,3 +274,13 @@ def test_the_id_is_required(capsys):
     with pytest.raises(SystemExit):
         cli.main(["ct", "restart"])
     assert "required: ID" in capsys.readouterr().err
+
+
+def test_start_sees_that_the_ct_runs_although_the_cluster_list_still_says_stopped():
+    responses, api = stopped_ct_node()
+    responses["nodes/pve/lxc/100/status/current"] = {"status": "running"}  # started a moment ago
+
+    started, messages = boot(api)
+
+    assert started is False and api.writes == []
+    assert "is already running" in messages[0]

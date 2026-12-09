@@ -431,6 +431,7 @@ def run_destroy(args: argparse.Namespace, reporter: Reporter) -> int:
         return 0
     if desired.get("node") not in (None, guest.node):
         raise PlanError(f"CT {guest.vmid} is on node {guest.node!r}, but the configuration says {desired['node']!r}")
+    guest = reader.with_current_status(guest)  # the cluster list lags behind a power change
 
     disks = referenced_disks(reader.get(f"nodes/{guest.node}/lxc/{guest.vmid}/config"))
     reporter(f"{guest.label} on node {guest.node} ({guest.status}) will be DESTROYED.")
@@ -457,7 +458,8 @@ def run_power(args: argparse.Namespace, reporter: Reporter) -> int:
     """``proxmox ct start|shutdown|stop|restart <id>``."""
     options = snapshot_options(args)
     client = connect(Settings.from_env(), with_shell=False).client
-    guest = find_ct(PveReader(client), vmid=args.id, hostname=None, node=None)
+    reader = PveReader(client)
+    guest = reader.with_current_status(find_ct(reader, vmid=args.id, hostname=None, node=None))
     snapshots = Snapshots(client, options=options, progress=reporter)
     snapshots.bind(guest.node, guest.vmid)
 

@@ -783,6 +783,7 @@ def configure(
     vmid, hostname = _resolve_identity(vmid, hostname, hcl, infra)
     guest = find_ct(reader, vmid=vmid, hostname=hostname, node=hcl.get("node"), hcl_path=infra / CT_FILE)
 
+    guest = reader.with_current_status(guest)  # the cluster list lags: it may not show a new CT's state yet
     if start is not None and guest.status == GuestStatus.STOPPED:
         start(guest)
 

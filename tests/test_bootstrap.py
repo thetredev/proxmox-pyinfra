@@ -105,7 +105,7 @@ def node(events, *, status="stopped", unprivileged=1):
     responses[f"{CT}/config"] = {"unprivileged": unprivileged, "hostname": "alma"}
     responses[f"POST {CT}/status/start"] = None
     responses[f"POST {CT}/status/shutdown"] = None
-    responses[f"{CT}/status/current"] = {"status": "stopped"}
+    responses[f"{CT}/status/current"] = lambda **_: {"status": responses["cluster/resources"][0]["status"]}
 
     def written(method, path, params):
         events.log.append(f"api: {method} {path.removeprefix(CT + '/')}")

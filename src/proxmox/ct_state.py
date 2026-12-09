@@ -1,6 +1,6 @@
 """Reading the current state of containers through the Proxmox API (read-only)."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
@@ -103,6 +103,11 @@ class PveReader:
     def ct_status(self, guest: Guest) -> str | None:
         """The state the CT itself reports right now (``running``, ``stopped``, ...)."""
         return self.ct_current(guest).get("status")
+
+    def with_current_status(self, guest: Guest) -> Guest:
+        """``guest`` with the state the CT itself reports: the cluster list lags a power change by seconds."""
+        status = self.ct_status(guest)
+        return replace(guest, status=status) if status else guest
 
     def read_ct(self, guest: Guest, *, with_firewall: bool, with_lxc: bool = False) -> CurrentCt:
         """The config of a container and, if asked, its firewall and raw LXC options."""
