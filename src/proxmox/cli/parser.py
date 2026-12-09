@@ -268,7 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="proxmox",
         description=(
-            "proxmox-pyinfra: manage Proxmox VE containers (CTs) from HCL2 definitions, like Terraform, "
+            "proxmox-cli: manage Proxmox VE containers (CTs) from HCL2 definitions, like Terraform, "
             "and configure their inside with pyinfra."
         ),
     )

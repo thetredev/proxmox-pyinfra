@@ -1,7 +1,7 @@
 [project]
-name = "proxmox"
+name = "proxmox-cli"
 version = "0.1.0"
-description = "proxmox-pyinfra: manage Proxmox VE containers from HCL2 definitions, and configure their inside with pyinfra"
+description = "proxmox-cli: manage Proxmox VE containers from HCL2 definitions, and configure their inside with pyinfra"
 readme = "README.md"
 requires-python = ">=3.15"
 dependencies = [

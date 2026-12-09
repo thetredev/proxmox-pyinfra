@@ -1,4 +1,4 @@
-# proxmox-pyinfra
+# proxmox-cli
 
 > Manage Proxmox VE containers and VMs from a text file: plan, apply, bootstrap, configure.
 

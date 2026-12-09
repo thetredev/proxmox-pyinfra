@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository. `CLAUDE.md` only conta
 
 ## Project overview
 
-`proxmox` (README title: `proxmox-pyinfra`) is a Python CLI that manages a personal Proxmox VE (PVE) node, "like Terraform, but specific to Proxmox". It will cover CTs and VMs; **only CTs are implemented today** (see "Terms"):
+`proxmox` (the command; the project and distribution name is `proxmox-cli`) is a Python CLI that manages a personal Proxmox VE (PVE) node, "like Terraform, but specific to Proxmox". It will cover CTs and VMs; **only CTs are implemented today** (see "Terms"):
 
 - **`proxmox ct <file.hcl>`**: reads an HCL2 container (CT) definition, compares it with the live CT through the PVE API, prints a plan (always a dry run), and with `--apply` / `--store` applies or stores it.
 - **`proxmox ct destroy|start|shutdown|stop|restart`**: destroy a CT, or power commands for a CT.
