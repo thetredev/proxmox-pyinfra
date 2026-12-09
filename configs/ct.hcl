@@ -10,7 +10,7 @@
 ##   ##  explanation (what the option does, what is allowed, which limits apply)
 ##   #   disabled example code: remove the "# " to use it
 ##
-## Check a file with:   proxmox ct <file>      (prints the parsed config, or what is wrong)
+## Check a file with:   proxmox ct validate <file> [--json]   (what is wrong, or the parsed config)
 ## The disabled examples are tested: uncommenting every one of them at once gives a valid
 ## config (tests/test_ct_reference.py), so the values shown here are all accepted.
 ##
@@ -32,7 +32,7 @@
 ##     left out of a block or item (`ip6` of a `network`), and whole blocks and items that are
 ##     gone: networks, mount points, devices, firewall rules, aliases and IP sets, raw `lxc`
 ##     rules. A removed mount point is detached by Proxmox, not destroyed: its disk stays as an
-##     unused disk (`unusedN`) of the CT. `proxmox ct <file> --destroy-removed-disks` also
+##     unused disk (`unusedN`) of the CT. `proxmox ct plan <file> --destroy-removed-disks` also
 ##     destroys it, and only that disk: it must be one that Proxmox allocated for this CT, and when
 ##     applying, exactly one `unusedN` entry may hold it and nothing else may still use it.
 ##     The data is gone for good, so read the plan first (it warns "DESTROYED"). Never reset: `hostname`, `ostype`, `architecture`, `unprivileged`,
@@ -116,7 +116,7 @@ ostemplate = "local:vztmpl/almalinux-9-default_20240911_amd64.tar.xz"
 ## password (string, at least 5 characters)
 ##   Root password set inside the container. It is written here in plain text, so do not commit
 ##   a file that contains it; prefer ssh_public_keys, or one of the two options below. It is also
-##   part of a stored plan file (which is readable by its owner only); the plan output and --json
+##   part of a stored diff file (which is readable by its owner only); the plan output and --json
 ##   show it as (sensitive) (`--json --show-sensitive` prints it).
 # password = "change-me-now"
 ##
@@ -145,7 +145,7 @@ ostemplate = "local:vztmpl/almalinux-9-default_20240911_amd64.tar.xz"
 # ha_managed = false
 
 ## boot (boolean, default false)
-##   Boot the container once `proxmox ct --apply` has succeeded (both rounds, if a second one was
+##   Boot the container once `proxmox ct apply` has succeeded (both rounds, if a second one was
 ##   needed). Unlike `start`, which only acts when the CT is created, `boot` is checked after
 ##   every successful apply: a CT that is stopped is started, one that runs is left alone, and
 ##   `boot = false` (or leaving it out) never stops anything. Not compared with the CT; an apply
@@ -656,7 +656,7 @@ network "net0" {
 ##            apply stops with an error). `--bootstrap-internet` / `--no-bootstrap-internet` on the
 ##            command line override `check`. `chroot` is not affected: it runs on the node,
 ##            not in the CT's network.
-## It runs as the last step of `proxmox ct <file> --apply` and only for a CT that this apply
+## It runs as the last step of `proxmox ct apply` and only for a CT that this apply
 ## created (`--bootstrap` also runs it for an existing CT). If the block exists, the CT is
 ## running afterwards, whatever `boot` says. Needs the SSH login to the node (see `lxc` below) as
 ## root, and the package `systemd-container` (systemd-nspawn) on the node for `chroot`.

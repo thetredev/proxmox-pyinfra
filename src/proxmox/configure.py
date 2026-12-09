@@ -166,7 +166,7 @@ def _resolve_identity(
     if hostname is not None:
         return None, hostname
     raise PlanError(
-        f"nothing says which CT is meant: give --id or --hostname, or put vmid or hostname in {infra / CT_FILE}"
+        f"nothing says which CT is meant: set vmid or hostname in the configuration file, or in {infra / CT_FILE}"
     )
 
 

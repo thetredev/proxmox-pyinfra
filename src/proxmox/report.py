@@ -102,7 +102,7 @@ class Reporter:
     """What the CLI passes as ``progress`` (it is a ``Progress``): messages for the user.
 
     Everything goes to standard error, so standard output only carries a command's result (a
-    plan, JSON, a version, a binary plan file). QUIET drops progress and script output; warnings
+    plan, JSON, a version, a binary diff file). QUIET drops progress and script output; warnings
     (``logging``) and errors still show.
     """
 

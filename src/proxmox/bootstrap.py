@@ -56,7 +56,7 @@ class InternetCheck:
 def internet_check(block: Mapping[str, Any], *, check: bool | None = None, host: str | None = None) -> InternetCheck:
     """The settings of the ``internet`` block; ``check`` and ``host`` (from the command line) win.
 
-    A stored plan is data that someone may have edited, so the values are checked again here:
+    A diff file is data that someone may have edited, so the values are checked again here:
     the host ends up as an argument of ``ping``.
     """
     body = block.get("internet") or {}
@@ -263,7 +263,7 @@ def _require_internet(
         return
     raise ApplyError(
         f"{label} has no internet access after {internet.timeout:g} seconds: {problem}; the boot "
-        f"scripts did not run (--apply --bootstrap runs them again)"
+        f"scripts did not run (`proxmox ct apply --bootstrap` runs them again)"
     )
 
 

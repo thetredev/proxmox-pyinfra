@@ -420,4 +420,4 @@ def test_an_existing_ct_lists_its_bootstrap_scripts_as_run_only_on_request():
 
     text = render_plan(plan)
 
-    assert "Bootstrap scripts (run as root on the node, only with --apply --bootstrap):\n  (none)" in text
+    assert "Bootstrap scripts (run as root on the node, only with `ct apply --bootstrap`):\n  (none)" in text

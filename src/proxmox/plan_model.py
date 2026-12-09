@@ -9,7 +9,7 @@ from typing import Any, NamedTuple
 
 PLAN_VERSION = 3  # 3: bootstrap scripts are `chroot` and `boot` (2: signed, validated configuration in the plan)
 
-# The kinds are StrEnums: their members are strings, so plan files (MessagePack) and comparisons
+# The kinds are StrEnums: their members are strings, so diff files (MessagePack) and comparisons
 # with plain strings work as before. The ACTION_*/OP_*/CHECK_*/METHOD_* names are the members.
 
 
@@ -128,7 +128,7 @@ class Plan:
     steps: list[Step] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     # The validated configuration (as ``load_ct_config`` returns it) that ``desired`` was made from;
-    # empty for a plan that was made from ``desired`` alone. A stored plan is checked against it.
+    # empty for a plan that was made from ``desired`` alone. A diff file is checked against it.
     config: dict[str, Any] = field(default_factory=dict)
     version: int = PLAN_VERSION
 

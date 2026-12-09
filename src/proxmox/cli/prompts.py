@@ -66,12 +66,16 @@ def offline_confirmer(assume_yes: bool) -> ConfirmOffline:
     return confirm
 
 
-def confirm_destroy(guest: Guest, assume_yes: bool) -> bool:
-    """Like the web UI: the ID of the CT has to be typed (``--yes`` skips that)."""
-    if assume_yes:
+def confirm_destroy(guest: Guest, force: bool) -> bool:
+    """Like the web UI: the ID of the CT has to be typed.
+
+    ``force`` skips that (``--force``, and ``ct destroy --id``, where the ID was typed already);
+    ``--yes`` does not.
+    """
+    if force:
         return True
     if not can_ask():
-        raise PlanError("cannot ask for the ID here; pass --yes to destroy without asking")
+        raise PlanError("cannot ask for the ID here; pass --force to destroy without asking")
     return ask(f"Type the ID of the CT to confirm ({guest.vmid}):") == str(guest.vmid)
 
 

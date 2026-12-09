@@ -52,7 +52,7 @@ _STARTUP_OPTIONS = schema.names(schema.STARTUP)
 _RULE_PARAMS = tuple(key for key in schema.RULE if key not in ("enable", "ipversion"))
 
 
-# --- what a step may contain (a plan file is untrusted data, see apply._validate_steps) ----
+# --- what a step may contain (a diff file is untrusted data, see apply._validate_steps) ----
 
 _NUMBERED = re.compile(r"(?:mp|net|unused)[0-9]+")
 _DISK = re.compile(r"rootfs|mp[0-9]+")

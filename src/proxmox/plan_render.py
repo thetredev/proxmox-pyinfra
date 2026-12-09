@@ -165,7 +165,7 @@ def render_plan(plan: Plan, *, color: bool = False) -> str:
         lines += [_check_line(check, color) for check in plan.checks]
     bootstrap = plan.desired.get("bootstrap")
     if bootstrap is not None:
-        when = "after the CT is created" if plan.action == ACTION_CREATE else "only with --apply --bootstrap"
+        when = "after the CT is created" if plan.action == ACTION_CREATE else "only with `ct apply --bootstrap`"
         lines += ["", f"Bootstrap scripts (run as root on the node, {when}):"]
         lines += bootstrap_lines(bootstrap) or ["  (none)"]
     if plan.warnings:

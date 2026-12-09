@@ -272,10 +272,3 @@ def test_the_id_is_required(capsys):
     with pytest.raises(SystemExit):
         cli.main(["ct", "restart"])
     assert "required: ID" in capsys.readouterr().err
-
-
-def test_a_config_file_named_like_a_command_is_still_a_file(capsys, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "start").write_text('hostname = "app"\nostype = "centos"\n', encoding="utf-8")
-    assert cli.main(["ct", "./start", "--json"]) == 0
-    assert '"hostname": "app"' in capsys.readouterr().out

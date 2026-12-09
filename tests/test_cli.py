@@ -1,7 +1,9 @@
+import argparse
 import json
 import logging
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -16,15 +18,18 @@ from proxmox.config import ConfigError
 from proxmox.pve import LoggedApi
 from samples import MINIMAL_CT
 
+PYPROJECT = Path(__file__).parent.parent / "pyproject.toml"
+CT_COMMANDS = ("validate", "plan", "apply", "configure", "destroy", "start", "shutdown", "stop", "restart")
 
-def test_version_prints_pve_version(pve_env, fake_proxmox_api, capsys):
-    assert cli.main(["version"]) == 0
+
+def test_pve_version_prints_pve_version(pve_env, fake_proxmox_api, capsys):
+    assert cli.main(["pve", "version"]) == 0
 
     captured = capsys.readouterr().out
     assert captured == "8.2.4\n"
 
 
-def test_version_reads_credentials_from_dotenv(isolated_cwd, fake_proxmox_api, monkeypatch, capsys):
+def test_pve_version_reads_credentials_from_dotenv(isolated_cwd, fake_proxmox_api, monkeypatch, capsys):
     for name in ("PROXMOX_HOST", "PROXMOX_USER", "PROXMOX_TOKEN_NAME", "PROXMOX_TOKEN_VALUE"):
         monkeypatch.delenv(name, raising=False)
     (isolated_cwd / ".env").write_text(
@@ -34,15 +39,15 @@ def test_version_reads_credentials_from_dotenv(isolated_cwd, fake_proxmox_api, m
         "PROXMOX_TOKEN_VALUE=from-dotenv\n"
     )
 
-    assert cli.main(["version"]) == 0
+    assert cli.main(["pve", "version"]) == 0
 
     captured = capsys.readouterr().out
     assert captured == "8.2.4\n"
     assert fake_proxmox_api.instances[0].kwargs["token_value"] == "from-dotenv"
 
 
-def test_version_uses_env_credentials(pve_env, fake_proxmox_api):
-    cli.main(["version"])
+def test_pve_version_uses_env_credentials(pve_env, fake_proxmox_api):
+    cli.main(["pve", "version"])
 
     client = fake_proxmox_api.instances[0]
     assert client.host == "pve.example.invalid"
@@ -52,44 +57,44 @@ def test_version_uses_env_credentials(pve_env, fake_proxmox_api):
     assert client.kwargs["verify_ssl"] is True
 
 
-def test_version_honours_verify_ssl_env(pve_env, fake_proxmox_api, monkeypatch):
+def test_pve_version_honours_verify_ssl_env(pve_env, fake_proxmox_api, monkeypatch):
     monkeypatch.setenv("PROXMOX_VERIFY_SSL", "false")
 
-    cli.main(["version"])
+    cli.main(["pve", "version"])
 
     assert fake_proxmox_api.instances[0].kwargs["verify_ssl"] is False
 
 
-def test_version_fails_without_configuration(monkeypatch, capsys):
+def test_pve_version_fails_without_configuration(monkeypatch, capsys):
     for name in ("PROXMOX_HOST", "PROXMOX_USER", "PROXMOX_TOKEN_NAME", "PROXMOX_TOKEN_VALUE"):
         monkeypatch.delenv(name, raising=False)
 
-    assert cli.main(["version"]) == 1
+    assert cli.main(["pve", "version"]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "missing required environment variables" in captured.err
 
 
-def test_version_reports_api_error(pve_env, fake_proxmox_api, capsys):
+def test_pve_version_reports_api_error(pve_env, fake_proxmox_api, capsys):
     fake_proxmox_api.error = ResourceException(401, "Unauthorized", "no valid token")
 
-    assert cli.main(["version"]) == 1
+    assert cli.main(["pve", "version"]) == 1
 
     assert "error: 401 Unauthorized" in capsys.readouterr().err
 
 
-def test_version_reports_connection_error(pve_env, fake_proxmox_api, capsys):
+def test_pve_version_reports_connection_error(pve_env, fake_proxmox_api, capsys):
     fake_proxmox_api.error = requests.ConnectionError("host unreachable")
 
-    assert cli.main(["version"]) == 1
+    assert cli.main(["pve", "version"]) == 1
 
     assert "host unreachable" in capsys.readouterr().err
 
 
 def test_ct_prints_parsed_config_as_json(isolated_cwd, capsys, caplog, pve_env, fake_proxmox_api):
     (isolated_cwd / "app.hcl").write_text(MINIMAL_CT)
-    exit_code = cli.main(["ct", "app.hcl", "--json"])
+    exit_code = cli.main(["ct", "validate", "app.hcl", "--json"])
 
     captured = capsys.readouterr()
     out = captured.out
@@ -117,7 +122,7 @@ def test_ct_prints_parsed_config_as_json(isolated_cwd, capsys, caplog, pve_env, 
 
 
 def test_ct_reports_missing_file(isolated_cwd, capsys):
-    assert cli.main(["ct", "missing.hcl"]) == 1
+    assert cli.main(["ct", "plan", "missing.hcl"]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -127,7 +132,7 @@ def test_ct_reports_missing_file(isolated_cwd, capsys):
 def test_ct_reports_invalid_dns_block(isolated_cwd, capsys):
     (isolated_cwd / "app.hcl").write_text(MINIMAL_CT + 'dns {\n  servers = ["not-an-ip"]\n}\n')
 
-    assert cli.main(["ct", "app.hcl"]) == 1
+    assert cli.main(["ct", "plan", "app.hcl"]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -137,19 +142,20 @@ def test_ct_reports_invalid_dns_block(isolated_cwd, capsys):
 def test_ct_reports_invalid_options(isolated_cwd, capsys):
     (isolated_cwd / "app.hcl").write_text('hostname = "-app"\n')
 
-    assert cli.main(["ct", "app.hcl"]) == 1
+    assert cli.main(["ct", "plan", "app.hcl"]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "hostname" in captured.err
 
 
-def test_ct_requires_config_file(capsys):
-    assert cli.main(["ct"]) == 1
+@pytest.mark.parametrize("command", [["ct"], ["pve"], ["ct", "plan"], ["ct", "validate"], ["ct", "apply"]])
+def test_commands_need_their_arguments(command, capsys):
+    with pytest.raises(SystemExit) as raised:
+        cli.main(command)
 
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "give a configuration file to plan, or --apply <plan file>" in captured.err
+    assert raised.value.code == 2
+    assert "required" in capsys.readouterr().err
 
 
 def test_main_requires_a_command():
@@ -216,7 +222,7 @@ def test_a_log_file_records_everything(pve_env, fake_proxmox_api, tmp_path, monk
 
 
 def test_a_log_file_that_cannot_be_written(tmp_path, capsys):
-    assert cli.main(["--log-file", str(tmp_path / "missing" / "x.log"), "version"]) == 1
+    assert cli.main(["--log-file", str(tmp_path / "missing" / "x.log"), "pve", "version"]) == 1
     assert "error: cannot write the log file" in capsys.readouterr().err
 
 
@@ -228,39 +234,45 @@ def raising(error):
 
 
 def test_ctrl_c_exits_with_130(monkeypatch, capsys):
-    monkeypatch.setattr(commands, "print_version", raising(KeyboardInterrupt()))
-    assert cli.main(["version"]) == 130
+    monkeypatch.setattr(commands, "print_pve_version", raising(KeyboardInterrupt()))
+    assert cli.main(["pve", "version"]) == 130
     assert capsys.readouterr().err == "error: interrupted\n"
 
 
 def test_an_interrupted_apply_says_how_far_it_got_and_exits_with_130(monkeypatch, capsys):
-    monkeypatch.setattr(commands, "print_version", raising(ApplyInterrupted("interrupted during step 2/3 (x)")))
-    assert cli.main(["version"]) == 130
+    monkeypatch.setattr(commands, "print_pve_version", raising(ApplyInterrupted("interrupted during step 2/3 (x)")))
+    assert cli.main(["pve", "version"]) == 130
     assert "error: interrupted during step 2/3 (x)" in capsys.readouterr().err
 
 
 def test_an_unexpected_error_is_an_internal_error_with_exit_status_2(monkeypatch, capsys):
-    monkeypatch.setattr(commands, "print_version", raising(KeyError("vmid")))
-    assert cli.main(["version"]) == 2
+    monkeypatch.setattr(commands, "print_pve_version", raising(KeyError("vmid")))
+    assert cli.main(["pve", "version"]) == 2
     assert capsys.readouterr().err == "internal error: KeyError: 'vmid' (run with --debug for details)\n"
 
 
 def test_debug_shows_the_traceback_of_an_unexpected_error(monkeypatch):
-    monkeypatch.setattr(commands, "print_version", raising(KeyError("vmid")))
+    monkeypatch.setattr(commands, "print_pve_version", raising(KeyError("vmid")))
     with pytest.raises(KeyError):
-        cli.main(["--debug", "version"])
+        cli.main(["--debug", "pve", "version"])
 
 
 def test_an_error_message_cannot_drive_the_terminal(monkeypatch, capsys):
-    monkeypatch.setattr(commands, "print_version", raising(ConfigError("bad \x1b]0;title\x07")))
-    assert cli.main(["version"]) == 1
+    monkeypatch.setattr(commands, "print_pve_version", raising(ConfigError("bad \x1b]0;title\x07")))
+    assert cli.main(["pve", "version"]) == 1
     assert capsys.readouterr().err == "error: bad \\x1b]0;title\\x07\n"
 
 
 def test_every_parser_documents_the_global_options():
-    for build in (parser.build_parser, parser.build_destroy_parser, parser.build_configure_parser):
-        assert "--log-file" in build().format_help()
-    assert "--verbose" in parser.build_power_parser("start").format_help()
+    main_parser = parser.build_parser()
+    assert "--log-file" in main_parser.format_help()
+    for command in (["version"], ["pve", "version"], ["ct", "start"], *(["ct", name] for name in CT_COMMANDS)):
+        subparsers = main_parser
+        for word in command:
+            action = next(a for a in subparsers._actions if isinstance(a, argparse._SubParsersAction))
+            subparsers = action.choices[word]
+        help_text = subparsers.format_help()
+        assert "--log-file" in help_text and "--force" in help_text and "--yes" in help_text, command
 
 
 # --- start-up: offline commands do not load the network libraries ---------------------------
@@ -283,8 +295,8 @@ def test_importing_the_cli_loads_no_network_library():
 def test_json_and_help_load_no_network_library(tmp_path):
     config = tmp_path / "ct.hcl"
     config.write_text('hostname = "x"\n')
-    run_json = f"from proxmox.cli import main\nmain(['ct', {str(config)!r}, '--json'])"
-    run_help = "from proxmox.cli import main\ntry:\n    main(['ct', '--help'])\nexcept SystemExit:\n    pass"
+    run_json = f"from proxmox.cli import main\nmain(['ct', 'validate', {str(config)!r}, '--json'])"
+    run_help = "from proxmox.cli import main\ntry:\n    main(['ct', 'plan', '--help'])\nexcept SystemExit:\n    pass"
 
     assert loaded_after(run_json) == []
     assert loaded_after(run_help) == []
@@ -292,3 +304,84 @@ def test_json_and_help_load_no_network_library(tmp_path):
 
 def test_the_network_libraries_load_when_a_command_needs_them():
     assert loaded_after("from proxmox import ssh_session, tasks\ntasks.api_errors()") == list(HEAVY[:3])
+
+
+def test_version_prints_the_version_of_the_tool(capsys):
+    assert cli.main(["version"]) == 0
+
+    assert capsys.readouterr().out == f"{commands.tool_version()}\n"
+    assert commands.tool_version() == tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "force", "yes"),
+    [
+        (["-f"], True, False),
+        (["--force"], True, False),
+        (["-y"], False, True),
+        (["--yes"], False, True),
+        (["-f", "-y"], True, True),
+        (["-y", "-f"], True, True),
+        (["-fy"], True, True),
+        (["-yf"], True, True),
+        (["--force", "--yes"], True, True),
+        ([], False, False),
+    ],
+)
+def test_force_and_yes_are_global_options(arguments, force, yes):
+    options, rest = parser.split_global_options([*arguments, "ct", "plan", "x.hcl"])
+
+    assert (options.force, options.yes) == (force, yes)
+    assert rest == ["ct", "plan", "x.hcl"]
+
+
+def test_force_and_yes_work_after_the_command_and_combine_with_verbosity():
+    options, rest = parser.split_global_options(["ct", "plan", "x.hcl", "-fv"])
+
+    assert (options.force, options.yes, options.verbosity) == (True, False, report.VERBOSE)
+    assert rest == ["ct", "plan", "x.hcl"]
+
+
+def test_the_short_options_of_a_command_are_not_global():
+    _, rest = parser.split_global_options(["ct", "apply", "plan.bin", "-bI", "-i", "infra", "-N", "-p", "x"])
+
+    assert rest == ["ct", "apply", "plan.bin", "-bI", "-i", "infra", "-N", "-p", "x"]
+
+
+def test_every_help_is_listed_as_h_and_help():
+    main_parser = parser.build_parser()
+    pending = [main_parser]
+    while pending:
+        current = pending.pop()
+        help_text = current.format_help()
+        group = help_text.split("options of every command:")[1]  # the group is always there, and holds -h
+        assert help_text.count("options of every command:") == 1, current.prog  # added once, in one place
+        assert group.lstrip().startswith("-h, --help"), current.prog
+        assert "-f, --force" in group and "-y, --yes" in group, current.prog
+        for action in current._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                pending += action.choices.values()
+
+
+def test_ping_always_defaults_to_the_same_host_and_a_given_one_is_remembered():
+    default = parser.parse_arguments(["ct", "apply", "plan.bin"])
+    given = parser.parse_arguments(["ct", "apply", "plan.bin", "-p", "example.org"])
+    configure = parser.parse_arguments(["ct", "configure", "a.hcl", "-i", "dir"])
+
+    assert default.ping == configure.ping == "google.com"
+    assert (default.ping_given, given.ping_given, given.ping) == (False, True, "example.org")
+
+
+def test_force_is_described_without_naming_a_command():
+    help_text = parser.build_parser().format_help()
+
+    assert "never ask for confirmation, whatever the command" in " ".join(help_text.split())
+
+
+def test_the_options_of_every_command_are_the_same_text_everywhere():
+    groups = set()
+    for current in parser._all_parsers(parser.build_parser()):
+        help_text = " ".join(current.format_help().split("options of every command:")[1].split())
+        groups.add(help_text)
+
+    assert len(groups) == 1

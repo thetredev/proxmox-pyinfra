@@ -10,6 +10,7 @@ from typing import cast
 import pytest
 from proxmoxer import ResourceException
 
+from cli_helpers import plan_and_apply
 from fake_pve import ALMA_CONF, FakeApi, FakeShell, alma_responses, alma_shell, forbidden
 from plan_samples import drifted_responses, new_ct_responses
 from proxmox import cli, report, workflow
@@ -58,7 +59,7 @@ def interactive(monkeypatch, answer: str, questions: list[str] | None = None) ->
 def test_plan_prints_the_diff_and_changes_nothing(pve, capsys):
     api = pve(drifted_responses())
 
-    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes"]) == 0
 
     out = capsys.readouterr().out
     assert "will be updated in place" in out
@@ -70,7 +71,7 @@ def test_plan_prints_the_diff_and_changes_nothing(pve, capsys):
 def test_plan_of_a_matching_ct_exits_zero(pve, capsys):
     pve(alma_responses())
 
-    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes"]) == 0
 
     assert "Plan: no changes needed." in capsys.readouterr().out
 
@@ -78,7 +79,7 @@ def test_plan_of_a_matching_ct_exits_zero(pve, capsys):
 def test_plan_of_a_new_ct(pve, capsys):
     pve(new_ct_responses())
 
-    assert cli.main(["ct", CONFIG]) == 0
+    assert cli.main(["ct", "plan", CONFIG]) == 0
 
     out = capsys.readouterr().out
     assert 'CT "alma" does not exist yet' in out
@@ -90,7 +91,7 @@ def test_plan_with_a_failed_check_exits_with_an_error_status(pve, capsys):
     responses["nodes/pve/storage/local/content"] = []
     pve(responses)
 
-    assert cli.main(["ct", CONFIG]) == 1
+    assert cli.main(["ct", "plan", CONFIG]) == 1
 
     out = capsys.readouterr().out
     assert "[FAILED] ostemplate:" in out
@@ -102,7 +103,7 @@ def test_plan_reports_api_errors(pve, capsys):
     responses["cluster/resources"] = forbidden("resources")
     pve(responses)
 
-    assert cli.main(["ct", CONFIG]) == 1
+    assert cli.main(["ct", "plan", CONFIG]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -113,7 +114,7 @@ def test_plan_needs_the_pve_credentials(monkeypatch, capsys):
     for name in ("PROXMOX_HOST", "PROXMOX_USER", "PROXMOX_TOKEN_NAME", "PROXMOX_TOKEN_VALUE"):
         monkeypatch.delenv(name, raising=False)
 
-    assert cli.main(["ct", CONFIG]) == 1
+    assert cli.main(["ct", "plan", CONFIG]) == 1
 
     assert "missing required environment variables" in capsys.readouterr().err
 
@@ -121,7 +122,7 @@ def test_plan_needs_the_pve_credentials(monkeypatch, capsys):
 def test_the_json_flag_does_not_talk_to_the_node(pve, capsys):
     api = pve(alma_responses())
 
-    assert cli.main(["ct", CONFIG, "--json"]) == 0
+    assert cli.main(["ct", "validate", CONFIG, "--json"]) == 0
 
     assert json.loads(capsys.readouterr().out)["hostname"] == "alma"
     assert api.requests == []
@@ -132,24 +133,36 @@ def test_json_hides_the_password_unless_asked_to_show_it(pve, tmp_path, capsys):
     config = tmp_path / "pw.hcl"
     config.write_text(Path(CONFIG).read_text(encoding="utf-8") + 'password = "hunter22"\n', encoding="utf-8")
 
-    assert cli.main(["ct", str(config), "--json"]) == 0
+    assert cli.main(["ct", "validate", str(config), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["password"] == "(sensitive)"
 
-    assert cli.main(["ct", str(config), "--json", "--show-sensitive"]) == 0
+    assert cli.main(["ct", "validate", str(config), "--json", "--show-sensitive"]) == 0
     assert json.loads(capsys.readouterr().out)["password"] == "hunter22"
 
 
+def test_show_sensitive_belongs_to_json(capsys):
+    assert cli.main(["ct", "validate", CONFIG, "--show-sensitive"]) == 1
+    assert "--show-sensitive only works together with --json" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
-    ("arguments", "message"),
+    "arguments",
     [
-        (["--show-sensitive"], "--show-sensitive only works together with --json"),
-        (["--trust-plan"], "--trust-plan only works together with --apply <plan file>"),
+        ["ct", "plan", CONFIG, "--trust-plan"],
+        ["ct", "plan", CONFIG, "--boot"],
+        ["ct", "apply", "plan.bin", "--destroy-removed-disks"],
+        ["ct", "validate", CONFIG, "--destroy-removed-disks"],
+        ["ct", "apply", "plan.bin", "-I", "-N"],
+        ["ct", "apply", "plan.bin", "--bootstrap-internet", "--no-bootstrap-internet"],
+        ["ct", "plan", CONFIG, "--configure", "."],
     ],
 )
-def test_flags_that_belong_to_other_flags(pve, capsys, arguments, message):
-    pve(alma_responses())
-    assert cli.main(["ct", CONFIG, *arguments]) == 1
-    assert message in capsys.readouterr().err
+def test_options_of_other_commands_are_refused(capsys, arguments):
+    with pytest.raises(SystemExit) as exited:
+        cli.main(arguments)
+
+    assert exited.value.code == 2
+    assert capsys.readouterr().err
 
 
 # --- which CT is meant -----------------------------------------------------------------
@@ -160,7 +173,7 @@ def test_the_user_is_asked_whether_the_existing_ct_is_meant(pve, monkeypatch, ca
     questions: list[str] = []
     interactive(monkeypatch, "y", questions)
 
-    assert cli.main(["ct", CONFIG]) == 0
+    assert cli.main(["ct", "plan", CONFIG]) == 0
 
     captured = capsys.readouterr()
     assert len(questions) == 1  # asked on standard error; the plan alone is on standard output
@@ -173,7 +186,7 @@ def test_declining_stops_the_plan(pve, monkeypatch, capsys, answer):
     pve(alma_responses())
     interactive(monkeypatch, answer)
 
-    assert cli.main(["ct", CONFIG]) == 1
+    assert cli.main(["ct", "plan", CONFIG]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -183,7 +196,7 @@ def test_declining_stops_the_plan(pve, monkeypatch, capsys, answer):
 def test_yes_confirms_without_asking(pve, capsys):
     pve(alma_responses())
 
-    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes"]) == 0
 
     assert "Is this the CT you mean? yes (--yes)" in capsys.readouterr().err
 
@@ -191,7 +204,7 @@ def test_yes_confirms_without_asking(pve, capsys):
 def test_without_a_terminal_the_user_must_pass_yes(pve, capsys):
     pve(alma_responses())
 
-    assert cli.main(["ct", CONFIG]) == 1
+    assert cli.main(["ct", "plan", CONFIG]) == 1
 
     err = capsys.readouterr().err
     assert "Cannot ask here; pass --yes to confirm, or set vmid in the configuration" in err
@@ -201,7 +214,7 @@ def test_a_new_ct_asks_nothing(pve, monkeypatch, capsys):
     pve(new_ct_responses())
     interactive(monkeypatch, "n")
 
-    assert cli.main(["ct", CONFIG]) == 0
+    assert cli.main(["ct", "plan", CONFIG]) == 0
 
 
 # --- --store ---------------------------------------------------------------------------
@@ -211,7 +224,7 @@ def test_store_saves_the_plan_instead_of_printing_the_diff(pve, tmp_path, capsys
     pve(drifted_responses())
     path = tmp_path / "plan.bin"
 
-    assert cli.main(["ct", CONFIG, "--yes", "--store", str(path)]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes", "--output", str(path)]) == 0
 
     out = capsys.readouterr().err
     assert "Changes:" not in out and "~ memory" not in out
@@ -231,7 +244,7 @@ def test_store_of_a_matching_ct_stores_an_empty_plan(pve, tmp_path, capsys):
     pve(alma_responses())
     path = tmp_path / "plan.bin"
 
-    assert cli.main(["ct", CONFIG, "--yes", "--store", str(path)]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes", "--output", str(path)]) == 0
 
     plan = read_plan(path, load_key())
     assert plan.action == ACTION_NONE and plan.steps == []
@@ -241,7 +254,7 @@ def test_store_of_a_matching_ct_stores_an_empty_plan(pve, tmp_path, capsys):
 def test_store_contains_everything_needed_to_apply_later(pve, tmp_path):
     pve(drifted_responses())
     path = tmp_path / "plan.bin"
-    cli.main(["ct", CONFIG, "--yes", "--store", str(path)])
+    cli.main(["ct", "plan", CONFIG, "--yes", "--output", str(path)])
 
     plan = read_plan(path, load_key())
 
@@ -257,7 +270,7 @@ def test_a_plan_that_cannot_be_applied_is_not_stored(pve, tmp_path, capsys):
     pve(responses)
     path = tmp_path / "plan.bin"
 
-    assert cli.main(["ct", CONFIG, "--store", str(path)]) == 1
+    assert cli.main(["ct", "plan", CONFIG, "--output", str(path)]) == 1
 
     captured = capsys.readouterr()
     assert "[FAILED] ostemplate:" in captured.err  # the diff is shown so the problem is visible
@@ -268,9 +281,9 @@ def test_a_plan_that_cannot_be_applied_is_not_stored(pve, tmp_path, capsys):
 def test_store_reports_an_unwritable_location(pve, tmp_path, capsys):
     pve(alma_responses())
 
-    assert cli.main(["ct", CONFIG, "--yes", "--store", str(tmp_path / "missing" / "plan.bin")]) == 1
+    assert cli.main(["ct", "plan", CONFIG, "--yes", "--output", str(tmp_path / "missing" / "plan.bin")]) == 1
 
-    assert "cannot write plan file" in capsys.readouterr().err
+    assert "cannot write diff file" in capsys.readouterr().err
 
 
 # --- --apply and --force ---------------------------------------------------------------
@@ -279,7 +292,7 @@ def test_store_reports_an_unwritable_location(pve, tmp_path, capsys):
 def stored_plan(pve, tmp_path):
     pve(drifted_responses())
     path = tmp_path / "plan.bin"
-    cli.main(["ct", CONFIG, "--yes", "--store", str(path)])
+    cli.main(["ct", "plan", CONFIG, "--yes", "--output", str(path)])
     return path
 
 
@@ -294,7 +307,7 @@ def test_apply_runs_the_stored_plan(pve, tmp_path, capsys):
     api = pve(responses, **converging(responses, alma_responses))
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 0
+    assert cli.main(["ct", "apply", str(path)]) == 0
 
     out = capsys.readouterr().err
     assert "Applying 6 step(s) to CT 100 on node pve:" in out
@@ -311,11 +324,11 @@ def test_a_plan_from_another_machine_needs_its_key_or_trust(pve, tmp_path, capsy
     api = pve(responses, **converging(responses, alma_responses))
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 1
+    assert cli.main(["ct", "apply", str(path)]) == 1
     assert "this machine has no plan key" in capsys.readouterr().err
     assert api.writes == []
 
-    assert cli.main(["ct", "--apply", str(path), "--trust-plan"]) == 0
+    assert cli.main(["ct", "apply", str(path), "--trust-plan"]) == 0
     assert api.writes
 
 
@@ -328,7 +341,7 @@ def test_a_plan_from_standard_input_is_verified_too(pve, tmp_path, capsys, monke
     monkeypatch.setattr("sys.stdin", SimpleNamespace(buffer=io.BytesIO(bytes(data))))
     api = pve(drifted_responses())
 
-    assert cli.main(["ct", "--apply", "-"]) == 1
+    assert cli.main(["ct", "apply", "-"]) == 1
     assert "not signed with this machine's plan key" in capsys.readouterr().err
     assert api.writes == []
 
@@ -340,7 +353,7 @@ def test_apply_shows_the_plan_in_color_on_a_terminal(pve, tmp_path, monkeypatch,
     monkeypatch.setattr(report, "use_color", lambda stream: True)
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 0
+    assert cli.main(["ct", "apply", str(path)]) == 0
 
     out = capsys.readouterr().err
     assert "\033[33m~ memory.dedicated: 256 -> 512\033[0m" in out
@@ -352,7 +365,7 @@ def test_apply_plans_again_and_reports_what_still_differs(pve, tmp_path, capsys)
     api = pve(drifted_responses())  # the node does not change when written to
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 1
+    assert cli.main(["ct", "apply", str(path)]) == 1
 
     out = capsys.readouterr().err
     assert "Applied 6 step(s), but CT 100 still differs:" in out
@@ -377,7 +390,7 @@ def test_apply_applies_what_the_second_plan_finds(pve, tmp_path, capsys):
     pve(responses, on_write=after_write)
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 0
+    assert cli.main(["ct", "apply", str(path)]) == 0
 
     out = capsys.readouterr().err
     assert "Applied 6 step(s), but CT 100 still differs:" in out
@@ -393,7 +406,7 @@ def test_the_second_plan_may_find_nothing_left(pve, tmp_path, capsys, monkeypatc
     pve(responses, **converging(responses, alma_responses))
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 0
+    assert cli.main(["ct", "apply", str(path)]) == 0
 
     out = capsys.readouterr().err
     assert "Applied 6 step(s). CT 100 now matches the configuration." in out
@@ -405,11 +418,11 @@ def test_the_second_plan_needs_the_unchanged_configuration_file(pve, tmp_path, c
     config.write_text(Path(CONFIG).read_text(encoding="utf-8"), encoding="utf-8")
     pve(drifted_responses())
     plan_path = tmp_path / "plan.bin"
-    cli.main(["ct", str(config), "--yes", "--store", str(plan_path)])
+    cli.main(["ct", "plan", str(config), "--yes", "--output", str(plan_path)])
     config.write_text(config.read_text(encoding="utf-8") + "\ntty = 3\n", encoding="utf-8")
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(plan_path)]) == 1
+    assert cli.main(["ct", "apply", str(plan_path)]) == 1
 
     captured = capsys.readouterr()
     assert "Applied 6 step(s), but CT 100 still differs:" in captured.err
@@ -418,7 +431,7 @@ def test_the_second_plan_needs_the_unchanged_configuration_file(pve, tmp_path, c
     config.unlink()
     pve(drifted_responses())
 
-    assert cli.main(["ct", "--apply", str(plan_path)]) == 1
+    assert cli.main(["ct", "apply", str(plan_path)]) == 1
     assert "Not planning again" in capsys.readouterr().err
 
 
@@ -432,7 +445,7 @@ def test_a_second_plan_that_cannot_be_applied_is_not_applied(pve, tmp_path, caps
     api = pve(responses, on_write=after_write)
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 1
+    assert cli.main(["ct", "apply", str(path)]) == 1
 
     captured = capsys.readouterr()
     assert "[FAILED] network[net1].bridge" in captured.err
@@ -447,7 +460,7 @@ def test_apply_refuses_when_the_node_changed(pve, tmp_path, capsys):
     api = pve(responses)
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 1
+    assert cli.main(["ct", "apply", str(path)]) == 1
 
     captured = capsys.readouterr()
     assert captured.out == ""
@@ -463,10 +476,10 @@ def test_apply_force_overwrites(pve, tmp_path, capsys):
     api = pve(responses, **converging(responses, alma_responses))
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path), "--force", "--yes"]) == 0
+    assert cli.main(["ct", "apply", str(path), "--replan", "--yes"]) == 0
 
     out = capsys.readouterr().err
-    assert "The node changed since the plan was made (--force):" in out
+    assert "The node changed since the plan was made (--replan):" in out
     assert "Applied" in out and "now matches the configuration" in out
     assert api.writes[0][2]["memory"] == 512
 
@@ -474,10 +487,10 @@ def test_apply_force_overwrites(pve, tmp_path, capsys):
 def test_apply_of_a_plan_without_changes(pve, tmp_path, capsys):
     pve(alma_responses())
     path = tmp_path / "plan.bin"
-    cli.main(["ct", CONFIG, "--yes", "--store", str(path)])
+    cli.main(["ct", "plan", CONFIG, "--yes", "--output", str(path)])
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 0
+    assert cli.main(["ct", "apply", str(path)]) == 0
 
     assert capsys.readouterr().err.startswith("Nothing to apply: the plan has no steps.\n")
 
@@ -489,7 +502,7 @@ def test_apply_reports_a_failing_step(pve, tmp_path, capsys):
     pve(responses)
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 1
+    assert cli.main(["ct", "apply", str(path)]) == 1
 
     err = capsys.readouterr().err
     assert "step 1/6 (update the configuration) failed" in err
@@ -502,7 +515,7 @@ def test_apply_needs_the_pve_credentials(pve, tmp_path, monkeypatch, capsys):
         monkeypatch.delenv(name, raising=False)
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 1
+    assert cli.main(["ct", "apply", str(path)]) == 1
 
     assert "missing required environment variables" in capsys.readouterr().err
 
@@ -520,8 +533,8 @@ def test_the_root_password_never_reaches_the_output(pve, tmp_path, capsys):
     api = pve(responses, on_write=lambda *_: responses.update(alma_responses(vmid=101)))
     plan_path = tmp_path / "plan.bin"
 
-    assert cli.main(["ct", str(config), "--store", str(plan_path)]) == 0
-    assert cli.main(["ct", "--apply", str(plan_path)]) == 0
+    assert cli.main(["ct", "plan", str(config), "--output", str(plan_path)]) == 0
+    assert cli.main(["ct", "apply", str(plan_path)]) == 0
 
     captured = capsys.readouterr()
     assert "hunter22" not in captured.err + captured.err
@@ -530,38 +543,18 @@ def test_the_root_password_never_reaches_the_output(pve, tmp_path, capsys):
 
 
 def test_apply_rejects_a_missing_or_foreign_plan_file(tmp_path, capsys):
-    assert cli.main(["ct", "--apply", str(tmp_path / "missing.bin")]) == 1
-    assert "cannot read plan file" in capsys.readouterr().err
+    assert cli.main(["ct", "apply", str(tmp_path / "missing.bin")]) == 1
+    assert "cannot read diff file" in capsys.readouterr().err
 
     (tmp_path / "other").write_text("not a plan")
-    assert cli.main(["ct", "--apply", str(tmp_path / "other")]) == 1
-    assert "not a plan file" in capsys.readouterr().err
-
-
-def test_apply_takes_a_plan_not_a_configuration(tmp_path, capsys):
-    assert cli.main(["ct", CONFIG, "--apply", str(tmp_path / "plan.bin")]) == 1
-
-    assert "--apply takes a plan file, not a configuration file" in capsys.readouterr().err
-
-
-def test_apply_cannot_be_combined_with_store(tmp_path, capsys):
-    argv = ["ct", "--apply", str(tmp_path / "a.bin"), "--store", str(tmp_path / "b.bin")]
-
-    assert cli.main(argv) == 1
-
-    assert "--store cannot be combined with --apply" in capsys.readouterr().err
-
-
-def test_force_only_makes_sense_with_apply(capsys):
-    assert cli.main(["ct", CONFIG, "--force"]) == 1
-
-    assert "--force only works together with --apply" in capsys.readouterr().err
+    assert cli.main(["ct", "apply", str(tmp_path / "other")]) == 1
+    assert "not a diff file" in capsys.readouterr().err
 
 
 def test_plan_prints_no_color_into_a_pipe(pve, capsys):
     pve(drifted_responses())
 
-    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes"]) == 0
 
     out = capsys.readouterr().out
     assert "requires reboot" in out
@@ -596,7 +589,7 @@ def test_plan_colors_the_reboot_note_when_color_is_on(pve, monkeypatch, capsys):
     pve(drifted_responses())
     monkeypatch.setattr(commands, "use_color", lambda stream: True)
 
-    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes"]) == 0
 
     assert "\033[38;5;208m[requires reboot]\033[0m" in capsys.readouterr().out
 
@@ -609,7 +602,7 @@ DRIFTED_CONF = ALMA_CONF.replace("c 10:200 rwm", "c 226:128 rw")
 def test_plan_shows_a_raw_option_change_and_that_it_needs_a_reboot(pve, capsys):
     pve(alma_responses(), shell=FakeShell({("pve", 100): DRIFTED_CONF}))
 
-    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes"]) == 0
 
     out = capsys.readouterr().out
     assert '  ~ lxc.cgroup2.devices_allow: ["c 226:128 rw"] -> ["c 10:200 rwm"]\n    [requires reboot]' in out
@@ -620,7 +613,7 @@ def test_plan_without_an_ssh_login_leaves_raw_options_out(pve, monkeypatch, caps
     pve(alma_responses())
     monkeypatch.setattr(commands, "create_shell", lambda config: None)
 
-    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes"]) == 0
 
     out = capsys.readouterr().out
     assert "[unchecked] lxc: not compared" in out and "Plan: no changes needed." in out
@@ -630,7 +623,7 @@ def test_a_new_ct_with_raw_options_needs_the_ssh_login(pve, monkeypatch, capsys)
     pve(new_ct_responses())
     monkeypatch.setattr(commands, "create_shell", lambda config: None)
 
-    assert cli.main(["ct", CONFIG]) == 1
+    assert cli.main(["ct", "plan", CONFIG]) == 1
 
     assert "set PROXMOX_SSH_PUBKEY" in capsys.readouterr().err
 
@@ -638,7 +631,7 @@ def test_a_new_ct_with_raw_options_needs_the_ssh_login(pve, monkeypatch, capsys)
 def test_plan_reports_ssh_errors(pve, capsys):
     pve(alma_responses(), shell=FakeShell({}, error=ShellError("SSH to root@pve:22 failed: refused")))
 
-    assert cli.main(["ct", CONFIG, "--yes"]) == 1
+    assert cli.main(["ct", "plan", CONFIG, "--yes"]) == 1
 
     assert "error: SSH to root@pve:22 failed: refused" in capsys.readouterr().err
 
@@ -651,7 +644,7 @@ def test_the_ssh_login_comes_from_the_environment(pve_env, monkeypatch, tmp_path
     monkeypatch.setattr(commands, "create_client", lambda config: FakeApi(alma_responses()))
     monkeypatch.setattr(commands, "create_shell", lambda config: seen.append(config) or alma_shell())
 
-    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes"]) == 0
 
     assert [config.host for config in seen] == ["pve.example.invalid"]
 
@@ -660,10 +653,10 @@ def test_apply_writes_raw_options_over_ssh(pve, tmp_path, capsys):
     shell = FakeShell({("pve", 100): DRIFTED_CONF})
     pve(alma_responses(), shell=shell)
     path = tmp_path / "plan.bin"
-    assert cli.main(["ct", CONFIG, "--yes", "--store", str(path)]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes", "--output", str(path)]) == 0
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 0
+    assert cli.main(["ct", "apply", str(path)]) == 0
 
     out = capsys.readouterr().err
     assert "[1/1] set raw LXC options (lxc.cgroup2.devices.allow)" in out
@@ -675,11 +668,11 @@ def test_apply_reports_ssh_errors(pve, tmp_path, capsys):
     shell = FakeShell({("pve", 100): DRIFTED_CONF})
     pve(alma_responses(), shell=shell)
     path = tmp_path / "plan.bin"
-    cli.main(["ct", CONFIG, "--yes", "--store", str(path)])
+    cli.main(["ct", "plan", CONFIG, "--yes", "--output", str(path)])
     shell.error = ShellError("SSH to root@pve:22 failed: refused")
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 1
+    assert cli.main(["ct", "apply", str(path)]) == 1
 
     assert "error: SSH to root@pve:22 failed: refused" in capsys.readouterr().err
 
@@ -692,7 +685,7 @@ def test_a_second_plan_with_nothing_to_do_is_a_success(pve, tmp_path, capsys, mo
     monkeypatch.setattr(workflow, "apply_plan", _apply_with_leftovers(workflow.apply_plan))
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", str(path)]) == 0
+    assert cli.main(["ct", "apply", str(path)]) == 0
 
     assert "Nothing to apply" in capsys.readouterr().err
 
@@ -715,27 +708,26 @@ def _apply_with_leftovers(real):
 _FAKE_LEFTOVER = [Change("memory.dedicated", "change", 256, 512)]
 
 
-# --- applying on the fly (no plan file) ------------------------------------------------
+# --- applying on the fly (no diff file) ------------------------------------------------
 
 
-def test_apply_without_a_plan_file_plans_and_applies_in_one_go(pve, tmp_path, capsys):
+def test_a_plan_is_applied_from_the_file_it_was_stored_in(pve, tmp_path, capsys):
     responses = drifted_responses()
     api = pve(responses, **converging(responses, alma_responses))
 
-    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+    assert plan_and_apply(CONFIG) == 0
 
     out = capsys.readouterr().err
     assert "Applying 6 step(s) to CT 100 on node pve:" in out
     assert "Applied 6 step(s). CT 100 now matches the configuration." in out
     assert [method for method, _, _ in api.writes] == ["PUT"] * 4 + ["POST"] * 2
-    assert list(tmp_path.iterdir()) == []  # nothing was written to disk
 
 
 def test_apply_on_the_fly_writes_raw_options_over_ssh(pve, capsys):
     shell = FakeShell({("pve", 100): DRIFTED_CONF})
     pve(alma_responses(), shell=shell)
 
-    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+    assert plan_and_apply(CONFIG) == 0
 
     assert len(shell.writes) == 1 and "c 10:200 rwm" in shell.writes[0][2]
 
@@ -743,40 +735,10 @@ def test_apply_on_the_fly_writes_raw_options_over_ssh(pve, capsys):
 def test_apply_on_the_fly_of_a_matching_ct_does_nothing(pve, capsys):
     api = pve(alma_responses())
 
-    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+    assert plan_and_apply(CONFIG) == 0
 
     assert "Nothing to apply" in capsys.readouterr().err
     assert api.writes == []
-
-
-def test_apply_on_the_fly_refuses_a_plan_that_cannot_be_applied(pve, capsys):
-    responses = new_ct_responses()
-    responses["nodes/pve/storage/local/content"] = []
-    api = pve(responses)
-
-    assert cli.main(["ct", CONFIG, "--apply"]) == 1
-
-    captured = capsys.readouterr()
-    assert "[FAILED] ostemplate:" in captured.err
-    assert "not applying a plan that cannot be applied" in captured.err
-    assert api.writes == []
-
-
-def test_apply_on_the_fly_cannot_be_combined_with_store_or_force(pve, tmp_path, capsys):
-    pve(alma_responses())
-
-    assert cli.main(["ct", CONFIG, "--apply", "--store", str(tmp_path / "p.bin")]) == 1
-    assert "--store cannot be combined with --apply" in capsys.readouterr().err
-    assert cli.main(["ct", CONFIG, "--apply", "--force"]) == 1
-    assert "--force only works together with --apply <plan file>" in capsys.readouterr().err
-
-
-def test_apply_needs_a_configuration_or_a_plan_file(pve, capsys):
-    pve(alma_responses())
-
-    assert cli.main(["ct", "--apply"]) == 1
-
-    assert "give a configuration file to plan" in capsys.readouterr().err
 
 
 # --- standard input and output ---------------------------------------------------------
@@ -785,7 +747,7 @@ def test_apply_needs_a_configuration_or_a_plan_file(pve, capsys):
 def test_store_dash_writes_the_plan_to_standard_output(pve, capsysbinary):
     pve(drifted_responses())
 
-    assert cli.main(["ct", CONFIG, "--yes", "--store", "-"]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes", "--output", "-"]) == 0
 
     captured = capsysbinary.readouterr()
     plan = loads(captured.out, load_key())  # stdout is the plan and nothing else
@@ -798,7 +760,7 @@ def test_a_plan_that_cannot_be_stored_is_shown_on_standard_error(pve, capsysbina
     responses["nodes/pve/storage/local/content"] = []
     pve(responses)
 
-    assert cli.main(["ct", CONFIG, "--store", "-"]) == 1
+    assert cli.main(["ct", "plan", CONFIG, "--output", "-"]) == 1
 
     captured = capsysbinary.readouterr()
     assert captured.out == b""
@@ -808,13 +770,13 @@ def test_a_plan_that_cannot_be_stored_is_shown_on_standard_error(pve, capsysbina
 def test_apply_dash_reads_the_plan_from_standard_input(pve, tmp_path, monkeypatch, capsys):
     pve(drifted_responses())
     path = tmp_path / "plan.bin"
-    cli.main(["ct", CONFIG, "--yes", "--store", str(path)])
+    cli.main(["ct", "plan", CONFIG, "--yes", "--output", str(path)])
     responses = drifted_responses()
     api = pve(responses, **converging(responses, alma_responses))
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(path.read_bytes())))
     capsys.readouterr()
 
-    assert cli.main(["ct", "--apply", "-"]) == 0
+    assert cli.main(["ct", "apply", "-"]) == 0
 
     assert "Applied 6 step(s). CT 100 now matches the configuration." in capsys.readouterr().err
     assert len(api.writes) == 6
@@ -824,16 +786,16 @@ def test_apply_dash_rejects_input_that_is_not_a_plan(pve, monkeypatch, capsys):
     pve(alma_responses())
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"hello")))
 
-    assert cli.main(["ct", "--apply", "-"]) == 1
+    assert cli.main(["ct", "apply", "-"]) == 1
 
-    assert "not a plan file" in capsys.readouterr().err
+    assert "not a diff file" in capsys.readouterr().err
 
 
 def test_the_question_goes_to_standard_error_when_standard_output_carries_the_plan(pve, monkeypatch, capsysbinary):
     pve(alma_responses())
     interactive(monkeypatch, "y", questions := [])
 
-    assert cli.main(["ct", CONFIG, "--store", "-"]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--output", "-"]) == 0
 
     captured = capsysbinary.readouterr()
     assert questions == [""]  # the prompt text was written to stderr instead
@@ -850,12 +812,12 @@ def test_an_error_says_where_it_was_raised_and_what_caused_it(pve, tmp_path, cap
     responses["POST nodes/pve/lxc"] = ResourceException(403, "Forbidden", "Permission check failed")
     pve(responses)
 
-    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 1
+    assert plan_and_apply(CONFIG) == 1
     err = capsys.readouterr().err
     assert "error: step 1/10 (create the container) failed: 403 Forbidden" in err
     assert " at " not in err  # where an error was raised is for --debug
 
-    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--debug"]) == 1
+    assert plan_and_apply(CONFIG, "--debug") == 1
 
     err = capsys.readouterr().err.splitlines()
     err = err[next(i for i, line in enumerate(err) if line.startswith("error: ")) :]
@@ -904,7 +866,7 @@ def config_without_mount_point(tmp_path):
 def test_a_removed_mount_point_keeps_its_disk_by_default(pve, tmp_path, capsys):
     pve(alma_responses())
 
-    assert cli.main(["ct", config_without_mount_point(tmp_path), "--yes"]) == 0
+    assert cli.main(["ct", "plan", config_without_mount_point(tmp_path), "--yes"]) == 0
 
     out = capsys.readouterr().out
     assert "- mount_point[/srv]" in out
@@ -917,24 +879,21 @@ def test_destroy_removed_disks_is_in_the_plan_and_in_a_stored_plan(pve, tmp_path
 
     assert (
         cli.main(
-            ["ct", config_without_mount_point(tmp_path), "--yes", "--destroy-removed-disks", "--store", str(plan_path)]
+            [
+                "ct",
+                "plan",
+                config_without_mount_point(tmp_path),
+                "--yes",
+                "--destroy-removed-disks",
+                "--output",
+                str(plan_path),
+            ]
         )
         == 0
     )
 
     assert [s.method for s in read_plan(plan_path, load_key()).steps] == ["PUT", "DESTROY"]
     assert "DESTROYED" in " ".join(read_plan(plan_path, load_key()).warnings)
-
-
-def test_destroy_removed_disks_belongs_to_planning(pve, tmp_path, capsys):
-    path = stored_plan(pve, tmp_path)
-    capsys.readouterr()
-
-    assert cli.main(["ct", "--apply", str(path), "--destroy-removed-disks"]) == 1
-    assert "belongs to planning" in capsys.readouterr().err
-
-    assert cli.main(["ct", CONFIG, "--json", "--destroy-removed-disks"]) == 1
-    assert "no meaning with --json" in capsys.readouterr().err
 
 
 # --- boot = true -----------------------------------------------------------------------
@@ -967,7 +926,7 @@ def test_the_ct_is_booted_after_a_successful_apply(pve, tmp_path, capsys):
     api = pve(responses, **converging(responses, lambda: stopped(alma_responses())))
     capsys.readouterr()
 
-    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+    assert plan_and_apply(CONFIG) == 0
 
     out = capsys.readouterr().err
     assert out.index("now matches the configuration") < out.index("Booting CT 100 - alma ...")
@@ -978,7 +937,7 @@ def test_the_ct_is_booted_after_a_successful_apply(pve, tmp_path, capsys):
 def test_boot_also_happens_when_there_is_nothing_to_apply(pve, capsys):
     api = pve(stopped(alma_responses()))
 
-    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+    assert plan_and_apply(CONFIG) == 0
 
     assert "Nothing to apply" in capsys.readouterr().err
     assert boot_writes(api) == [BOOT_PATH]
@@ -988,7 +947,7 @@ def test_boot_also_happens_when_there_is_nothing_to_apply(pve, capsys):
 def test_a_ct_is_not_booted_unless_boot_is_true(pve, tmp_path, capsys, line):
     api = pve(stopped(alma_responses()))
 
-    assert cli.main(["ct", config_with(tmp_path, line), "--yes", "--apply"]) == 0
+    assert plan_and_apply(config_with(tmp_path, line)) == 0
 
     assert boot_writes(api) == []
     assert "Booting" not in capsys.readouterr().err
@@ -997,7 +956,7 @@ def test_a_ct_is_not_booted_unless_boot_is_true(pve, tmp_path, capsys, line):
 def test_a_ct_that_runs_stays_running(pve, capsys):
     api = pve(alma_responses())
 
-    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 0
+    assert plan_and_apply(CONFIG) == 0
 
     assert "CT 100 - alma is already running." in capsys.readouterr().err
     assert boot_writes(api) == []
@@ -1006,7 +965,7 @@ def test_a_ct_that_runs_stays_running(pve, capsys):
 def test_nothing_is_booted_if_the_apply_leaves_differences(pve, tmp_path, capsys):
     api = pve(stopped(drifted_responses()))  # the node never changes: both rounds leave a difference
 
-    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 1
+    assert plan_and_apply(CONFIG) == 1
 
     assert boot_writes(api) == []
 
@@ -1016,7 +975,7 @@ def test_nothing_is_booted_if_the_apply_fails(pve, capsys):
     responses["PUT nodes/pve/lxc/100/config"] = ResourceException(500, "Internal Server Error", "boom")
     api = pve(responses)
 
-    assert cli.main(["ct", CONFIG, "--yes", "--apply"]) == 1
+    assert plan_and_apply(CONFIG) == 1
 
     assert boot_writes(api) == []
 
@@ -1025,11 +984,11 @@ def test_boot_is_part_of_a_stored_plan(pve, tmp_path, capsys):
     responses = stopped(drifted_responses())
     pve(responses)
     plan_path = tmp_path / "plan.bin"
-    cli.main(["ct", CONFIG, "--yes", "--store", str(plan_path)])
+    cli.main(["ct", "plan", CONFIG, "--yes", "--output", str(plan_path)])
     assert read_plan(plan_path, load_key()).desired["boot"] is True
     api = pve(responses, **converging(responses, lambda: stopped(alma_responses())))
 
-    assert cli.main(["ct", "--apply", str(plan_path)]) == 0
+    assert cli.main(["ct", "apply", str(plan_path)]) == 0
 
     assert boot_writes(api) == [BOOT_PATH]
 
@@ -1037,7 +996,7 @@ def test_boot_is_part_of_a_stored_plan(pve, tmp_path, capsys):
 def test_boot_is_not_a_difference(pve, capsys):
     pve(stopped(alma_responses()))
 
-    assert cli.main(["ct", CONFIG, "--yes"]) == 0
+    assert cli.main(["ct", "plan", CONFIG, "--yes"]) == 0
 
     out = capsys.readouterr().out
     assert "Plan: no changes needed." in out and "boot" not in out
@@ -1054,6 +1013,19 @@ def infra_dir(tmp_path):
     return directory
 
 
+@pytest.fixture
+def configured(monkeypatch):
+    """Record what ``configure_ct`` is asked to do, instead of running pyinfra."""
+    calls = []
+
+    def configure_ct(pve_config, client, **kwargs):
+        calls.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(workflow, "configure_ct", configure_ct)
+    return calls
+
+
 def config_with_boot(tmp_path, boot_line="boot          = false\n"):
     return config_with(tmp_path, boot_line)
 
@@ -1061,7 +1033,7 @@ def config_with_boot(tmp_path, boot_line="boot          = false\n"):
 def test_boot_boots_the_ct_whatever_the_configuration_says(pve, tmp_path, capsys):
     api = pve(stopped(alma_responses()))
 
-    assert cli.main(["ct", config_with_boot(tmp_path), "--yes", "--apply", "--boot"]) == 0
+    assert plan_and_apply(config_with_boot(tmp_path), "--boot") == 0
 
     assert boot_writes(api) == [BOOT_PATH]
     assert "CT 100 - alma is running." in capsys.readouterr().err
@@ -1070,7 +1042,7 @@ def test_boot_boots_the_ct_whatever_the_configuration_says(pve, tmp_path, capsys
 def test_boot_is_not_needed_when_the_configuration_boots(pve, capsys):
     api = pve(stopped(alma_responses()))
 
-    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--boot"]) == 0
+    assert plan_and_apply(CONFIG, "--boot") == 0
 
     assert boot_writes(api) == [BOOT_PATH]  # once, not twice
 
@@ -1079,24 +1051,12 @@ def test_boot_applies_to_a_stored_plan_too(pve, tmp_path, capsys):
     responses = stopped(drifted_responses())
     pve(responses)
     plan_path = tmp_path / "plan.bin"
-    cli.main(["ct", config_with_boot(tmp_path), "--yes", "--store", str(plan_path)])
+    cli.main(["ct", "plan", config_with_boot(tmp_path), "--yes", "--output", str(plan_path)])
     api = pve(responses, **converging(responses, lambda: stopped(alma_responses())))
 
-    assert cli.main(["ct", "--apply", str(plan_path), "--boot"]) == 0
+    assert cli.main(["ct", "apply", str(plan_path), "--boot"]) == 0
 
     assert boot_writes(api) == [BOOT_PATH]
-
-
-def test_boot_needs_apply(capsys):
-    assert cli.main(["ct", CONFIG, "--boot"]) == 1
-
-    assert "--boot, --bootstrap and --bootstrap-internet only work together with --apply" in capsys.readouterr().err
-
-
-def test_boot_and_configure_do_not_go_with_json(capsys):
-    assert cli.main(["ct", CONFIG, "--json", "--apply", "--boot"]) == 1
-
-    assert "only work together with --apply" in capsys.readouterr().err
 
 
 def test_configure_ct_runs_the_configure_routine(monkeypatch, pve_env, infra_dir, tmp_path):
@@ -1113,6 +1073,120 @@ def test_configure_ct_runs_the_configure_routine(monkeypatch, pve_env, infra_dir
     assert (calls[0]["vmid"], calls[0]["via"], calls[0]["wait_timeout"]) == (105, "auto", 300)
     assert calls[0]["node_login"] == NodeLogin("pve.example.invalid", "root", 22)
     calls[0]["progress"]("hello")
+
+
+def test_configure_boots_the_ct_and_then_configures_it(pve, infra_dir, tmp_path, configured, capsys):
+    api = pve(stopped(alma_responses()))
+
+    assert plan_and_apply(config_with_boot(tmp_path), "--configure", str(infra_dir)) == 0
+
+    out = capsys.readouterr().err
+    assert boot_writes(api) == [BOOT_PATH]
+    assert out.index("CT 100 - alma is running.") < out.index(f"Configuring CT 100 with {infra_dir.resolve()}")
+    assert configured == [{"infra": infra_dir.resolve(), "vmid": 100, "just_booted": True, "ping": "google.com"}]
+
+
+def test_the_configure_shorthands(pve, infra_dir, tmp_path, configured):
+    pve(stopped(alma_responses()))
+
+    assert plan_and_apply(config_with_boot(tmp_path), "-bi", str(infra_dir), "-p", "example.org") == 0
+
+    assert configured[0]["ping"] == "example.org"
+    assert configured[0]["infra"] == infra_dir.resolve()
+
+
+def test_configure_uses_the_id_of_a_ct_that_was_just_created(pve, infra_dir, configured):
+    upid = "UPID:pve:0001A2B3:00C0FFEE:6753A1B2:vzcreate:101:root@pam:"
+    responses = new_ct_responses()
+    responses |= {
+        "cluster/nextid": "101",
+        "POST nodes/pve/lxc": upid,
+        f"nodes/pve/tasks/{upid}/status": {"status": "stopped", "exitstatus": "OK"},
+    }
+
+    def written(method, path, params):
+        if method == "POST" and path == "nodes/pve/lxc":
+            responses.update(alma_responses(vmid=101))
+            responses["cluster/resources"][0]["status"] = "stopped"
+        responses["POST nodes/pve/lxc/101/status/start"] = None
+
+    api = pve(responses, on_write=written)
+
+    assert plan_and_apply(CONFIG, "--configure", str(infra_dir)) == 0
+
+    assert [path for _, path, _ in api.writes if path.endswith("/status/start")] == ["nodes/pve/lxc/101/status/start"]
+    assert configured[0]["vmid"] == 101
+
+
+def test_the_exit_status_of_the_configuration_is_the_commands(pve, infra_dir, monkeypatch):
+    pve(alma_responses())
+    monkeypatch.setattr(workflow, "configure_ct", lambda *args, **kwargs: 7)
+
+    assert plan_and_apply(CONFIG, "--configure", str(infra_dir)) == 7
+
+
+def test_nothing_is_configured_if_the_apply_fails(pve, infra_dir, configured):
+    pve(stopped(drifted_responses()))  # the node never changes: the apply leaves a difference
+
+    assert plan_and_apply(CONFIG, "--configure", str(infra_dir)) == 1
+
+    assert configured == []
+
+
+def test_a_bad_infra_dir_is_found_before_anything_is_applied(pve, tmp_path, capsys):
+    responses = drifted_responses()
+    api = pve(responses)
+    cli.main(["ct", "plan", CONFIG, "--yes", "--output", "plan.bin"])
+    capsys.readouterr()
+    api.writes.clear()
+
+    assert cli.main(["ct", "apply", "plan.bin", "--configure", str(tmp_path / "missing")]) == 1
+
+    assert "is not a directory" in capsys.readouterr().err
+    assert api.writes == []
+
+
+def test_the_ping_host_goes_to_the_configuration(pve, infra_dir, monkeypatch):
+    pve(alma_responses())
+    seen = []
+    monkeypatch.setattr(workflow, "configure_ct", lambda *args, **kwargs: seen.append(kwargs) or 0)
+
+    assert plan_and_apply(CONFIG, "--configure", str(infra_dir), "--ping", "example.org") == 0
+    assert plan_and_apply(CONFIG, "--configure", str(infra_dir)) == 0
+
+    assert [call["ping"] for call in seen] == ["example.org", "google.com"]
+
+
+def test_plan_id_wins_over_the_file(pve, tmp_path):
+    pve(alma_responses())
+    config = config_with(tmp_path, "vmid = 200\n")
+
+    assert cli.main(["ct", "plan", config, "-i", "100", "-o", "plan.bin", "--yes"]) == 0
+
+    stored = read_plan(Path("plan.bin"), load_key())
+    assert stored.desired["vmid"] == 100
+    assert stored.config["vmid"] == 100  # the stored configuration agrees: the diff file still loads
+
+
+def test_plan_id_names_the_ct_to_create(pve, capsys):
+    pve(new_ct_responses())
+
+    assert cli.main(["ct", "plan", CONFIG, "--id", "777"]) == 0
+
+    assert "777" in capsys.readouterr().out
+
+
+def test_validate_says_so_when_the_file_is_valid(capsys):
+    assert cli.main(["ct", "validate", CONFIG]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "is valid." in captured.err
+
+
+def test_options_may_come_in_any_order(pve, capsys):
+    assert cli.main(["ct", "validate", "--json", CONFIG, "-j"]) == 0
+    assert '"hostname"' in capsys.readouterr().out
 
 
 # --- bootstrap ---------------------------------------------------------------------------
@@ -1177,7 +1251,7 @@ def test_a_new_ct_is_bootstrapped_and_runs_afterwards_whatever_boot_says(pve, tm
     shell = BootstrapShell()
     api = creating_node(pve, shell)
 
-    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--apply"]) == 0
+    assert plan_and_apply(bootstrap_config(tmp_path)) == 0
 
     out = capsys.readouterr().err
     assert "Bootstrapping CT 101 - alma ..." in out
@@ -1201,7 +1275,7 @@ def test_an_existing_ct_is_not_bootstrapped_by_default(pve, tmp_path, capsys):
     shell = BootstrapShell()
     pve(stopped(alma_responses()), shell=shell)
 
-    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--apply"]) == 0
+    assert plan_and_apply(bootstrap_config(tmp_path)) == 0
 
     assert shell.commands == []
     assert "Not running the bootstrap block: the CT already existed" in capsys.readouterr().err
@@ -1214,7 +1288,7 @@ def test_bootstrap_flag_runs_it_for_an_existing_ct(pve, tmp_path, capsys):
     responses["POST nodes/pve/lxc/100/status/start"] = None
     pve(responses, shell=shell, on_write=lambda *_: None)
 
-    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--apply", "--bootstrap"]) == 0
+    assert plan_and_apply(bootstrap_config(tmp_path), "--bootstrap") == 0
 
     assert [" ".join(c[:2]) for c in shell.commands][:2] == ["pct mount", "systemd-nspawn --quiet"]
     assert "Bootstrapping CT 100 - alma ..." in capsys.readouterr().err
@@ -1222,7 +1296,7 @@ def test_bootstrap_flag_runs_it_for_an_existing_ct(pve, tmp_path, capsys):
 
 def test_bootstrap_flag_without_a_block_says_so(pve, capsys):
     pve(alma_responses())
-    assert cli.main(["ct", CONFIG, "--yes", "--apply", "--bootstrap"]) == 0
+    assert plan_and_apply(CONFIG, "--bootstrap") == 0
     assert "--bootstrap: the configuration has no bootstrap block." in capsys.readouterr().err
 
 
@@ -1230,21 +1304,21 @@ def test_a_bootstrap_needs_the_ssh_login(pve, tmp_path, monkeypatch, capsys):
     creating_node(pve, None, devices=False)
     monkeypatch.setattr(commands, "create_shell", lambda config: None)
 
-    assert cli.main(["ct", bootstrap_config(tmp_path, raw_options=False), "--yes", "--apply"]) == 1
+    assert plan_and_apply(bootstrap_config(tmp_path, raw_options=False)) == 1
 
     assert "bootstrap runs commands on the PVE node: set PROXMOX_SSH_PUBKEY" in capsys.readouterr().err
 
 
 def test_the_bootstrap_block_is_not_a_difference(pve, tmp_path, capsys):
     pve(alma_responses())
-    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes"]) == 0
+    assert cli.main(["ct", "plan", bootstrap_config(tmp_path), "--yes"]) == 0
     assert "Bootstrapping" not in capsys.readouterr().out
 
 
 def test_the_bootstrap_block_is_kept_in_a_stored_plan(pve, tmp_path, capsys):
     pve(new_ct_responses())
     plan_path = tmp_path / "plan.bin"
-    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--store", str(plan_path)]) == 0
+    assert cli.main(["ct", "plan", bootstrap_config(tmp_path), "--yes", "--output", str(plan_path)]) == 0
     assert read_plan(plan_path, load_key()).desired["bootstrap"] == {
         "chroot": ["echo chroot"],
         "boot": ["echo boot"],
@@ -1253,7 +1327,7 @@ def test_the_bootstrap_block_is_kept_in_a_stored_plan(pve, tmp_path, capsys):
 
 def test_a_bootstrap_block_with_an_empty_script_is_invalid(tmp_path, capsys):
     config = bootstrap_config(tmp_path, 'bootstrap {\n  boot = ["  "]\n}\n')
-    assert cli.main(["ct", config, "--json"]) == 1
+    assert cli.main(["ct", "validate", config, "--json"]) == 1
     assert "bootstrap: boot #1 is empty" in capsys.readouterr().err
 
 
@@ -1295,7 +1369,7 @@ def pings(shell):
 def test_the_bootstrap_does_not_check_the_internet_by_default(pve, tmp_path):
     shell = BootstrapShell()
     creating_node(pve, shell)
-    assert cli.main(["ct", bootstrap_config(tmp_path), "--yes", "--apply"]) == 0
+    assert plan_and_apply(bootstrap_config(tmp_path)) == 0
     assert pings(shell) == []
 
 
@@ -1303,7 +1377,7 @@ def test_the_internet_block_makes_the_ct_ping_before_the_boot_scripts(pve, tmp_p
     shell = BootstrapShell()
     creating_node(pve, shell)
 
-    assert cli.main(["ct", bootstrap_config(tmp_path, INTERNET_BLOCK), "--yes", "--apply"]) == 0
+    assert plan_and_apply(bootstrap_config(tmp_path, INTERNET_BLOCK)) == 0
 
     (ping,) = pings(shell)
     assert ping[-4:] == ["ping", "-c", "3", "example.org"]
@@ -1316,15 +1390,14 @@ def test_no_bootstrap_internet_overrules_the_block(pve, tmp_path):
     shell = BootstrapShell()
     creating_node(pve, shell)
     config = bootstrap_config(tmp_path, INTERNET_BLOCK)
-    assert cli.main(["ct", config, "--yes", "--apply", "--no-bootstrap-internet"]) == 0
+    assert plan_and_apply(config, "--no-bootstrap-internet") == 0
     assert pings(shell) == []
 
 
 def test_bootstrap_internet_and_ping_overrule_a_block_without_a_check(pve, tmp_path):
     shell = BootstrapShell()
     creating_node(pve, shell)
-    argv = ["ct", bootstrap_config(tmp_path), "--yes", "--apply", "--bootstrap-internet", "--ping", "example.net"]
-    assert cli.main(argv) == 0
+    assert plan_and_apply(bootstrap_config(tmp_path), "--bootstrap-internet", "--ping", "example.net") == 0
     assert pings(shell)[0][-1] == "example.net"
 
 
@@ -1332,7 +1405,7 @@ def test_yes_runs_the_boot_scripts_without_internet(pve, tmp_path, capsys):
     shell = OfflineShell()
     creating_node(pve, shell)
 
-    assert cli.main(["ct", bootstrap_config(tmp_path, INTERNET_BLOCK), "--yes", "--apply"]) == 0
+    assert plan_and_apply(bootstrap_config(tmp_path, INTERNET_BLOCK)) == 0
 
     out = capsys.readouterr().err
     assert "Network is unreachable" in out
@@ -1348,13 +1421,13 @@ def test_an_offline_ct_asks_and_the_answer_decides(pve, tmp_path, monkeypatch, c
 
     shell = OfflineShell()
     creating_node(pve, shell)
-    assert cli.main(["ct", config, "--apply"]) == 1  # Enter means no
+    assert plan_and_apply(config, yes=False) == 1  # Enter means no
     assert "has no internet access after 0 seconds" in capsys.readouterr().err
     assert not any(c[-1] == "echo boot" for c in shell.commands)
 
     shell = OfflineShell()
     creating_node(pve, shell)
-    assert cli.main(["ct", config, "--apply"]) == 0  # y
+    assert plan_and_apply(config, yes=False) == 0  # y
     assert "warning: running the boot scripts without internet access" in capsys.readouterr().err
     assert shell.commands[-1][-1] == "echo boot"
 
@@ -1364,7 +1437,7 @@ def test_an_offline_ct_without_a_terminal_and_without_yes_is_an_error(pve, tmp_p
     shell = OfflineShell()
     creating_node(pve, shell)
 
-    assert cli.main(["ct", bootstrap_config(tmp_path, INTERNET_BLOCK), "--apply"]) == 1
+    assert plan_and_apply(bootstrap_config(tmp_path, INTERNET_BLOCK), yes=False) == 1
 
     assert "Cannot ask here; pass --yes to run the scripts anyway" in capsys.readouterr().err
     assert not any(c[-1] == "echo boot" for c in shell.commands)
@@ -1373,7 +1446,7 @@ def test_an_offline_ct_without_a_terminal_and_without_yes_is_an_error(pve, tmp_p
 def test_the_internet_settings_are_kept_in_a_stored_plan(pve, tmp_path):
     pve(new_ct_responses())
     plan_path = tmp_path / "plan.bin"
-    argv = ["ct", bootstrap_config(tmp_path, INTERNET_BLOCK), "--yes", "--store", str(plan_path)]
+    argv = ["ct", "plan", bootstrap_config(tmp_path, INTERNET_BLOCK), "--yes", "--output", str(plan_path)]
     assert cli.main(argv) == 0
     assert read_plan(plan_path, load_key()).desired["bootstrap"]["internet"] == {
         "check": True,
@@ -1382,11 +1455,64 @@ def test_the_internet_settings_are_kept_in_a_stored_plan(pve, tmp_path):
     }
 
 
-def test_bootstrap_internet_needs_apply(capsys):
-    assert cli.main(["ct", CONFIG, "--no-bootstrap-internet"]) == 1
-    assert "--bootstrap and --bootstrap-internet only work together with --apply" in capsys.readouterr().err
+def test_ping_needs_bootstrap_internet_or_configure(pve, capsys):
+    pve(alma_responses())
+    assert plan_and_apply(CONFIG, "--ping", "example.org") == 1
+    assert "--ping only works together with --configure or --bootstrap-internet" in capsys.readouterr().err
 
 
-def test_ping_needs_bootstrap_internet(capsys):
-    assert cli.main(["ct", CONFIG, "--apply", "--ping", "example.org"]) == 1
-    assert "--ping only works together with --bootstrap-internet" in capsys.readouterr().err
+# --- ct apply CONFIG_FILE --plan: plan and apply in one go --------------------------------
+
+
+def test_apply_plan_plans_and_applies_in_one_go(pve, capsys):
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, alma_responses))
+
+    assert cli.main(["ct", "apply", CONFIG, "--plan", "--yes"]) == 0
+
+    out = capsys.readouterr().err
+    assert "Applying 6 step(s) to CT 100 on node pve:" in out
+    assert "Applied 6 step(s). CT 100 now matches the configuration." in out
+    assert [method for method, _, _ in api.writes] == ["PUT"] * 4 + ["POST"] * 2
+    assert not list(Path.cwd().iterdir())  # nothing was written to disk
+
+
+def test_apply_plan_takes_the_apply_options(pve, tmp_path, capsys):
+    api = pve(stopped(alma_responses()))
+
+    assert cli.main(["ct", "apply", config_with_boot(tmp_path), "--plan", "--yes", "-b"]) == 0
+
+    assert boot_writes(api) == [BOOT_PATH]
+
+
+def test_apply_plan_refuses_a_plan_that_cannot_be_applied(pve, capsys):
+    responses = new_ct_responses()
+    responses["nodes/pve/storage/local/content"] = []
+    api = pve(responses)
+
+    assert cli.main(["ct", "apply", CONFIG, "--plan"]) == 1
+
+    err = capsys.readouterr().err
+    assert "[FAILED] ostemplate:" in err and "not applying a plan that cannot be applied" in err
+    assert api.writes == []
+
+
+def test_apply_plan_asks_whether_the_existing_ct_is_meant(pve, capsys):
+    pve(alma_responses())
+
+    assert cli.main(["ct", "apply", CONFIG, "--plan"]) == 1  # no terminal, no --yes
+
+    assert "Cannot ask here; pass --yes" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option", ["--replan", "--trust-plan"])
+def test_apply_plan_has_no_use_for_options_of_a_diff_file(option, capsys):
+    assert cli.main(["ct", "apply", CONFIG, "--plan", option]) == 1
+
+    assert "belong to a diff file" in capsys.readouterr().err
+
+
+def test_apply_plan_needs_a_config_file(pve, capsys):
+    assert cli.main(["ct", "apply", "missing.hcl", "--plan"]) == 1
+
+    assert "cannot read config file missing.hcl: not found" in capsys.readouterr().err

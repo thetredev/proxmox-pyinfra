@@ -55,8 +55,11 @@ def build_plan(
     confirm: Confirm,
     now: datetime | None = None,
     destroy_volumes: bool = False,
+    vmid: int | None = None,
 ) -> Plan:
     """Plan what it takes to make the CT described by ``config`` exist and match it.
+
+    ``vmid`` names the CT explicitly and wins over the ``vmid`` and ``hostname`` of the file.
 
     ``destroy_volumes``: also destroy the disks of mount points that the configuration removes
     (otherwise Proxmox keeps them as unused disks of the CT).
@@ -64,6 +67,8 @@ def build_plan(
     ``config`` is a validated config (see ``load_ct_config``). ``confirm`` is asked whether an
     existing CT with the same hostname is the one meant.
     """
+    if vmid is not None:
+        config = {**config, "vmid": vmid}
     return plan_desired(
         canonicalize(config),
         reader,
@@ -90,9 +95,9 @@ def plan_desired(
     """Like ``build_plan`` for a configuration that is already in canonical form.
 
     ``config`` is the validated configuration ``desired`` was made from, kept in the plan so a
-    stored plan can be checked when it is loaded (see ``planfile``).
+    diff file can be checked when it is loaded (see ``planfile``).
 
-    This is what applying a stored plan with ``--force`` uses: the plan stores the canonical
+    This is what applying a diff file with ``--replan`` uses: the plan stores the canonical
     configuration, so it can be planned again against the node as it is now.
     """
     guests = reader.guests()

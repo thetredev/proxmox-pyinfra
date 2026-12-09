@@ -81,7 +81,7 @@ def test_the_payload_is_messagepack_after_the_checksum_and_the_signature():
 
 @pytest.mark.parametrize("data", [b"", b"nonsense", b"PVEPLAN", MAGIC, MAGIC + b"\x00"])
 def test_something_that_is_not_a_plan_is_rejected(data):
-    with pytest.raises(PlanFileError, match="not a plan file"):
+    with pytest.raises(PlanFileError, match="not a diff file"):
         loads(data, KEY)
 
 
@@ -200,7 +200,7 @@ def test_the_stored_configuration_is_validated_again():
     payload = sample_plans()[0].to_payload()
     payload["config"]["memory"] = [{"dedicated": -5}]
 
-    with pytest.raises(PlanFileError, match=r"the configuration in the plan file is not valid: .*dedicated"):
+    with pytest.raises(PlanFileError, match=r"the configuration in the diff file is not valid: .*dedicated"):
         loads(framed(msgpack.packb(payload)), KEY)
 
 
@@ -341,7 +341,7 @@ def test_writing_replaces_an_existing_file(tmp_path: Path):
 
 
 def test_writing_into_a_missing_directory_fails(tmp_path: Path):
-    with pytest.raises(PlanFileError, match="cannot write plan file"):
+    with pytest.raises(PlanFileError, match="cannot write diff file"):
         write_plan(sample_plans()[0], tmp_path / "missing" / "plan.bin", KEY)
 
 
@@ -360,12 +360,12 @@ def test_a_failed_write_leaves_nothing_behind(tmp_path: Path, monkeypatch: pytes
 
 
 def test_reading_a_missing_file_fails(tmp_path: Path):
-    with pytest.raises(PlanFileError, match="cannot read plan file"):
+    with pytest.raises(PlanFileError, match="cannot read diff file"):
         read_plan(tmp_path / "missing.bin", KEY)
 
 
 def test_reading_a_directory_fails(tmp_path: Path):
-    with pytest.raises(PlanFileError, match="cannot read plan file"):
+    with pytest.raises(PlanFileError, match="cannot read diff file"):
         read_plan(tmp_path, KEY)
 
 
@@ -373,7 +373,7 @@ def test_reading_a_file_that_is_not_a_plan_fails(tmp_path: Path):
     path = tmp_path / "plan.bin"
     path.write_text("hostname = 'x'")
 
-    with pytest.raises(PlanFileError, match="not a plan file"):
+    with pytest.raises(PlanFileError, match="not a diff file"):
         read_plan(path, KEY)
 
 

@@ -11,8 +11,8 @@ Today `proxmox` manages containers (CTs). Virtual machines (VMs) are planned and
 workflow; until then a VM is never touched, and `proxmox` refuses to act on one.
 
 ```
-$ proxmox ct alma.hcl            # plan: what would change? (never writes)
-$ proxmox ct alma.hcl --apply    # create or update the CT
+$ proxmox ct plan alma.hcl -o alma.plan    # plan: what would change? (never writes to the node)
+$ proxmox ct apply alma.plan               # create or update the CT
 ```
 
 ## Features
@@ -203,11 +203,14 @@ lxc {
 }
 EOF
 
-# Plan: compare with the node, change nothing
-proxmox ct /tmp/my-ct.hcl
+# Validate the file (no connection to the node)
+proxmox ct validate /tmp/my-ct.hcl
 
-# Apply
-proxmox ct /tmp/my-ct.hcl --apply
+# Plan: compare with the node, change nothing; the plan goes into a file
+proxmox ct plan /tmp/my-ct.hcl --output /tmp/my-ct.plan
+
+# Apply the plan
+proxmox ct apply /tmp/my-ct.plan
 ```
 
 ## CT and VM definitions via HCL2
@@ -229,53 +232,130 @@ See https://gitlab.com/thetre.dev/cli/proxmox/examples for more examples.
 
 ## CLI commands
 
-Standard output carries only a command's result: the plan, the JSON of `--json`, the version, or a
-binary plan with `--store -`. Everything else (progress, questions, warnings, script output) goes to
-standard error, so `proxmox ct x.hcl --apply > log.txt` no longer captures the progress; use `2>&1`.
+```
+proxmox [options] COMMAND [SUBCOMMAND] [arguments]
+```
 
-Every command takes `-v`/`--verbose` (also show every API call and SSH command, secrets hidden),
-`-q`/`--quiet` (only warnings and errors, and the result), `--debug` (like `-v`, and where an error
-was raised; an unexpected error shows its traceback) and `--log-file PATH` (also write everything,
-with timestamps, to that file: a record of what was done to the node).
+Options and arguments of a command may come in any order (`proxmox ct validate --json x.hcl` is
+`proxmox ct validate x.hcl --json`), and the options of every command may stand anywhere before a `--`.
+
+Standard output carries only a command's result: the plan, the JSON of `validate --json`, the
+versions, or a binary plan with `plan --output -`. Everything else (progress, questions, warnings,
+script output) goes to standard error, so `proxmox ct apply plan.bin > log.txt` does not capture
+the progress; use `2>&1`.
+
+### Options of every command
+
+| Option | Short | |
+| --- | --- | --- |
+| `--help` | `-h` | show the help of the command (every command and subcommand has it) |
+| `--verbose` | `-v` | also show every API call and SSH command (secrets hidden) |
+| `--quiet` | `-q` | only warnings and errors, and the result |
+| `--debug` | | like `-v`, and where an error was raised; an unexpected error shows its traceback |
+| `--log-file PATH` | | also write everything, with timestamps, to that file: a record of what was done to the node |
+| `--yes` | `-y` | answer yes to every yes/no question (is this the CT you mean? start the CT? run the `boot` scripts without internet?) |
+| `--force` | `-f` | never ask for confirmation, whatever the command (for `ct destroy` also not for the ID to type); implies `--yes` |
+
+The short options combine: `-fy`, `-yf`, `-fv`.
 
 Exit status: 0 success, 1 an error (`error: ...`), 2 an internal error (a bug: `internal error: ...`;
-`--debug` shows the details), 130 interrupted (Ctrl-C; an interrupted apply says which steps ran).
+`--debug` shows the details) or a usage error, 130 interrupted (Ctrl-C; an interrupted apply says
+which steps ran).
+
+### Tool and PVE
 
 ```
-# Print the currently running PVE version.
+# Print the version of this tool (as in pyproject.toml).
 proxmox version
 
-# Parse and validate `<config file>` and print it as JSON. Does not talk to PVE. The root password
-# is shown as (sensitive), unless you add --show-sensitive.
-proxmox ct <config file> --json
+# Print the currently running PVE version.
+proxmox pve version
+```
 
-# Answer yes when asked whether an existing CT with the same hostname is the one meant (needed when there is no terminal). Set `vmid` in the config file to name the CT explicitly.
-proxmox ct <config file> --yes
+### Containers: validate, plan, apply
 
-# Read `<config file>` (HCL2 format) and check against the PVE API for changes. Print the diff. Always a dry run: it only reads. Exit status 1 if a check failed.
-proxmox ct <config file>
+```
+# Parse and validate `<config file>` (HCL2). Does not talk to PVE. Nothing is printed but "is valid".
+proxmox ct validate <config file>
 
-# Same as above but store a plan file to disk instead of printing it. A plan that cannot be applied (a failed check) is printed instead and not stored.
-proxmox ct <config file> --store <output plan file>
+# The same, and print the configuration as JSON (`-j`). The root password is shown as (sensitive),
+# unless you add --show-sensitive.
+proxmox ct validate <config file> --json
 
-# Apply a stored plan. Like `git push`, it does nothing if the node changed since the plan was made. Waits for Proxmox tasks, stops at the first failing step and then checks that the CT matches the configuration. The plan must be signed with this machine's plan key (see "Plan files" below).
-proxmox ct --apply <plan file>
+# Read `<config file>` and check it against the PVE API. Print the diff. Always a dry run: it only
+# reads. Exit status 1 if a check failed. The CT is found by `vmid`, else by `hostname` (you are asked
+# whether an existing CT with that name is the one meant: `--yes` answers; set `vmid` to name it).
+proxmox ct plan <config file>
 
-# Apply a stored plan that is not signed with this machine's plan key (one stored on another machine). Only for plan files you trust.
-proxmox ct --apply <plan file> --trust-plan
+# The CT with this ID (`-i`), whatever `vmid` and `hostname` of the file say.
+proxmox ct plan <config file> --id <id>
 
-# Apply even though the node changed: the stored configuration is planned again against the node as it is now and that plan is applied (like `git push -f`). Never creates a CT over an ID that is already in use.
-proxmox ct --apply <plan file> --force
+# Store the plan in a diff file (`-o`) instead of printing it. `-` writes the binary plan to standard
+# output. A plan that cannot be applied (a failed check) is printed instead and not stored.
+proxmox ct plan <config file> --output <diff file>
+
+# Also DESTROY the disk of every mount point the configuration removes (otherwise Proxmox keeps it
+# as an unused disk of the CT).
+proxmox ct plan <config file> --destroy-removed-disks --output <diff file>
+
+# Apply a diff file (`-` reads it from standard input). Like `git push`, it does nothing if the node
+# changed since the plan was made. Waits for Proxmox tasks, stops at the first failing step and then
+# checks that the CT matches the configuration. The plan must be signed with this machine's plan key
+# (see "Diff files" below). Respects `boot` of the config file.
+proxmox ct apply <diff file>
+proxmox ct plan <config file> --output - | proxmox ct apply -
+
+# Plan a config file and apply that plan right away, nothing written to disk: the same as the pipe
+# above. All options of `ct apply` work, except --replan and --trust-plan (they belong to a diff file).
+proxmox ct apply <config file> --plan
+
+# Apply a plan that is not signed with this machine's plan key (one stored on another machine). Only
+# for diff files you trust.
+proxmox ct apply <diff file> --trust-plan
+
+# Apply even though the node changed: the stored configuration is planned again against the node as it
+# is now and that plan is applied (like `git push -f`). Never creates a CT over an ID that is already
+# in use.
+proxmox ct apply <diff file> --replan
+
+# Boot the CT afterwards (`-b`), whatever `boot` in the config file says.
+proxmox ct apply <diff file> --boot
+
+# Run the `bootstrap` block of the config file even though the CT already exists (by default it only
+# runs for a CT that this apply created); a running CT is shut down for the `chroot` scripts.
+# See "Bootstrapping a new CT".
+proxmox ct apply <diff file> --bootstrap
+
+# Run the `boot` bootstrap scripts only once the CT can reach the internet (ping; `-I`), or without
+# checking (`--no-bootstrap-internet`, `-N`), whatever `bootstrap { internet { check } }` says. If the
+# CT cannot, you are asked whether to run them anyway (`--yes`: yes). The two cannot be combined.
+proxmox ct apply <diff file> --bootstrap-internet
+proxmox ct apply <diff file> --no-bootstrap-internet
+
+# Options combine, in any order: boot, bootstrap, and the internet check.
+proxmox ct apply <diff file> --bootstrap --bootstrap-internet --boot
+proxmox ct apply <diff file> -bI --bootstrap
 
 # Destroy the CT that `<config file>` describes (found by `vmid`, else `hostname`; only those are
-# read). Needs no plan file. A running CT is stopped first: after the ID is confirmed you are asked
+# read). Needs no diff file. A running CT is stopped first: after the ID is confirmed you are asked
 # whether to shut it down (`y` or Enter; `--yes` does this too) or stop it forcefully (type `stop`).
-# Its disks that its config references are always
-# destroyed, so the data is gone. Like the web UI's dialog you must type the CT's ID to confirm
-# (`--yes` skips that and the "is this the CT you mean?" question). `--prune` also purges the CT from
-# job configurations (backup, replication, HA) and destroys the unreferenced disks it owns.
-proxmox ct destroy <config file> [--prune] [--yes]
+# Its disks that its config references are always destroyed, so the data is gone. Like the web UI's
+# dialog you must type the CT's ID to confirm (`--force` skips that, and so does `--id`, which already is the typed ID; `--yes` only answers the
+# "is this the CT you mean?" question). `--prune` also purges the CT from job configurations
+# (backup, replication, HA) and destroys the unreferenced disks it owns.
+proxmox ct destroy <config file> [--prune]
 
+# Name the CT instead of reading a config file: by ID (`-i`) or by exact hostname (`-h`; the two
+# exclude each other, and the file is not read). `-h <hostname>` is `--hostname <hostname>`; a bare
+# `-h` is help, as everywhere.
+proxmox ct destroy --id <id> [--prune]
+proxmox ct destroy --hostname <hostname> [--prune]
+proxmox ct destroy -h <hostname> [--prune]
+```
+
+### Containers: power commands
+
+```
 # Power commands for the CT with the given ID. Each waits until the CT is in the state asked for, and
 # succeeds without doing anything if it already is. `shutdown` is clean (the CT's init shuts down),
 # `stop` is immediate (like pulling the plug), `restart` is a clean reboot of a running CT.
@@ -283,55 +363,68 @@ proxmox ct start <id>
 proxmox ct shutdown <id>
 proxmox ct stop <id>
 proxmox ct restart <id>
-
-# Store the plan to standard output and apply it from standard input (`-`). The plan is binary; all messages go to standard error.
-proxmox ct <config file> --store - | proxmox ct --apply -
-
-# Plan and apply in one go, nothing written to disk, like the `--store - | --apply -` combo above. Shows the plan, then applies it; a plan with a failed check is not applied.
-proxmox ct <config file> --apply
-
-# After the apply, boot the CT whatever `boot` in the config file says. Works with a stored plan too.
-proxmox ct <config file> --apply --boot
-
-# Run the `bootstrap` block of the config file after the apply even though the CT already exists
-# (by default it only runs for a CT that this apply created). See "Bootstrapping a new CT".
-proxmox ct <config file> --apply --bootstrap
-
-# Make the CT reach the internet (ping, default google.com or `--ping <fqdn>`) before the `boot`
-# bootstrap scripts run, or not (`--no-bootstrap-internet`), whatever `bootstrap { internet { check } }`
-# says. If it cannot, you are asked whether to run them anyway (`--yes`: yes).
-proxmox ct <config file> --apply --bootstrap-internet
-
-# Configure the inside of a CT with pyinfra (see "Configuring the inside of a CT with pyinfra"
-# below). Waits until the CT is running and online (a stopped CT is started only if you agree, or with `--yes`), then runs pyinfra on
-# `<infra dir>/deploy.py`, over SSH to the CT, or with `pct exec` on its node if no SSH server
-# answers in the CT (`--via auto`, the default). Everything after `--` goes to pyinfra unchanged.
-# Exit status is pyinfra's.
-proxmox ct --configure [--id <id> | --hostname <name>] [--via auto|ssh|pct] [--address <host>] [--ssh-user <user>] [--ssh-port <port>] [--wait-timeout <seconds>] <infra dir> [-- <pyinfra args>]
 ```
 
-## Plan files
+### Containers: configure the inside with pyinfra
 
-A stored plan (`--store`) is executable data: applying it changes the node and can run the bootstrap
+```
+# Configure the inside of a CT with pyinfra (see "Configuring the inside of a CT with pyinfra"
+# below) on `<infra dir>/deploy.py`. The CT is the one the config file names. Waits until the CT is
+# running and online (a stopped CT is started only if you agree, or with `--boot`; `--yes` agrees),
+# then runs pyinfra over SSH to the CT, or with `pct exec` on its node if no SSH server answers in
+# the CT (`--via auto`, the default). Everything after `--` goes to pyinfra unchanged. The exit
+# status is pyinfra's.
+proxmox ct configure <config file> --infra <infra dir> [-- <pyinfra args>]
+
+# Boot a stopped CT first (`-b`), and check internet access against another host than google.com (`-p`).
+proxmox ct configure <config file> --infra <infra dir> --boot --ping <fqdn>
+proxmox ct configure <config file> -i <infra dir> -bp <fqdn>
+
+# Other options: --via auto|ssh|pct, --address <host>, --ssh-user <user>, --ssh-port <port>,
+# --wait-timeout <seconds>.
+
+# Apply a plan and then configure the CT: it is booted afterwards (like `--boot`), then configured
+# as `ct configure` does with its default options. The CT is the one that was applied, also a new
+# one. The infra dir is checked before anything is applied; nothing is configured if the apply
+# did not succeed. The exit status is pyinfra's.
+proxmox ct apply <diff file> --configure <infra dir>
+proxmox ct apply <diff file> -i <infra dir> --ping <fqdn>
+proxmox ct apply <diff file> -i <infra dir> -b -p <fqdn>
+```
+
+### Short options
+
+| Command | Options |
+| --- | --- |
+| every command | `-v` verbose, `-q` quiet, `-y` yes, `-f` force |
+| `ct validate` | `-j` json |
+| `ct plan` | `-i` id, `-o` output |
+| `ct apply` | `-b` boot, `-I` bootstrap-internet, `-N` no-bootstrap-internet, `-i` configure, `-p` ping |
+| `ct configure` | `-i` infra, `-b` boot, `-p` ping |
+| `ct destroy` | `-i` id, `-h` hostname (a bare `-h` is still help) |
+
+## Diff files
+
+A diff file (`ct plan --output`) is executable data: applying it changes the node and can run the bootstrap
 scripts as root on it. So:
 
-- A plan file is signed (HMAC-SHA256) with this machine's plan key, `~/.config/proxmox/plan.key`
-  (`$XDG_CONFIG_HOME/proxmox/plan.key`). The key is made on the first `--store`: 32 random bytes,
-  readable by you only; nothing to type. `--apply <plan file>` refuses a plan that was changed
+- A diff file is signed (HMAC-SHA256) with this machine's plan key, `~/.config/proxmox/plan.key`
+  (`$XDG_CONFIG_HOME/proxmox/plan.key`). The key is made on the first `--output`: 32 random bytes,
+  readable by you only; nothing to type. `ct apply <diff file>` refuses a diff file that was changed
   after it was stored or that was signed with another key. To apply a plan on another machine (or
   in CI), copy the key there with mode 600, or pass `--trust-plan` for a file you trust.
 - Signed or not, a loaded plan is checked: its stored configuration must be valid and must be what
-  its desired state was made from (that is what `--force` plans again from, and where the bootstrap
+  its desired state was made from (that is what `--replan` plans again from, and where the bootstrap
   scripts come from), and every step must be an API call this tool makes, on this CT, with
   parameters it sets. At apply time the plan's node must be a node of the cluster.
-- A plan file is at most 64 MiB, and it is written readable by you only. It contains the root
+- A diff file is at most 64 MiB, and it is written readable by you only. It contains the root
   password if the configuration sets `password`; `password_env` and `password_file` (see
   `configs/ct.hcl`) keep the password out of the plan: it is read when the plan is applied.
 - The plan shows the bootstrap scripts it would run (first line, size and SHA-256 of each).
 
 ## Bootstrapping a new CT
 
-A `bootstrap` block holds shell scripts that run once, when `proxmox ct <config> --apply` has
+A `bootstrap` block holds shell scripts that run once, when `proxmox ct apply` has
 created a CT (cloud-init-like, without any state):
 
 ```hcl
@@ -347,7 +440,7 @@ bootstrap {
 }
 ```
 
-It is the last step of `--apply`, after the CT is applied (and planned and applied again if
+It is the last step of `ct apply`, after the CT is applied (and planned and applied again if
 something was left):
 
 1. `chroot`: the CT is stopped (shut down first if it runs), its volumes are mounted with
@@ -396,7 +489,7 @@ Before the first `boot` script the CT has to ping `host` three times (run inside
 `pct exec`, so the CT needs `ping`), retried every 2 seconds until `timeout`. If it still cannot,
 you are asked whether to run the `boot` scripts anyway (default: no). `--yes` answers yes; without
 a terminal and without `--yes` the apply stops with an error and no `boot` script runs
-(`--apply --bootstrap` runs them again later). On the command line, `--bootstrap-internet` or
+(`ct apply --bootstrap` runs them again later). On the command line, `--bootstrap-internet` or
 `--no-bootstrap-internet` overrides `check`, and `--ping <fqdn>` overrides `host`. `chroot` scripts
 are never checked: they run on the node, not in the CT's network.
 
@@ -441,22 +534,22 @@ proxmoxer's `ssh_paramiko` session:
 | `PROXMOX_SSH_PORT` | SSH port, default `22`. |
 
 The node's host key must be in `~/.ssh/known_hosts`; unknown hosts are refused. Both kinds of
-change only take effect after a reboot of a running CT; the output of `proxmox ct <config file>` notes
+change only take effect after a reboot of a running CT; the output of `proxmox ct plan <config file>` notes
 every change that needs one.
 
 ## Configuring the inside of a CT with pyinfra
 
-`proxmox ct <file>` manages the CT itself through the PVE API. `proxmox ct --configure` manages what
+`proxmox ct plan` and `proxmox ct apply` manage the CT itself through the PVE API. `proxmox ct configure` manages what
 runs *inside* it (packages, files, services, users, ...) with [pyinfra](https://pyinfra.com). It
 only works out which CT is meant and how to reach it, then runs the pyinfra CLI on your infra
 directory. It only reads the PVE API, except that it can start a stopped CT: it asks first
-(`--yes` answers yes; without a terminal and without `--yes` it stops with an error instead of waiting).
+(`--yes` answers yes, `--boot` starts it without asking; without a terminal and without either it stops with an error
+instead of waiting).
 
 ```
-proxmox ct --configure --id 100 ~/myinfras/infra
-proxmox ct --configure --hostname testing ~/myinfras/infra
-proxmox ct --configure ~/myinfras/infra                     # identity from <infra>/ct.hcl
-proxmox ct --configure --id 100 ~/myinfras/infra -- --dry   # a pyinfra flag, passed through
+proxmox ct configure testct.hcl --infra ~/myinfras/infra
+proxmox ct configure testct.hcl -i ~/myinfras/infra --boot
+proxmox ct configure testct.hcl -i ~/myinfras/infra -- --dry   # a pyinfra flag, passed through
 ```
 
 ### The infra directory
@@ -464,7 +557,7 @@ proxmox ct --configure --id 100 ~/myinfras/infra -- --dry   # a pyinfra flag, pa
 ```
 <infra dir>/            # pyinfra runs with this as its working directory
   deploy.py             # REQUIRED: the pyinfra deploy file
-  ct.hcl                # optional: only its vmid (else hostname) and node are read
+  ct.hcl                # optional: only its node is read
   inventories/host.py   # optional: a normal pyinfra inventory file
   group_data/ files/ templates/ config.py ...   # optional: whatever pyinfra uses
 ```
@@ -476,8 +569,8 @@ stay, so a deploy can read its own.
 
 ### Which CT, and waiting for it
 
-The CT is `--id`, else `--hostname` (exact match among CTs; several matches are an error), else
-`vmid`, else `hostname` of `<infra dir>/ct.hcl`. If `ct.hcl` sets `node`, the CT must be on it.
+The CT is the one the config file names: its `vmid`, else its `hostname` (exact match among CTs; several
+matches are an error). If `<infra dir>/ct.hcl` exists and sets `node`, the CT must be on it.
 
 Before anything else, `configure` waits until the CT is `running` and at least one of its network
 interfaces has a usable address (IPv4 or IPv6; not link-local, not loopback). Only the CT's live
@@ -513,10 +606,10 @@ seconds (default 300; `0` looks once). Reading the CT's interfaces needs the `VM
     and only if none answers, `pct` is the last resort. A CT without an address uses `pct` as well.
     What is tried is printed.
 
-`pct` needs an SSH login to the node as root, the same one `proxmox ct` uses for raw LXC options:
+`pct` needs an SSH login to the node as root, the same one `proxmox ct plan` uses for raw LXC options:
 `PROXMOX_SSH_PUBKEY` must be set (it says the login is configured; pyinfra itself authenticates with
 the SSH agent / default keys), plus `PROXMOX_SSH_USER` (default `root`) and `PROXMOX_SSH_PORT`
-(default `22`). The host is `PROXMOX_HOST`. Like `proxmox ct`, the node's host key must already be
+(default `22`). The host is `PROXMOX_HOST`. Like `proxmox ct plan`, the node's host key must already be
 in `~/.ssh/known_hosts` (`ssh_strict_host_key_checking=yes`). In a cluster the CT must be on the
 node that `PROXMOX_HOST` points to; otherwise the connection fails with an error from `pct status`.
 

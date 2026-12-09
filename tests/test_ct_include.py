@@ -326,7 +326,7 @@ def test_json_prints_the_merged_config(write, capsys):
     write("t.hcl", 'ostype = "centos"\n')
     main = write("m.hcl", 'includes = ["t.hcl"]\nhostname = "x"\n')
 
-    assert cli.main(["ct", str(main), "--json"]) == 0
+    assert cli.main(["ct", "validate", str(main), "--json"]) == 0
 
     assert json.loads(capsys.readouterr().out) == {"hostname": "x", "ostype": "centos"}
 

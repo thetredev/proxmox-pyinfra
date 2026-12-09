@@ -203,7 +203,7 @@ def destroy_node(pve):
 def test_destroy_names_the_disks_and_destroys_the_ct(pve, config, capsys):
     _, api = destroy_node(pve)
 
-    assert cli.main(["ct", "destroy", config, "--yes"]) == 0
+    assert cli.main(["ct", "destroy", config, "--force"]) == 0
 
     out = capsys.readouterr().err
     assert "CT 100 - alma on node pve (stopped) will be DESTROYED." in out
@@ -217,7 +217,7 @@ def test_destroy_names_the_disks_and_destroys_the_ct(pve, config, capsys):
 def test_prune_is_passed_on(pve, config, capsys):
     _, api = destroy_node(pve)
 
-    assert cli.main(["ct", "destroy", config, "--yes", "--prune"]) == 0
+    assert cli.main(["ct", "destroy", config, "--force", "--prune"]) == 0
 
     assert api.writes[0][2] == {"purge": 1, "destroy-unreferenced-disks": 1}
     assert "purged from job configurations" in capsys.readouterr().err
@@ -250,6 +250,16 @@ def test_a_wrong_id_destroys_nothing(pve, config, monkeypatch, capsys, answer):
     assert api.writes == []
 
 
+def test_yes_does_not_confirm_the_destruction_only_force_does(pve, config, monkeypatch, capsys):
+    _, api = destroy_node(pve)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+
+    assert cli.main(["ct", "destroy", config, "--yes"]) == 1  # the CT is confirmed, its destruction is not
+
+    assert "cannot ask for the ID here; pass --force" in capsys.readouterr().err
+    assert api.writes == []
+
+
 def test_without_a_terminal_destroying_needs_yes(pve, config, tmp_path, monkeypatch, capsys):
     _, api = destroy_node(pve)
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
@@ -260,7 +270,7 @@ def test_without_a_terminal_destroying_needs_yes(pve, config, tmp_path, monkeypa
     by_id = tmp_path / "id.hcl"
     by_id.write_text("vmid = 100\n", encoding="utf-8")
     assert cli.main(["ct", "destroy", str(by_id)]) == 1  # the ID is known, but destroying is not confirmed
-    assert "cannot ask for the ID here; pass --yes" in capsys.readouterr().err
+    assert "cannot ask for the ID here; pass --force" in capsys.readouterr().err
     assert api.writes == []
 
 
@@ -269,7 +279,7 @@ def test_a_ct_that_does_not_exist_is_nothing_to_destroy(pve, config, capsys):
     responses["cluster/resources"] = []
     api = pve(responses)
 
-    assert cli.main(["ct", "destroy", config, "--yes"]) == 0
+    assert cli.main(["ct", "destroy", config, "--force"]) == 0
 
     assert "nothing to destroy" in capsys.readouterr().err
     assert api.writes == []
@@ -280,7 +290,7 @@ def test_the_vmid_of_the_config_picks_the_ct(pve, tmp_path, capsys):
     path = tmp_path / "id.hcl"
     path.write_text("vmid = 100\n", encoding="utf-8")
 
-    assert cli.main(["ct", "destroy", str(path), "--yes"]) == 0
+    assert cli.main(["ct", "destroy", str(path), "--force"]) == 0
 
     assert api.writes[0][1] == CT
 
@@ -290,7 +300,7 @@ def test_a_config_that_names_no_ct_is_an_error(pve, tmp_path, capsys):
     path = tmp_path / "empty.hcl"
     path.write_text("", encoding="utf-8")
 
-    assert cli.main(["ct", "destroy", str(path), "--yes"]) == 1
+    assert cli.main(["ct", "destroy", str(path), "--force"]) == 1
 
     assert "nothing says which CT is meant" in capsys.readouterr().err
 
@@ -300,7 +310,7 @@ def test_a_ct_on_another_node_than_the_config_says_is_not_destroyed(pve, tmp_pat
     path = tmp_path / "node.hcl"
     path.write_text('hostname = "alma"\nnode = "elsewhere"\n', encoding="utf-8")
 
-    assert cli.main(["ct", "destroy", str(path), "--yes"]) == 1
+    assert cli.main(["ct", "destroy", str(path), "--force"]) == 1
 
     assert "but the configuration says 'elsewhere'" in capsys.readouterr().err
     assert api.writes == []
@@ -534,7 +544,7 @@ def test_yes_shuts_a_running_ct_down(pve, monkeypatch, config, capsys):
     _, api = running_node()
     monkeypatch.setattr(commands, "create_client", lambda config: api)
 
-    assert cli.main(["ct", "destroy", config, "--yes"]) == 0
+    assert cli.main(["ct", "destroy", config, "--force"]) == 0
 
     assert [(m, path) for m, path, _ in api.writes] == [("POST", SHUTDOWN), ("DELETE", CT)]
 
@@ -553,10 +563,91 @@ def test_a_running_ct_without_a_terminal_needs_yes(pve, monkeypatch, tmp_path, c
     assert api.writes == []
 
 
-def test_a_config_file_named_destroy_is_still_a_plan(pve, tmp_path, capsys, monkeypatch):
-    pve(alma_responses())
-    (tmp_path / "destroy").write_text('hostname = "alma"\n', encoding="utf-8")
+@pytest.mark.parametrize("which", [["--id", "100"], ["-i", "100"], ["--hostname", "alma"], ["-h", "alma"]])
+def test_the_ct_can_be_named_without_a_config_file(pve, which, capsys):
+    _, api = destroy_node(pve)
 
-    assert cli.main(["ct", "./destroy", "--yes"]) in (0, 1)
+    assert cli.main(["ct", "destroy", *which, "--force"]) == 0
 
-    assert "Is this the CT you mean?" in capsys.readouterr().err
+    assert [method for method, _, _ in api.writes] == ["DELETE"]
+    assert "CT 100 - alma on node pve (stopped) will be DESTROYED." in capsys.readouterr().err
+
+
+def test_id_and_hostname_win_over_a_config_file_that_is_not_even_read(pve, capsys):
+    _, api = destroy_node(pve)
+
+    assert cli.main(["ct", "destroy", "does-not-exist.hcl", "-i", "100", "--force"]) == 0
+
+    assert [method for method, _, _ in api.writes] == ["DELETE"]
+
+
+def test_id_and_hostname_exclude_each_other(capsys):
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["ct", "destroy", "--id", "100", "--hostname", "alma"])
+
+    assert exited.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+def test_destroy_needs_a_ct_to_destroy(capsys):
+    assert cli.main(["ct", "destroy"]) == 1
+
+    assert "give a CONFIG_FILE, or --id, or --hostname" in capsys.readouterr().err
+
+
+def test_an_unknown_hostname_is_nothing_to_destroy(pve, capsys):
+    _, api = destroy_node(pve)
+
+    assert cli.main(["ct", "destroy", "--hostname", "nope", "--force"]) == 0
+
+    assert "No CT matches hostname 'nope'; nothing to destroy." in capsys.readouterr().err
+    assert api.writes == []
+
+
+def test_the_help_of_destroy_lists_the_hostname_option(capsys):
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["ct", "destroy", "--help"])
+
+    assert exited.value.code == 0
+    assert "-h, --help" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("arguments", [["-h"], ["-h", "--prune"], ["--help"]])
+def test_a_bare_h_shows_the_help_of_destroy(arguments, capsys):
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["ct", "destroy", *arguments])
+
+    assert exited.value.code == 0
+    out = capsys.readouterr().out
+    assert out.startswith("usage: proxmox ct destroy")
+    assert "-h, --help" in out and "--hostname NAME" in out
+
+
+def test_the_long_hostname_option_needs_a_name(capsys):
+    with pytest.raises(SystemExit) as exited:
+        cli.main(["ct", "destroy", "--hostname"])
+
+    assert exited.value.code == 2
+    assert "argument --hostname: expected one argument" in capsys.readouterr().err
+
+
+def test_destroy_by_id_does_not_ask_for_the_id_again(pve, monkeypatch, capsys):
+    _, api = destroy_node(pve)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("asked for the ID again"))
+
+    assert cli.main(["ct", "destroy", "--id", "100"]) == 0
+
+    assert [method for method, _, _ in api.writes] == ["DELETE"]
+    assert "Type the ID" not in capsys.readouterr().err
+
+
+def test_destroy_by_hostname_and_by_file_still_ask_for_the_id(pve, config, monkeypatch, capsys):
+    _, api = destroy_node(pve)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(isatty=lambda: False))
+
+    assert cli.main(["ct", "destroy", "--hostname", "alma", "--yes"]) == 1
+    assert cli.main(["ct", "destroy", config, "--yes"]) == 1
+
+    assert capsys.readouterr().err.count("cannot ask for the ID here") == 2
+    assert api.writes == []

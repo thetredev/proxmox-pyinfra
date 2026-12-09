@@ -52,6 +52,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _error(f"cannot write the log file {options.log_file}: {exc.strerror or exc}")
         return EXIT_ERROR
     args = parse_arguments(arguments)
+    args.yes, args.force = options.yes, options.force
     try:
         return getattr(commands, commands.COMMANDS[args.run])(args, Reporter(options.verbosity))
     except ApplyInterrupted as exc:

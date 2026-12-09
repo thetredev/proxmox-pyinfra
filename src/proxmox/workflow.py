@@ -1,7 +1,7 @@
-"""What ``proxmox ct ... --apply`` does after the plan, step by step.
+"""What ``proxmox ct apply`` does after the plan, step by step.
 
 Apply the plan (and once more if something is left), run the ``bootstrap`` block of a new CT,
-and boot the CT if that is wanted. Nothing follows an apply
+boot the CT if that is wanted, then configure its inside with pyinfra. Nothing follows an apply
 that did not succeed. The command line's choices come in as ``ApplyOptions``; messages go to
 ``reporter`` (standard error), results are exit statuses.
 """
@@ -31,10 +31,11 @@ from proxmox.tasks import ApplyError
 class ApplyOptions:
     """What the command line asks of an apply (see ``proxmox ct --help``)."""
 
-    force: bool = False  # apply a stored plan even if the node changed (plan again)
+    replan: bool = False  # apply a diff file even if the node changed (plan again)
     boot: bool = False  # boot the CT afterwards, whatever `boot` says
     bootstrap: bool = False  # run the bootstrap block for an existing CT too
     bootstrap_internet: bool | None = None  # overrides `bootstrap { internet { check } }`
+    configure: Path | None = None  # the infra dir to configure the CT with afterwards
     ping: str | None = None  # the host to ping for internet access
     confirm: Confirm = lambda guest: True  # is an existing CT with the same hostname meant?
     confirm_offline: ConfirmOffline | None = None  # run boot scripts without internet?
@@ -50,20 +51,29 @@ class Connection:
 
 
 def apply_and_report(plan: Plan, node: Connection, options: ApplyOptions, reporter: Reporter) -> int:
-    """Apply (and apply again if something is left), then bootstrap and boot the CT.
+    """Apply (and apply again if something is left), then bootstrap, boot and configure the CT.
 
-    ``boot = true`` or ``options.boot`` boot it, with the CT ID the apply returned (also known for
-    a CT that was just created). The inside of the CT is never configured here: that is
-    ``proxmox ct configure``.
+    ``boot = true``, ``options.boot`` or ``options.configure`` (which needs a running CT) boot it,
+    with the CT ID the apply returned (also known for a CT that was just created).
     """
     status, vmid = apply_rounds(plan, node, options, reporter)
     if status != 0 or vmid is None:
         return status
     bootstrapped = run_bootstrap(plan, node, vmid, options, reporter)
-    wants_running = plan.desired.get("boot") or options.boot
+    wants_running = plan.desired.get("boot") or options.boot or options.configure is not None
     if wants_running and not bootstrapped:
         start_ct(node.client, plan.node, vmid, progress=reporter)
-    return status
+    if options.configure is None:
+        return status
+    reporter(f"\nConfiguring CT {vmid} with {options.configure} ...")
+    return configure_ct(
+        node,
+        reporter,
+        infra=options.configure,
+        vmid=vmid,
+        just_booted=True,
+        ping=options.ping or INTERNET_HOST,
+    )
 
 
 def run_bootstrap(plan: Plan, node: Connection, vmid: int, options: ApplyOptions, reporter: Reporter) -> bool:
@@ -102,7 +112,7 @@ def run_bootstrap(plan: Plan, node: Connection, vmid: int, options: ApplyOptions
 
 def apply_rounds(plan: Plan, node: Connection, options: ApplyOptions, reporter: Reporter) -> tuple[int, int | None]:
     """Apply the plan, then plan again and apply what is left; (exit status, CT ID)."""
-    result = _apply(plan, node, options.force, options.confirm, reporter)
+    result = _apply(plan, node, options.replan, options.confirm, reporter)
     if result.executed == 0:
         return 0, result.vmid
     if result.remaining:
@@ -182,12 +192,14 @@ def configure_ct(
     wait_timeout: float = DEFAULT_WAIT_TIMEOUT,
     via: str = VIA_AUTO,
     start_stopped: Callable[[Guest], None] = lambda guest: None,
+    just_booted: bool = False,
     ping: str = INTERNET_HOST,
 ) -> int:
     """Run the configure routine (``proxmox ct configure``) with the given settings.
 
     A stopped CT is not waited for: ``start_stopped`` is asked whether it may be started (it
-    raises if not; by default it may); then it is started.
+    raises if not; by default it may); then it is started. ``just_booted``: the CT was started a moment ago, so the
+    cluster may still list it as stopped; it is not asked about and the wait finds out when it runs.
     """
     ssh = node.settings.ssh
     shell = node.shell
@@ -213,7 +225,7 @@ def configure_ct(
         progress=reporter,  # flushed at once: before pyinfra's own output
         via=via,
         node_login=NodeLogin(ssh.host, ssh.user, ssh.port) if ssh else None,
-        start=start,
+        start=None if just_booted else start,
         internet=(lambda guest: check_internet(shell.run, guest, ping)) if shell else None,
         internet_host=ping,
     )

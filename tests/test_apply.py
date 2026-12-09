@@ -159,7 +159,7 @@ def test_a_changed_node_stops_the_apply_without_force():
 
     assert raised.value.lines == ["memory.dedicated: was 256 when planned, now 1024"]
     assert "nothing was applied" in str(raised.value)
-    assert "--force" in str(raised.value)
+    assert "--replan" in str(raised.value)
     assert api.writes == []
 
 
@@ -170,7 +170,7 @@ def test_force_plans_the_configuration_again_and_applies_that():
     result, messages, _ = run(drifted_plan(), api, force=True)
 
     assert result.replanned is True
-    assert any("(--force)" in message for message in messages)
+    assert any("(--replan)" in message for message in messages)
     assert any("memory.dedicated: was 256 when planned, now 1024" in m for m in messages)
     memory_step = api.writes[0]
     assert memory_step[2]["memory"] == 512  # the configuration wins over the node and the plan
@@ -492,7 +492,7 @@ def test_every_http_method_is_used_for_its_step():
     ]
 
 
-# --- a plan file is executable data: only this CT may be touched ------------------------
+# --- a diff file is executable data: only this CT may be touched ------------------------
 
 
 @pytest.mark.parametrize(

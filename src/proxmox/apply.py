@@ -1,4 +1,4 @@
-"""Applying a stored plan, with the safety of a version control push.
+"""Applying a diff file, with the safety of a version control push.
 
 A plan is only applied if the node still looks like it did when the plan was made. If it does
 not, nothing happens (like ``git push`` to a remote that moved on) unless ``force`` is given;
@@ -70,7 +70,7 @@ class StateChangedError(ApplyError):
         details = "\n".join(f"  {line}" for line in lines)
         super().__init__(
             "the node changed since the plan was made; nothing was applied "
-            f"(--force plans the configuration again and applies that):\n{details}"
+            f"(--replan plans the configuration again and applies that):\n{details}"
         )
 
 
@@ -79,7 +79,7 @@ class ApplyResult:
     vmid: int | None
     executed: int  # how many steps ran
     remaining: list[Change]  # what still differs afterwards (empty: the CT matches the config)
-    replanned: bool  # True if --force planned the configuration again
+    replanned: bool  # True if --replan planned the configuration again
 
 
 @dataclass(slots=True)
@@ -87,7 +87,7 @@ class Drift:
     """How the node differs from the state the plan was made from."""
 
     lines: list[str]  # what changed (empty: nothing)
-    blocked: str | None  # a reason that --force cannot override
+    blocked: str | None  # a reason that --replan cannot override
     api_digest: str | None  # Proxmox's current digest of the CT config
 
 
@@ -165,7 +165,7 @@ def _verified_plan(
     if not force:
         raise StateChangedError(drift.lines)
 
-    progress("The node changed since the plan was made (--force):")
+    progress("The node changed since the plan was made (--replan):")
     progress("\n".join(f"  {line}" for line in drift.lines))
     progress("Planning the stored configuration again against the node as it is now.\n")
     desired = dict(plan.desired)
@@ -269,7 +269,7 @@ def _substitute(step: Step, vmid: int) -> Step:
 
 
 def _validate_steps(steps: list[Step], node: str | None, vmid: int) -> None:
-    """A plan file is executable data: only calls on this CT (or its creation) are allowed."""
+    """A diff file is executable data: only calls on this CT (or its creation) are allowed."""
     base = f"nodes/{node}/lxc"
     for step in steps:
         if step.method not in _METHODS:

@@ -937,7 +937,7 @@ def test_configure_needs_an_identity(infra):
     with pytest.raises(PlanError) as error:
         run_configure(infra, FakeApi(online_responses()), vmid=None)
     assert str(error.value) == (
-        "nothing says which CT is meant: give --id or --hostname, or put vmid or hostname in "
+        "nothing says which CT is meant: set vmid or hostname in the configuration file, or in "
         f"{infra.resolve() / 'ct.hcl'}"
     )
 
