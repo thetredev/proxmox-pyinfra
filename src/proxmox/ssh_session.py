@@ -53,17 +53,7 @@ class PublicKeySession(SshParamikoSession):
         return client
 
     def _agent_key(self, agent: paramiko.Agent) -> paramiko.AgentKey:
-        try:
-            fields = self.public_key_file.read_text(encoding="utf-8").split()
-            wanted = base64.b64decode(fields[1], validate=True)
-        except (OSError, IndexError, ValueError) as exc:
-            raise ShellError(f"{self.public_key_file} is not an OpenSSH public key file") from exc
-        for key in agent.get_keys():
-            if key.asbytes() == wanted:
-                return key
-        raise ShellError(
-            f"the SSH agent has no private key for {self.public_key_file}; load it with ssh-add (is SSH_AUTH_SOCK set?)"
-        )
+        return find_agent_key(agent, self.public_key_file)
 
     def run(
         self,
@@ -157,6 +147,30 @@ class _Stream:
 def _short(command: list[str]) -> str:
     text = shlex.join(command)
     return f"`{text}`" if len(text) <= 80 else f"`{text[:77]}...`"
+
+
+def find_agent_key(agent: paramiko.Agent, public_key_file: Path) -> paramiko.AgentKey:
+    """The agent's private key that belongs to the public key file; ShellError if there is none."""
+    try:
+        fields = public_key_file.read_text(encoding="utf-8").split()
+        wanted = base64.b64decode(fields[1], validate=True)
+    except (OSError, IndexError, ValueError) as exc:
+        raise ShellError(f"{public_key_file} is not an OpenSSH public key file") from exc
+    for key in agent.get_keys():
+        if key.asbytes() == wanted:
+            return key
+    raise ShellError(
+        f"the SSH agent has no private key for {public_key_file}; load it with ssh-add (is SSH_AUTH_SOCK set?)"
+    )
+
+
+def agent_has_key(public_key_file: Path) -> None:
+    """Return if the SSH agent holds the private key of the public key file; else raise ShellError."""
+    agent = paramiko.Agent()
+    try:
+        find_agent_key(agent, public_key_file)
+    finally:
+        agent.close()
 
 
 def connect_with_public_key(config: SshConfig) -> PublicKeySession:

@@ -1,7 +1,7 @@
 """The human-readable form of a plan."""
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from proxmox.ct_model import reboot_note
@@ -129,6 +129,11 @@ def _change_lines(plan: Plan, change: Change, color: bool) -> list[str]:
 def _check_line(check: Check, color: bool) -> str:
     text = sanitize(f"[{_CHECK_LABELS[check.status]}] {check.subject}: {check.detail}")
     return f"  {_CHECK_COLORS[check.status]}{text}{_RESET}" if color else f"  {text}"
+
+
+def render_checks(checks: Sequence[Check], *, color: bool = False) -> str:
+    """Checks as lines (``[ok]``, ``[FAILED]``, ``[unchecked]``), as the plan shows them."""
+    return "\n".join(_check_line(check, color) for check in checks)
 
 
 def bootstrap_lines(block: Mapping[str, Any]) -> list[str]:

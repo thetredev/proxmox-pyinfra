@@ -15,6 +15,7 @@ order.
 """
 
 import argparse
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,6 +88,21 @@ def _usage_error(message: str) -> str:
     return f"proxmox: error: {message}"
 
 
+_ALIAS_MARK = re.compile(r"\[\[(.+?)\]\]")  # [[man]] in a help text: shown like a command name (coloured on a terminal)
+
+
+class _Formatter(argparse.HelpFormatter):
+    """Help formatter of every parser: ``\\n`` in a help text starts a line, ``[[name]]`` is a command name."""
+
+    def _split_lines(self, text: str, width: int) -> list[str]:
+        theme = self._theme  # ty: ignore[missing-attribute]
+        text = _ALIAS_MARK.sub(lambda mark: f"{theme.action}{mark[1]}{theme.reset}", text)
+        lines: list[str] = []
+        for paragraph in text.split("\n"):
+            lines += super()._split_lines(paragraph, width)
+        return lines
+
+
 class _Parser(argparse.ArgumentParser):
     """Every parser of the tool: never has argparse's own ``-h`` (``add_global_options`` adds it, with the rest).
 
@@ -95,6 +111,7 @@ class _Parser(argparse.ArgumentParser):
 
     def __init__(self, *args, **kwargs):
         kwargs["add_help"] = False
+        kwargs.setdefault("formatter_class", _Formatter)
         super().__init__(*args, **kwargs)
 
 
@@ -104,7 +121,8 @@ def _all_parsers(parser: argparse.ArgumentParser) -> list[argparse.ArgumentParse
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             for child in action.choices.values():
-                found += _all_parsers(child)
+                if not any(child is known for known in found):  # an alias names the same parser again
+                    found += _all_parsers(child)
     return found
 
 
@@ -209,9 +227,16 @@ _WAIT_TIMEOUT_HELP = (
 )
 
 
-def _leaf(subparsers: argparse._SubParsersAction, name: str, run: str, help_text: str) -> argparse.ArgumentParser:
+def _leaf(
+    subparsers: argparse._SubParsersAction, name: str, run: str, help_text: str, aliases: Sequence[str] = ()
+) -> argparse.ArgumentParser:
     """A command that does something: its parser gets the options of every command and its ``run`` name."""
-    parser = subparsers.add_parser(name, help=help_text.split(". ", maxsplit=1)[0].rstrip("."), description=help_text)
+    summary = help_text.split(". ", maxsplit=1)[0].rstrip(".")
+    if aliases:  # `doc (man)` would be the label; the name stands alone and the aliases get a line of their own
+        summary += "\nAlias: " + ", ".join(f"[[{alias}]]" for alias in aliases)
+    parser = subparsers.add_parser(name, aliases=aliases, help=summary, description=help_text)
+    if aliases:
+        subparsers._choices_actions[-1].metavar = name
     parser.set_defaults(run=run)
     return parser
 
@@ -489,9 +514,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
-    version = subparsers.add_parser("version", help="print the version of this tool")
+    version = subparsers.add_parser(
+        "version",
+        help="print the version of this tool",
+        description="Print the version of this tool, as pyproject.toml says.",
+    )
     version.set_defaults(run="version")
 
+    _leaf(
+        subparsers,
+        "check",
+        "check",
+        "Check that the setup works: the .env file / environment, the PVE API, the SSH agent and the SSH login "
+        "to the node (a quick `echo`), and the tools the node and this machine need. Changes nothing.",
+    )
+    docs = _leaf(
+        subparsers,
+        "doc",
+        "doc",
+        "Show the manual page (proxmox(1)) with man. The page is part of the installation. "
+        "`proxmox man` does the same.",
+        aliases=["man"],
+    )
+    manual = docs.add_subparsers(dest="subcommand", metavar="SUBCOMMAND")
+    _leaf(
+        manual,
+        "install",
+        "doc_install",
+        "Install the manual page where man finds it, so that `man proxmox` works: into your own man "
+        "directory if man searches one (usually ~/.local/share/man), else, run as root, into "
+        "/usr/local/share/man.",
+    )
     _add_pve(subparsers)
 
     ct = subparsers.add_parser(

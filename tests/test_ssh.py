@@ -12,7 +12,7 @@ from proxmox import ssh
 from proxmox.config import Settings, SshConfig
 from proxmox.plan_model import CHECK_FAILED, CHECK_OK
 from proxmox.ssh import NodeShell, ShellError
-from proxmox.ssh_session import PublicKeySession, connect_with_public_key
+from proxmox.ssh_session import PublicKeySession, agent_has_key, connect_with_public_key
 
 PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl a@b"
 BLOB = base64.b64decode(PUBLIC_KEY.split()[1])
@@ -627,3 +627,15 @@ def test_the_agent_is_closed_after_the_login_even_if_it_fails(fake_paramiko, pub
         PublicKeySession("pve.example.invalid", "root", pubkey, 22, 5)
 
     assert FakeAgent.closed == 1 and FakeAgent.open_now == 0
+
+
+def test_agent_has_key_returns_when_the_agent_holds_the_key(fake_paramiko, pubkey):
+    agent_has_key(pubkey)
+    assert FakeAgent.closed == 1
+
+
+def test_agent_has_key_raises_and_closes_the_agent_without_it(fake_paramiko, pubkey):
+    FakeAgent.keys = []
+    with pytest.raises(ShellError, match="no private key"):
+        agent_has_key(pubkey)
+    assert FakeAgent.closed == 1

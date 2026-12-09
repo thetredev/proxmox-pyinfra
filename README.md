@@ -25,6 +25,7 @@ $ proxmox ct apply alma.plan               # create or update the CT
 - **Bootstrap**: shell scripts that run once for a new CT, on the node and inside the booted CT.
 - **Configure the inside** of a CT with your own [pyinfra](https://github.com/pyinfra-dev/pyinfra) deploy,
   over SSH or `pct exec`.
+- **Setup check and manual**: `proxmox check` tries the API and SSH logins; `proxmox doc` shows the man page.
 - **Power commands and destroy**: start, shutdown, stop, restart and destroy a CT by ID or file.
 - **Safe by default**: API token login, verified TLS, strict SSH host keys, secrets never printed.
 
@@ -270,7 +271,58 @@ proxmox version
 
 # Print the currently running PVE version.
 proxmox pve version
+
+# Check the setup (.env / environment, PVE API, SSH agent, SSH login). Changes nothing.
+proxmox check
+
+# Show the manual page (`man` is the same command).
+proxmox doc
+proxmox man
 ```
+
+`proxmox check` reports one line per step and exits with 1 if one failed:
+
+```
+  [ok] environment: API login root@pam!proxmox-cli for pve.example.invalid
+  [ok] pve api: Proxmox VE 9.0.1, node(s): pve
+  [ok] ssh agent: holds the key of /home/me/.ssh/id_ed25519.pub
+  [ok] ssh login: root@pve.example.invalid:22 answered "hello from proxmox-cli"
+  [ok] lxc: raw LXC options are written over SSH as root@pve.example.invalid
+  [ok] node: pct: found; needed by bootstrap and `ct configure --via pct`
+  [unchecked] node: systemd-nspawn: not found on the node; needed by `chroot` bootstrap scripts (package systemd-container)
+```
+
+Every step runs, whatever failed before (only a step that needs a failed one is `unchecked`). The
+failed ones are listed again at the end, and the exit status is 0 if none failed, else 1.
+
+`unchecked` means a step could not be tried (no `PROXMOX_SSH_PUBKEY`, no SSH agent) or is optional.
+Only the PVE API is read and only `echo`, `id` and `command -v` run on the node.
+
+### Manual page
+
+`proxmox doc` (or `proxmox man`) opens the manual page `proxmox(1)` with `man -l`. The page is part
+of the installation and needs no `MANPATH` setup. It lists every command and option, the
+environment variables, the files, the exit status, and the full reference of the CT definition
+(`configs/ct.hcl`).
+
+To read it with a plain `man proxmox`, install it:
+
+```
+# For you: into ~/.local/share/man (or $XDG_DATA_HOME/man), if `man` searches it.
+proxmox doc install
+
+# For everyone: into /usr/local/share/man.
+sudo proxmox doc install
+```
+
+`proxmox man install` is the same. `manpath` says where `man` looks. If `man` searches no directory
+below your home directory (and making the directory does not change that), the command stops with
+an error that tells you to run it as root.
+
+The page is generated from the command line definition and `configs/*.hcl`, so it always matches
+the tool. When you change either in a checkout, regenerate it with
+`./genman.sh` in the repository root (a bash script that runs `uv run python -m proxmox.manpage` and rewrites
+`src/proxmox/data/proxmox.1`). Commit the result; a test fails if the page is stale.
 
 ### Containers: validate, plan, apply
 
