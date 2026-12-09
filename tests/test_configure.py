@@ -26,6 +26,7 @@ from proxmox.configure import (
     NodeLogin,
     Online,
     Target,
+    _no_ssh_address,
     build_argv,
     candidate_addresses,
     check_infra_dir,
@@ -35,10 +36,13 @@ from proxmox.configure import (
     configure,
     describe_connection,
     find_ct,
+    find_ssh_address,
     has_global_address,
     identity_from_hcl,
+    interface_addresses,
     inventory_has_hosts,
     inventory_name,
+    is_internal,
     network_interfaces,
     pct_inventory_name,
     pick_address,
@@ -58,8 +62,8 @@ INTERFACES = f"{CT}/interfaces"
 STATE = f"{CT}/status/current"
 ALMA = Guest(vmid=100, name="alma", node="pve", kind="lxc", status="running")
 LO = {"name": "lo", "inet": "127.0.0.1/8", "inet6": "::1/128"}
-ETH0 = {"name": "eth0", "hwaddr": "bc:24:11:00:00:01", "inet": "192.0.2.10/24"}
-ETH1 = {"name": "eth1", "hwaddr": "bc:24:11:00:00:02", "inet6": "2001:db8::10/64"}
+ETH0 = {"name": "eth0", "hwaddr": "bc:24:11:00:00:01", "inet": "192.168.0.10/24"}
+ETH1 = {"name": "eth1", "hwaddr": "bc:24:11:00:00:02", "inet6": "fd00::10/64"}
 
 
 def resources(status: str = "running", *, vmid: int = 100, name: str = "alma") -> list[dict]:
@@ -273,8 +277,8 @@ QEMU_STYLE = {  # like the QEMU guest agent
     "hardware-address": "bc:24:11:00:00:01",
     "ip-addresses": [
         {"ip-address": "fe80::1", "ip-address-type": "ipv6", "prefix": 64},
-        {"ip-address": "2001:db8::10", "ip-address-type": "ipv6", "prefix": 64},
-        {"ip-address": "192.0.2.10", "ip-address-type": "ipv4", "prefix": 24},
+        {"ip-address": "fd00::10", "ip-address-type": "ipv6", "prefix": 64},
+        {"ip-address": "192.168.0.10", "ip-address-type": "ipv4", "prefix": 24},
     ],
 }
 
@@ -282,25 +286,25 @@ QEMU_STYLE = {  # like the QEMU guest agent
 @pytest.mark.parametrize(
     ("entry", "expected"),
     [
-        ({"inet": "192.0.2.10/24"}, True),
-        ({"inet6": "2001:db8::10/64"}, True),
-        ({"inet": "192.0.2.10/24", "inet6": "2001:db8::10/64"}, True),
+        ({"inet": "192.168.0.10/24"}, True),
+        ({"inet6": "fd00::10/64"}, True),
+        ({"inet": "192.168.0.10/24", "inet6": "fd00::10/64"}, True),
         ({"inet": "169.254.1.2/16"}, False),
         ({"inet6": "fe80::1/64"}, False),
         ({"inet": "169.254.1.2/16", "inet6": "fe80::1/64"}, False),
-        ({"inet": "169.254.1.2/16", "inet6": "2001:db8::10/64"}, True),
-        ({"inet6": "fe80::1/64", "inet": "192.0.2.10/24"}, True),
+        ({"inet": "169.254.1.2/16", "inet6": "fd00::10/64"}, True),
+        ({"inet6": "fe80::1/64", "inet": "192.168.0.10/24"}, True),
         ({"inet": "127.0.0.1/8", "inet6": "::1/128"}, False),
         ({"inet": "0.0.0.0"}, False),
         ({}, False),
         ({"name": "eth0", "inet": None}, False),
         ({"inet": "not an address"}, False),
-        ({"inet": ["garbage", "192.0.2.10/24"]}, True),
-        ({"inet6": "fe80::1/64 2001:db8::10/64"}, True),
-        ({"inet6": "fe80::1/64,2001:db8::10/64"}, True),
+        ({"inet": ["garbage", "192.168.0.10/24"]}, True),
+        ({"inet6": "fe80::1/64 fd00::10/64"}, True),
+        ({"inet6": "fe80::1/64,fd00::10/64"}, True),
         (QEMU_STYLE, True),
         ({"ip-addresses": [{"ip-address": "fe80::1"}, {"prefix": 64}, "junk"]}, False),
-        ({"ip_addresses": [{"ip-address": "192.0.2.10"}]}, True),
+        ({"ip_addresses": [{"ip-address": "192.168.0.10"}]}, True),
         ({"ip-addresses": None}, False),
     ],
 )
@@ -317,8 +321,8 @@ def test_network_interfaces_are_the_live_ones_without_loopback():
 
 def test_pick_address_follows_the_given_order():
     interfaces = [LO, ETH1, ETH0]
-    assert pick_address(interfaces, ["eth0", "eth1"]) == "192.0.2.10"
-    assert pick_address(interfaces, ["eth1", "eth0"]) == "2001:db8::10"
+    assert pick_address(interfaces, ["eth0", "eth1"]) == "192.168.0.10"
+    assert pick_address(interfaces, ["eth1", "eth0"]) == "fd00::10"
 
 
 def test_pick_address_prefers_ipv4_and_skips_link_local():
@@ -326,7 +330,7 @@ def test_pick_address_prefers_ipv4_and_skips_link_local():
     assert pick_address([entry], ["eth0"]) == "2001:db8::5"
     entry = {"name": "eth0", "inet6": "2001:db8::5/64", "inet": "192.0.2.5/24"}
     assert pick_address([entry], ["eth0"]) == "192.0.2.5"
-    assert pick_address([QEMU_STYLE], ["eth0"]) == "192.0.2.10"
+    assert pick_address([QEMU_STYLE], ["eth0"]) == "192.168.0.10"
 
 
 def test_pick_address_ignores_interfaces_not_in_the_order():
@@ -347,7 +351,7 @@ def test_an_online_ct_does_not_wait():
     online, messages, clock = wait(api)
 
     assert online == Online(ALMA, [LO, ETH0, ETH1], ["eth0", "eth1"])
-    assert messages == ["CT 100 - alma is running and online (eth0 192.0.2.10, eth1 2001:db8::10)"]
+    assert messages == ["CT 100 - alma is running and online (eth0 192.168.0.10, eth1 fd00::10)"]
     assert clock.sleeps == []
     assert api.writes == []
 
@@ -363,7 +367,7 @@ def test_the_qemu_agent_style_answer_is_understood():
     api = FakeApi({"cluster/resources": resources(), INTERFACES: [LO, QEMU_STYLE]})
     online, messages, _ = wait(api)
     assert online.waited_for == ["eth0"]
-    assert messages == ["CT 100 - alma is running and online (eth0 192.0.2.10)"]
+    assert messages == ["CT 100 - alma is running and online (eth0 192.168.0.10)"]
 
 
 def test_reasons_are_printed_once_each_in_order():
@@ -381,7 +385,7 @@ def test_reasons_are_printed_once_each_in_order():
     assert messages == [
         "Waiting for CT 100 - alma: CT is stopped",
         "Waiting for CT 100 - alma: no interface has an address yet (eth0, eth1)",
-        "CT 100 - alma is running and online (eth0 192.0.2.10, eth1 2001:db8::10)",
+        "CT 100 - alma is running and online (eth0 192.168.0.10, eth1 fd00::10)",
     ]
     assert clock.sleeps == [WAIT_INTERVAL] * 4
     assert api.writes == []  # the CT is never started
@@ -393,7 +397,7 @@ def test_one_interface_with_an_address_is_enough():
     online, messages, clock = wait(FakeApi(responses))
 
     assert online.waited_for == ["eth0"]
-    assert messages == ["CT 100 - alma is running and online (eth0 192.0.2.10)"]
+    assert messages == ["CT 100 - alma is running and online (eth0 192.168.0.10)"]
     assert clock.sleeps == []
 
 
@@ -657,7 +661,7 @@ def test_argv_with_the_user_inventory(infra):
 def test_argv_with_the_generated_inventory(infra):
     argv = build_argv(
         infra=infra,
-        target=Target(ALMA, "2001:db8::10"),
+        target=Target(ALMA, "fd00::10"),
         user_inventory=False,
         ssh_user="admin",
         ssh_port=2222,
@@ -671,9 +675,9 @@ def test_argv_with_the_generated_inventory(infra):
         "deploy.py",
         *PVE_DATA,
         DATA_FLAG,
-        "pve_address=2001:db8::10",
+        "pve_address=fd00::10",
         DATA_FLAG,
-        "ssh_hostname=2001:db8::10",
+        "ssh_hostname=fd00::10",
         DATA_FLAG,
         "ssh_user=admin",
         DATA_FLAG,
@@ -687,7 +691,7 @@ def test_argv_with_the_generated_inventory(infra):
 def test_extras_are_appended_last_unchanged(infra, extra):
     argv = build_argv(
         infra=infra,
-        target=Target(ALMA, "192.0.2.10"),
+        target=Target(ALMA, "192.168.0.10"),
         user_inventory=False,
         ssh_user="root",
         ssh_port=22,
@@ -701,7 +705,7 @@ def test_argv_uses_ct_id_for_unusable_hostnames(infra):
     guest = Guest(vmid=100, name="a@b", node="pve", kind="lxc", status="running")
     argv = build_argv(
         infra=infra,
-        target=Target(guest, "192.0.2.10"),
+        target=Target(guest, "192.168.0.10"),
         user_inventory=False,
         ssh_user="root",
         ssh_port=22,
@@ -818,14 +822,14 @@ def test_configure_runs_pyinfra_with_the_generated_inventory(infra, monkeypatch)
     assert status == 3
     ((argv, cwd, env),) = runner.calls
     assert argv[3:5] == ["alma", "deploy.py"]
-    assert "ssh_hostname=192.0.2.10" in argv
+    assert "ssh_hostname=192.168.0.10" in argv
     assert argv[-1] == "--dry"
     assert cwd == infra.resolve()
     assert env["KEEP_ME"] == "1"
     assert not set(STRIPPED_ENV) & set(env)
     assert messages == [
-        "CT 100 - alma is running and online (eth0 192.0.2.10, eth1 2001:db8::10)",
-        "Configuring CT 100 - alma on node pve via 192.0.2.10",
+        "CT 100 - alma is running and online (eth0 192.168.0.10, eth1 fd00::10)",
+        "Configuring CT 100 - alma on node pve via 192.168.0.10",
     ]
     assert api.writes == []
 
@@ -893,7 +897,7 @@ def test_configure_takes_the_address_from_the_wait(infra):
     run_configure(infra, api, runner=runner)
 
     assert [path for _, path, _ in api.requests].count(INTERFACES) == 2  # two polls, no more
-    assert "ssh_hostname=192.0.2.10" in runner.calls[0][0]
+    assert "ssh_hostname=192.168.0.10" in runner.calls[0][0]
 
 
 def test_configure_without_a_network_needs_an_address(infra):
@@ -1054,8 +1058,8 @@ def connector(connection=None, error=None):
 def test_ssh_responds_to_an_ssh_banner():
     connection = FakeConnection(b"SSH-2.0-OpenSSH_9.9\r\n")
     connect = connector(connection)
-    assert ssh_responds("192.0.2.10", 2222, timeout=3, connect=connect) is True
-    assert connect.calls == [(("192.0.2.10", 2222), 3)]
+    assert ssh_responds("192.168.0.10", 2222, timeout=3, connect=connect) is True
+    assert connect.calls == [(("192.168.0.10", 2222), 3)]
     assert connection.timeouts == [3]
 
 
@@ -1071,12 +1075,12 @@ def test_ssh_responds_to_an_ssh_banner():
     ],
 )
 def test_ssh_does_not_respond(connect):
-    assert ssh_responds("192.0.2.10", 22, connect=connect) is False
+    assert ssh_responds("192.168.0.10", 22, connect=connect) is False
 
 
 def test_ssh_responds_uses_the_socket_module_by_default():
     with pytest.raises(AssertionError, match="network connection"):  # the guard of conftest
-        ssh_responds("192.0.2.10", 22)
+        ssh_responds("192.168.0.10", 22)
 
 
 def local_server(banner: bytes | None):
@@ -1114,7 +1118,7 @@ def test_pct_inventory_name():
     assert pct_inventory_name(ALMA) == "@pve_lxc/pve/100"
 
 
-def choose(via, address="192.0.2.10", *, probe=ssh_answers, login=LOGIN, port=22):
+def choose(via, address="192.168.0.10", *, probe=ssh_answers, login=LOGIN, port=22):
     messages: list[str] = []
     probed: list[tuple[str, int]] = []
 
@@ -1136,15 +1140,15 @@ def choose(via, address="192.0.2.10", *, probe=ssh_answers, login=LOGIN, port=22
 
 def test_auto_uses_ssh_when_it_answers():
     target, messages, probed = choose("auto", port=2222)
-    assert target == Target(ALMA, "192.0.2.10")
+    assert target == Target(ALMA, "192.168.0.10")
     assert messages == []
-    assert probed == [("192.0.2.10", 2222)]
+    assert probed == [("192.168.0.10", 2222)]
 
 
 def test_auto_falls_back_to_pct_when_ssh_does_not_answer():
-    target, messages, _ = choose("auto", "2001:db8::10", probe=ssh_silent)
+    target, messages, _ = choose("auto", "fd00::10", probe=ssh_silent)
     assert target == Target(ALMA, None, VIA_PCT, LOGIN)
-    assert messages == ["No SSH server answers on [2001:db8::10]:22; falling back to pct exec"]
+    assert messages == ["No SSH server answers on [fd00::10]:22; falling back to pct exec"]
 
 
 def test_auto_falls_back_to_pct_without_an_address():
@@ -1156,7 +1160,7 @@ def test_auto_falls_back_to_pct_without_an_address():
 
 def test_ssh_is_not_probed_when_forced():
     target, messages, probed = choose("ssh", probe=ssh_silent)
-    assert target == Target(ALMA, "192.0.2.10")
+    assert target == Target(ALMA, "192.168.0.10")
     assert probed == [] and messages == []
 
 
@@ -1187,7 +1191,7 @@ def test_choose_connection_probes_with_ssh_responds_by_default():
         choose_connection(
             ALMA,
             via="auto",
-            addresses=["192.0.2.10"],
+            addresses=["192.168.0.10"],
             ssh_port=22,
             node_login=LOGIN,
             progress=print,
@@ -1195,7 +1199,7 @@ def test_choose_connection_probes_with_ssh_responds_by_default():
 
 
 def test_describe_connection():
-    assert describe_connection(Target(ALMA, "192.0.2.10")) == "192.0.2.10"
+    assert describe_connection(Target(ALMA, "192.168.0.10")) == "192.168.0.10"
     assert describe_connection(Target(ALMA, None)) == "inventories/host.py"
     login = NodeLogin("2001:db8::1", "admin", 2222)
     assert describe_connection(Target(ALMA, None, VIA_PCT, login)) == ("pct exec through admin@[2001:db8::1]:2222")
@@ -1262,8 +1266,7 @@ def test_configure_falls_back_to_pct_exec(infra):
     assert "ssh_hostname=pve.example.invalid" in argv
     assert "pve_address=" in argv
     assert messages[1:] == [
-        "No SSH server answers on 192.0.2.10:22; trying the next address",
-        "No SSH server answers on [2001:db8::10]:22; falling back to pct exec",
+        "No SSH server answers in CT 100 - alma; falling back to pct exec",
         "Configuring CT 100 - alma on node pve via pct exec through root@pve.example.invalid:22",
     ]
 
@@ -1411,7 +1414,7 @@ def test_the_wait_goes_on_until_the_ping_works():
     assert messages == [
         "Waiting for CT 100 - alma: no internet access yet: ping google.com hung for 30 seconds",
         "CT 100 - alma can reach google.com",
-        "CT 100 - alma is running and online (eth0 192.0.2.10, eth1 2001:db8::10)",
+        "CT 100 - alma is running and online (eth0 192.168.0.10, eth1 fd00::10)",
     ]
     assert online.waited_for == ["eth0", "eth1"]
 
@@ -1465,45 +1468,45 @@ def test_configure_does_not_run_pyinfra_without_internet(infra):
 
 # --- SSH on every interface before pct exec ---------------------------------------------
 
-ETH0_BOTH = {"name": "eth0", "inet6": "2001:db8::10/64", "inet": "192.0.2.10/24"}
+ETH0_BOTH = {"name": "eth0", "inet6": "fd00::10/64", "inet": "192.168.0.10/24"}
 ETH1_V6 = {"name": "eth1", "inet6": "2001:db8:1::10/64", "inet": "169.254.1.1/16"}
 
 
 def test_candidate_addresses_cover_all_interfaces_in_order():
     interfaces = [LO, ETH1_V6, ETH0_BOTH]
-    assert candidate_addresses(interfaces, ["eth0", "eth1"]) == ["192.0.2.10", "2001:db8::10", "2001:db8:1::10"]
+    assert candidate_addresses(interfaces, ["eth0", "eth1"]) == ["192.168.0.10", "fd00::10", "2001:db8:1::10"]
     assert candidate_addresses(interfaces, ["eth1"]) == ["2001:db8:1::10"]
     assert candidate_addresses(interfaces, []) == []
-    assert candidate_addresses([ETH0_BOTH, ETH0_BOTH], ["eth0", "eth0"]) == ["192.0.2.10", "2001:db8::10"]
+    assert candidate_addresses([ETH0_BOTH, ETH0_BOTH], ["eth0", "eth0"]) == ["192.168.0.10", "fd00::10"]
 
 
 def test_the_next_address_is_tried_when_ssh_does_not_answer_on_the_first():
     answering = {"2001:db8:1::10"}
     target, messages, probed = choose(
         "auto",
-        ["2001:db8::10", "2001:db8:1::10", "192.0.2.5"],
+        ["fd00::10", "2001:db8:1::10", "192.0.2.5"],
         probe=lambda address, port: address in answering,
     )
 
     assert target == Target(ALMA, "2001:db8:1::10")
-    assert probed == [("2001:db8::10", 22), ("2001:db8:1::10", 22)]  # the third is never tried
-    assert messages == ["No SSH server answers on [2001:db8::10]:22; trying the next address"]
+    assert probed == [("fd00::10", 22), ("2001:db8:1::10", 22)]  # the third is never tried
+    assert messages == ["No SSH server answers on [fd00::10]:22; trying the next address"]
 
 
 def test_pct_exec_is_the_last_resort_after_every_address():
-    target, messages, probed = choose("auto", ["192.0.2.10", "2001:db8::10"], probe=ssh_silent)
+    target, messages, probed = choose("auto", ["192.168.0.10", "fd00::10"], probe=ssh_silent)
 
     assert target == Target(ALMA, None, VIA_PCT, LOGIN)
-    assert [address for address, _ in probed] == ["192.0.2.10", "2001:db8::10"]
+    assert [address for address, _ in probed] == ["192.168.0.10", "fd00::10"]
     assert messages == [
-        "No SSH server answers on 192.0.2.10:22; trying the next address",
-        "No SSH server answers on [2001:db8::10]:22; falling back to pct exec",
+        "No SSH server answers on 192.168.0.10:22; trying the next address",
+        "No SSH server answers on [fd00::10]:22; falling back to pct exec",
     ]
 
 
 def test_forced_ssh_uses_the_first_address_without_probing():
-    target, _, probed = choose("ssh", ["192.0.2.10", "2001:db8::10"], probe=ssh_silent)
-    assert target == Target(ALMA, "192.0.2.10") and probed == []
+    target, _, probed = choose("ssh", ["192.168.0.10", "fd00::10"], probe=ssh_silent)
+    assert target == Target(ALMA, "192.168.0.10") and probed == []
 
 
 def test_configure_connects_to_the_second_interface_if_the_first_has_no_sshd(infra):
@@ -1512,13 +1515,13 @@ def test_configure_connects_to_the_second_interface_if_the_first_has_no_sshd(inf
 
     def ssh_probe(address, port):
         probed.append(address)
-        return address == "2001:db8::10"  # eth1 answers, eth0 does not
+        return address == "fd00::10"  # eth1 answers, eth0 does not
 
     run_configure(infra, FakeApi(online_responses()), runner=runner, ssh_probe=ssh_probe)
 
-    assert probed == ["192.0.2.10", "2001:db8::10"]
+    assert probed == ["192.168.0.10", "fd00::10"]
     argv = runner.calls[0][0]
-    assert "ssh_hostname=2001:db8::10" in argv and "pve_address=2001:db8::10" in argv
+    assert "ssh_hostname=fd00::10" in argv and "pve_address=fd00::10" in argv
 
 
 def test_an_explicit_address_is_the_only_one_tried(infra):
@@ -1552,3 +1555,94 @@ def test_configure_passes_the_ping_host_on(infra):
         infra, FakeApi(online_responses()), messages=messages, internet=lambda guest: None, internet_host="example.org"
     )
     assert "CT 100 - alma can reach example.org" in messages
+
+
+PUBLIC0 = {"name": "eth0", "hwaddr": "bc:24:11:00:00:03", "inet": "203.0.113.5/24"}
+PUBLIC1 = {"name": "eth1", "hwaddr": "bc:24:11:00:00:04", "inet6": "2001:db8::5/64"}
+
+
+@pytest.mark.parametrize(
+    ("address", "internal"),
+    [
+        ("10.1.2.3", True),
+        ("172.16.0.1", True),
+        ("172.31.255.1", True),
+        ("172.32.0.1", False),
+        ("192.168.5.5", True),
+        ("fd00::10", True),
+        ("fc00::1", True),
+        ("203.0.113.5", False),
+        ("2001:db8::5", False),
+    ],
+)
+def test_is_internal(address, internal):
+    assert is_internal(address) is internal
+
+
+def lookup(interfaces, *, probe, timeout: float = 10):
+    api = FakeApi({"cluster/resources": resources(), INTERFACES: interfaces})
+    online, _, _ = wait(api)
+    clock = Clock()
+    messages: list[str] = []
+    found = find_ssh_address(
+        PveReader(api),
+        online,
+        port=22,
+        timeout=timeout,
+        progress=messages.append,
+        timing=Timing(sleep=clock.sleep, monotonic=clock.monotonic),
+        ssh_probe=probe,
+    )
+    return found, messages, clock
+
+
+def test_interface_addresses_lists_each_interface_in_order():
+    online, _, _ = wait(FakeApi(online_responses()))
+    addresses = interface_addresses(online.interfaces, online.waited_for)
+    assert list(addresses.values()) == [["192.168.0.10"], ["fd00::10"]]
+
+
+def test_the_internal_address_is_preferred_over_a_public_one():
+    probed: list[str] = []
+
+    def probe(address, port):
+        probed.append(address)
+        return True
+
+    found, _, _ = lookup([LO, PUBLIC0, ETH1], probe=probe)
+    assert found == "fd00::10"
+    assert probed == ["fd00::10"]
+
+
+def test_internal_addresses_are_retried_until_the_timeout():
+    found, _, clock = lookup([LO, ETH0], probe=lambda a, p: False, timeout=5)
+    assert found is None
+    assert sum(clock.sleeps) == 5
+
+
+def test_a_single_public_interface_is_tried_after_the_internal_ones():
+    found, messages, _ = lookup([LO, ETH1, {**PUBLIC0, "name": "eth2"}], probe=lambda a, p: a == "203.0.113.5")
+    assert found == "203.0.113.5"
+    assert any("eth2 is the only interface with a public address" in m for m in messages)
+
+
+def test_several_public_interfaces_are_not_guessed():
+    probed: list[str] = []
+    found, messages, _ = lookup([LO, PUBLIC0, PUBLIC1], probe=lambda a, p: probed.append(a) or False, timeout=0)
+    assert found is None
+    assert probed == []
+    assert any("not guessing" in m for m in messages)
+
+
+def test_no_public_address_and_no_answer_is_none_without_a_message():
+    found, messages, _ = lookup([LO, ETH0], probe=lambda a, p: False, timeout=0)
+    assert found is None
+    assert messages == []
+
+
+def test_no_ssh_address_message_names_the_options():
+    online, _, _ = wait(FakeApi(online_responses()))
+    text = _no_ssh_address(ALMA, online, 10, 22)
+    assert "no SSH server answers on port 22 of CT 100 after 10 seconds" in text
+    empty, _, _ = wait(FakeApi({"cluster/resources": resources(), INTERFACES: [LO]}))
+    assert "has no network interface" in _no_ssh_address(ALMA, empty, 10, 22)

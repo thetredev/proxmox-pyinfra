@@ -37,7 +37,7 @@ DATA_FLAG = "--data"  # pyinfra 3.11.3: `--data KEY=VALUE`, may be repeated
 STRIPPED_ENV = ("PROXMOX_TOKEN_VALUE", "PROXMOX_TOKEN_NAME", "PROXMOX_USER", "PROXMOX_CA_BUNDLE")
 
 WAIT_INTERVAL = 2.0
-DEFAULT_WAIT_TIMEOUT = 300
+DEFAULT_WAIT_TIMEOUT = 10  # seconds: for the CT to be online, and for an SSH address to answer (see find_ssh_address)
 
 
 # How pyinfra reaches the CT with the generated inventory: over SSH to the CT, with `pct exec`
@@ -277,6 +277,85 @@ def candidate_addresses(interfaces: Sequence[Mapping[str, Any]], order: Sequence
             if entry.get("name") == name:
                 found += [address for address in _addresses(entry) if address not in found]
     return found
+
+
+# Addresses that are not on the internet: RFC 1918 (IPv4) and unique local addresses (IPv6, fc00::/7).
+_INTERNAL_NETWORKS = tuple(
+    ipaddress.ip_network(text) for text in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
+
+
+def is_internal(address: str) -> bool:
+    """Whether ``address`` is an RFC 1918 or a ULA address (the ones SSH should prefer)."""
+    ip = ipaddress.ip_address(address)
+    return any(ip in network for network in _INTERNAL_NETWORKS if network.version == ip.version)
+
+
+def interface_addresses(interfaces: Sequence[Mapping[str, Any]], order: Sequence[str]) -> dict[str, list[str]]:
+    """The usable addresses of each interface named in ``order`` (IPv4 first); interfaces without one are left out."""
+    found = {name: candidate_addresses(interfaces, [name]) for name in order}
+    return {name: addresses for name, addresses in found.items() if addresses}
+
+
+def find_ssh_address(
+    reader: PveReader,
+    online: Online,
+    *,
+    port: int,
+    timeout: float,
+    progress: Progress,
+    timing: Timing = DEFAULT_TIMING,
+    ssh_probe: Callable[[str, int], bool] | None = None,
+) -> str | None:
+    """The address of the CT on which an SSH server answers; internal addresses first. None: there is none.
+
+    1. RFC 1918 and ULA addresses (of the interfaces in natural order, IPv4 first) are probed, again
+       and again (the CT's addresses are read anew each time) until one answers or ``timeout`` seconds
+       are over (``0``: once).
+    2. If none answered, and exactly one interface has a public address, that lookup is cancelled and
+       the public address(es) of that interface get another ``timeout`` seconds. With several public
+       interfaces nothing says which one is meant, so none is tried.
+    """
+    probe = ssh_probe or ssh_responds
+
+    def attempt(current: Online, *, public: bool) -> str | None:
+        """Probe the internal (or the public) addresses once, interface by interface."""
+        for addresses in interface_addresses(current.interfaces, current.waited_for).values():
+            for address in addresses:
+                if is_internal(address) != public and probe(address, port):
+                    return address
+        return None
+
+    def keep_trying(current: Online, *, public: bool) -> str | None:
+        deadline = timing.monotonic() + timeout
+        while True:
+            address = attempt(current, public=public)
+            remaining = deadline - timing.monotonic()
+            if address is not None or remaining <= 0:
+                return address
+            timing.sleep(min(WAIT_INTERVAL, remaining))
+            refreshed = _poll(reader, current.guest)
+            current = refreshed if isinstance(refreshed, Online) else current
+
+    address = keep_trying(online, public=False)
+    if address is not None:
+        return address
+
+    # no internal address answered: look at the CT as it is now, and at its public addresses
+    latest = _poll(reader, online.guest)
+    latest = latest if isinstance(latest, Online) else online
+    public = {
+        name: [address for address in addresses if not is_internal(address)]
+        for name, addresses in interface_addresses(latest.interfaces, latest.waited_for).items()
+    }
+    public = {name: addresses for name, addresses in public.items() if addresses}
+    if len(public) != 1:
+        if public:
+            progress(f"No internal address answers SSH, and {len(public)} interfaces have a public one: not guessing")
+        return None
+    name = next(iter(public))
+    progress(f"No internal address answers SSH; {name} is the only interface with a public address: trying it")
+    return keep_trying(latest, public=True)
 
 
 def pick_address(interfaces: Sequence[Mapping[str, Any]], order: Sequence[str]) -> str | None:
@@ -604,6 +683,19 @@ def choose_connection(
     return Target(guest, None, VIA_PCT, node_login)
 
 
+def _no_ssh_address(guest: Guest, online: Online, timeout: float, port: int) -> str:
+    if not online.waited_for:
+        return (
+            f"CT {guest.vmid} has no network interface, so there is no address to connect to "
+            "(use --address or an inventory file)"
+        )
+    return (
+        f"no SSH server answers on port {port} of CT {guest.vmid} after {timeout:g} seconds (RFC 1918 / ULA "
+        "addresses first, then the only interface with a public address); use --address, --via pct, "
+        "--wait-timeout or an inventory file"
+    )
+
+
 def describe_connection(target: Target) -> str:
     """How pyinfra reaches the CT, for the progress output (never a secret)."""
     login = target.node_login
@@ -665,16 +757,29 @@ def configure(
     user_inventory = inventory_has_hosts(infra, run=probe)
     if user_inventory:
         target = Target(guest, None)
-    else:
+    elif address or via == VIA_PCT:
         target = choose_connection(
             guest,
             via=via,
-            addresses=[address] if address else candidate_addresses(online.interfaces, online.waited_for),
+            addresses=[address] if address else [],
             ssh_port=ssh_port,
             node_login=node_login,
             progress=progress,
             ssh_probe=ssh_probe,
         )
+    else:
+        found = find_ssh_address(
+            reader, online, port=ssh_port, timeout=wait_timeout, progress=progress, timing=timing, ssh_probe=ssh_probe
+        )
+        if found is not None:
+            target = Target(guest, found)
+        elif via == VIA_SSH:
+            raise PlanError(_no_ssh_address(guest, online, wait_timeout, ssh_port))
+        else:
+            progress(f"No SSH server answers in {_label(guest)}; falling back to pct exec")
+            target = choose_connection(
+                guest, via=VIA_PCT, addresses=[], ssh_port=ssh_port, node_login=node_login, progress=progress
+            )
 
     progress(f"Configuring {_label(guest)} on node {guest.node} via {describe_connection(target)}")
     argv = build_argv(

@@ -12,7 +12,7 @@ CT = "nodes/pve/lxc/100"
 RUNNING = {
     "cluster/resources": [{"type": "lxc", "vmid": 100, "name": "alma", "node": "pve", "status": "running"}],
     f"{CT}/config": {"hostname": "alma", "net0": "name=eth0,bridge=vmbr0,ip=dhcp,type=veth"},
-    f"{CT}/interfaces": [{"name": "eth0", "inet": "192.0.2.10/24"}],
+    f"{CT}/interfaces": [{"name": "eth0", "inet": "192.168.0.10/24"}],
 }
 
 
@@ -31,7 +31,7 @@ def test_defaults():
     assert args.config_file == Path("a.hcl") and args.infra == Path("dir")
     assert args.boot is False and args.address is None
     assert (args.ssh_user, args.ssh_port, args.wait_timeout) == ("root", 22, DEFAULT_WAIT_TIMEOUT)
-    assert args.wait_timeout == 300
+    assert args.wait_timeout == 10
     assert args.pyinfra_args == []
     assert args.via == "auto"
     assert args.run == "configure"
@@ -129,6 +129,16 @@ def runner(monkeypatch):
     return run
 
 
+def fake_timing() -> configure.Timing:
+    """A clock that only moves when something sleeps, so waiting costs no real time."""
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    return configure.Timing(sleep=sleep, monotonic=lambda: now[0])
+
+
 def no_inventory(argv, **kwargs):
     raise AssertionError("no inventory file, so no probe")
 
@@ -150,8 +160,8 @@ def test_pyinfra_exit_status_is_returned(pve, runner, infra, status, capsys):
     assert cwd == infra.resolve()
     assert "PROXMOX_TOKEN_VALUE" not in env
     out = capsys.readouterr().err
-    assert "CT 100 - alma is running and online (eth0 192.0.2.10)" in out
-    assert "Configuring CT 100 - alma on node pve via 192.0.2.10" in out
+    assert "CT 100 - alma is running and online (eth0 192.168.0.10)" in out
+    assert "Configuring CT 100 - alma on node pve via 192.168.0.10" in out
     assert pve.writes == []
 
 
@@ -221,7 +231,7 @@ def test_run_configure_uses_the_real_configure_function(pve, infra, monkeypatch)
     assert cli.main(["ct", "configure", "ct100.hcl", "--address", "h", "--infra", str(infra)]) == 5
     kwargs = calls[0]
     assert kwargs["vmid"] == 100 and kwargs["address"] == "h" and kwargs["extra"] == []
-    assert kwargs["wait_timeout"] == 300
+    assert kwargs["wait_timeout"] == 10
     kwargs["progress"]("hello")  # prints (flushed) before pyinfra's own output
 
 
@@ -280,7 +290,7 @@ def test_pct_fallback_without_ssh_settings_is_an_error(pve, infra, monkeypatch, 
     monkeypatch.setattr(
         workflow,
         "configure",
-        lambda **kwargs: original(**kwargs, probe=no_inventory, ssh_probe=lambda a, p: False),
+        lambda **kwargs: original(**kwargs, probe=no_inventory, ssh_probe=lambda a, p: False, timing=fake_timing()),
     )
     assert cli.main(["ct", "configure", "ct100.hcl", "--infra", str(infra)]) == 1
     err = capsys.readouterr().err

@@ -1070,7 +1070,7 @@ def test_configure_ct_runs_the_configure_routine(monkeypatch, pve_env, infra_dir
     status = workflow.configure_ct(node, Reporter(), infra=infra_dir, vmid=105)
 
     assert status == 3
-    assert (calls[0]["vmid"], calls[0]["via"], calls[0]["wait_timeout"]) == (105, "auto", 300)
+    assert (calls[0]["vmid"], calls[0]["via"], calls[0]["wait_timeout"]) == (105, "auto", 10)
     assert calls[0]["node_login"] == NodeLogin("pve.example.invalid", "root", 22)
     calls[0]["progress"]("hello")
 
@@ -1083,7 +1083,9 @@ def test_configure_boots_the_ct_and_then_configures_it(pve, infra_dir, tmp_path,
     out = capsys.readouterr().err
     assert boot_writes(api) == [BOOT_PATH]
     assert out.index("CT 100 - alma is running.") < out.index(f"Configuring CT 100 with {infra_dir.resolve()}")
-    assert configured == [{"infra": infra_dir.resolve(), "vmid": 100, "just_booted": True, "ping": "google.com"}]
+    assert configured == [
+        {"infra": infra_dir.resolve(), "vmid": 100, "just_booted": True, "ping": "google.com", "wait_timeout": 10}
+    ]
 
 
 def test_the_configure_shorthands(pve, infra_dir, tmp_path, configured):

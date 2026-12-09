@@ -584,7 +584,14 @@ the SSH login to the node of `PROXMOX_SSH_PUBKEY` must be configured, as for raw
 ping that fails or hangs (killed after 30 seconds) is not an error by itself: `configure` goes on
 waiting, within `--wait-timeout`, and the last reason is part of the timeout error. Without that
 SSH login the check is skipped, with a message. It polls every 2 seconds for up to `--wait-timeout`
-seconds (default 300; `0` looks once). Reading the CT's interfaces needs the `VM.Audit` privilege.
+seconds (default 10; `0` looks once). Reading the CT's interfaces needs the `VM.Audit` privilege.
+
+When `configure` connects over SSH it prefers internal addresses: RFC 1918 (`10/8`, `172.16/12`,
+`192.168/16`) and ULA (`fc00::/7`) addresses are probed first, again and again until one answers
+on the SSH port or `--wait-timeout` is over. Only then, if exactly one interface has a public
+address, that interface is tried for another `--wait-timeout` seconds. With several public
+interfaces nothing says which one is meant, so none is tried. If nothing answers, `--via ssh`
+is an error; `--via auto` falls back to `pct exec` through the node.
 
 ### Inventory and SSH
 

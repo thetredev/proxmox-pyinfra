@@ -23,7 +23,7 @@ lazy import requests
 lazy from proxmoxer import ResourceException
 
 from proxmox.config import ConfigError
-from proxmox.configure import DEFAULT_WAIT_TIMEOUT, INTERNET_HOST, WAIT_INTERVAL, check_internet
+from proxmox.configure import INTERNET_HOST, WAIT_INTERVAL, check_internet
 from proxmox.ct_raw import id_map
 from proxmox.ct_state import Guest, GuestStatus, PveReader
 from proxmox.ct_validation import MAX_SCRIPT_TIMEOUT, PING_HOST
@@ -37,6 +37,7 @@ log = logging.getLogger(__name__)
 
 ENTER_TIMEOUT = 120.0  # seconds that `pct exec` is retried before the CT counts as unreachable
 ENTER_POLL_INTERVAL = 1.0  # seconds between two tries of `pct exec`
+INTERNET_TIMEOUT = 300  # seconds the CT gets to reach the internet, unless `internet { timeout }` says otherwise
 SCRIPT_TIMEOUT = 1800  # seconds a script may run, unless `bootstrap { timeout }` says otherwise
 _MOUNT_PATH = re.compile(r"'([^']+)'")
 
@@ -50,7 +51,7 @@ class InternetCheck:
 
     check: bool = False
     host: str = INTERNET_HOST
-    timeout: float = DEFAULT_WAIT_TIMEOUT  # seconds; 0: look once
+    timeout: float = INTERNET_TIMEOUT  # seconds; 0: look once
 
 
 def internet_check(block: Mapping[str, Any], *, check: bool | None = None, host: str | None = None) -> InternetCheck:
@@ -62,7 +63,7 @@ def internet_check(block: Mapping[str, Any], *, check: bool | None = None, host:
     body = block.get("internet") or {}
     wanted = body.get("check", False) if check is None else check
     chosen = host if host is not None else body.get("host", INTERNET_HOST)
-    timeout = body.get("timeout", DEFAULT_WAIT_TIMEOUT)
+    timeout = body.get("timeout", INTERNET_TIMEOUT)
     if not isinstance(wanted, bool):
         raise ConfigError(f"bootstrap.internet: check must be true or false, got {wanted!r}")
     if not isinstance(chosen, str) or not PING_HOST.fullmatch(chosen):

@@ -116,7 +116,7 @@ cli.main                       global options, logging (report.configure_logging
 | `apply.py` | applying a plan (`ApplyInterrupted` on Ctrl-C), step validation, secret resolution |
 | `destroy.py`, `power.py` | destroying a CT; `start_ct`, `stop_ct`, `power_ct` |
 | `bootstrap.py` | `bootstrap` block, including the optional internet check and the ID map |
-| `configure.py` | `proxmox ct configure`: which CT, how to reach it, waiting until online, running pyinfra |
+| `configure.py` | `proxmox ct configure`: which CT, how to reach it, waiting until online (`--wait-timeout`, default `DEFAULT_WAIT_TIMEOUT` = 10; bootstrap's internet check keeps `bootstrap.INTERNET_TIMEOUT` = 300), choosing the SSH address (`find_ssh_address`: RFC 1918 / ULA addresses first, then the only interface with a public address; `--via ssh` errors if none answers, `auto` falls back to `pct exec`; applies to CT addresses, not `PROXMOX_HOST`), running pyinfra |
 | `pyinfra_connector.py` | the `@pve_lxc/<node>/<vmid>` pyinfra connector (`pct exec` over SSH) |
 | `pve_firewall_data.py` | generated name tables for the PVE firewall |
 

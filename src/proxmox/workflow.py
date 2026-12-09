@@ -37,6 +37,7 @@ class ApplyOptions:
     bootstrap_internet: bool | None = None  # overrides `bootstrap { internet { check } }`
     configure: Path | None = None  # the infra dir to configure the CT with afterwards
     ping: str | None = None  # the host to ping for internet access
+    wait_timeout: float = DEFAULT_WAIT_TIMEOUT  # seconds for the configured CT to be online / answer SSH
     confirm: Confirm = lambda guest: True  # is an existing CT with the same hostname meant?
     confirm_offline: ConfirmOffline | None = None  # run boot scripts without internet?
 
@@ -73,6 +74,7 @@ def apply_and_report(plan: Plan, node: Connection, options: ApplyOptions, report
         vmid=vmid,
         just_booted=True,
         ping=options.ping or INTERNET_HOST,
+        wait_timeout=options.wait_timeout,
     )
 
 

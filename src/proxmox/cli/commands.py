@@ -142,6 +142,7 @@ def apply_options(args: argparse.Namespace) -> ApplyOptions:
         bootstrap=args.bootstrap,
         bootstrap_internet=args.bootstrap_internet,
         configure=check_infra_dir(args.configure) if args.configure is not None else None,
+        wait_timeout=args.wait_timeout,
         ping=args.ping if args.ping_given else None,  # None: the bootstrap block's host, else the default
         confirm=confirmer(_assume_yes(args)),
         confirm_offline=offline_confirmer(_assume_yes(args)),

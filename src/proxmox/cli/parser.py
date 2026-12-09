@@ -202,6 +202,13 @@ class _GivenHost(argparse.Action):
         namespace.ping_given = True
 
 
+_WAIT_TIMEOUT_HELP = (
+    "how long to wait for the CT to be running and online, and then for an SSH server to answer on one of its "
+    f"addresses (RFC 1918 / ULA first; a lone public interface only after that) (default: {DEFAULT_WAIT_TIMEOUT}; "
+    "0: look once)"
+)
+
+
 def _leaf(subparsers: argparse._SubParsersAction, name: str, run: str, help_text: str) -> argparse.ArgumentParser:
     """A command that does something: its parser gets the options of every command and its ``run`` name."""
     parser = subparsers.add_parser(name, help=help_text.split(". ", maxsplit=1)[0].rstrip("."), description=help_text)
@@ -357,6 +364,13 @@ def _add_apply(commands: argparse._SubParsersAction) -> None:
         ),
     )
     parser.add_argument(
+        "--wait-timeout",
+        type=bounded_int(0),
+        default=DEFAULT_WAIT_TIMEOUT,
+        metavar="SECONDS",
+        help=f"with --configure: {_WAIT_TIMEOUT_HELP}",
+    )
+    parser.add_argument(
         "--replan",
         action="store_true",
         help="apply even if the node has changed since the plan was made: plan the configuration again",
@@ -429,7 +443,7 @@ def _add_configure(commands: argparse._SubParsersAction) -> None:
         type=bounded_int(0),
         default=DEFAULT_WAIT_TIMEOUT,
         metavar="SECONDS",
-        help=f"how long to wait for the CT to be running and online (default: {DEFAULT_WAIT_TIMEOUT}; 0: look once)",
+        help=_WAIT_TIMEOUT_HELP,
     )
 
 
