@@ -26,7 +26,7 @@ from proxmox.config import ConfigError
 from proxmox.configure import INTERNET_HOST, WAIT_INTERVAL, check_internet
 from proxmox.ct_raw import id_map
 from proxmox.ct_state import Guest, GuestStatus, PveReader
-from proxmox.ct_validation import MAX_SCRIPT_TIMEOUT, PING_HOST
+from proxmox.ct_validation import MAX_SCRIPT_TIMEOUT, PING_HOST, check_variables, render_script
 from proxmox.power import start_ct, stop_ct
 from proxmox.pve import Api
 from proxmox.report import Output, Progress, terminal_line
@@ -142,8 +142,9 @@ def bootstrap_ct(
         raise ConfigError(
             "bootstrap runs commands on the PVE node: set PROXMOX_SSH_PUBKEY (the SSH login to the node, as root)"
         )
-    chroot = list(block.get("chroot", []))
-    boot = list(block.get("boot", []))
+    variables = check_variables(block.get("variables", {}))  # Python fills them in; the shell only sees the result
+    chroot = [render_script(script, variables, f"chroot #{n}") for n, script in enumerate(block.get("chroot", []), 1)]
+    boot = [render_script(script, variables, f"boot #{n}") for n, script in enumerate(block.get("boot", []), 1)]
     timeout = script_timeout(block)
     label = guest.label
     shown = output or progress

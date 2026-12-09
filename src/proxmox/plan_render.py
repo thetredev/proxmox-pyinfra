@@ -135,6 +135,10 @@ def bootstrap_lines(block: Mapping[str, Any]) -> list[str]:
     """What a ``bootstrap`` block runs as root on the node: per script its first line, its size
     and its SHA-256 (``sha256sum`` of the script prints the same)."""
     lines = []
+    if block.get("variables"):
+        lines.append(
+            sanitize(f"  variables: {', '.join(block['variables'])} (filled in as {{{{ NAME }}}} before a script runs)")
+        )
     for kind in ("chroot", "boot"):
         scripts = block.get(kind, [])
         for position, script in enumerate(scripts, start=1):

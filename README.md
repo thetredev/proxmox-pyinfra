@@ -470,6 +470,31 @@ created, never for an existing one, unless you pass `--bootstrap`.
 
 The block is not part of the CT's configuration and is never compared with the node.
 
+### Variables
+
+Values a script needs go into `variables`; `{{ NAME }}` in a `chroot` or `boot` script is replaced by
+the value before the script is sent to the shell:
+
+```hcl
+bootstrap {
+  variables = {
+    NTP_SERVER = "pool.ntp.org"
+    SSH_PORT   = 22
+  }
+  boot = [
+    <<-EOT
+    echo "server {{ NTP_SERVER }} iburst" >> /etc/chrony.conf
+    EOT
+  ]
+}
+```
+
+`proxmox` does the replacing, so the variables live in Python only: the shell sees the finished
+script, not variables or environment. Values (strings, numbers, booleans) are inserted as they are;
+quote them in the script where the shell needs it. A `{{ NAME }}` without a variable is an error,
+also in `ct validate`; write `\{{ NAME }}` for the literal text. The plan lists the variable names
+(not the values).
+
 ### Waiting for internet access before `boot`
 
 Scripts that install packages need a working network. Ask for a check with a nested block:

@@ -93,6 +93,9 @@ _BOOTSTRAP_KEYS = schema.BOOTSTRAP
 _INTERNET_KEYS = schema.INTERNET
 _MAX_INTERNET_TIMEOUT = 86400  # seconds
 MAX_SCRIPT_TIMEOUT = 86400  # seconds a bootstrap script may be given
+VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# `{{ NAME }}` in a bootstrap script; `\{{ NAME }}` (group 1) is the literal text `{{ NAME }}`
+PLACEHOLDER = re.compile(r"(\\)?\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 _LXC_KEYS = schema.LXC
 _CGROUP2_KEYS = schema.CGROUP2
 
@@ -630,6 +633,46 @@ def _validate_lxc(data: Mapping[str, Any]) -> None:
                 _check_cgroup_device_rule(f"lxc.cgroup2: {key}", rule)
 
 
+def variable_text(value: Any) -> str:
+    """A bootstrap variable's value as the text that replaces its placeholder (true / false for booleans)."""
+    return ("true" if value else "false") if isinstance(value, bool) else str(value)
+
+
+def check_variables(value: Any) -> dict[str, str]:
+    """The ``bootstrap { variables }`` map (names to strings, numbers or booleans) as names to text."""
+    if not isinstance(value, dict):
+        raise ConfigError(f'bootstrap: variables must be a map like {{ NAME = "value" }}, got {value!r}')
+    variables = {}
+    for name, item in value.items():
+        if not isinstance(name, str) or not VARIABLE_NAME.fullmatch(name):
+            raise ConfigError(
+                f"bootstrap: variable name must be letters, digits and _ (not starting with a digit), got {name!r}"
+            )
+        if not isinstance(item, str | int | bool) or (isinstance(item, str) and "\0" in item):
+            raise ConfigError(f"bootstrap: variable {name} must be a string, number or boolean, got {item!r}")
+        variables[name] = variable_text(item)
+    return variables
+
+
+def render_script(script: str, variables: Mapping[str, str], what: str) -> str:
+    """``script`` with every ``{{ NAME }}`` replaced by the variable's value (``\\{{ NAME }}`` stays literal).
+
+    The values are inserted as they are: quote them in the script where the shell needs it.
+    Raises ConfigError for a placeholder without a variable.
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        if match.group(1):
+            return match.group(0)[1:]
+        name = match.group(2)
+        if name not in variables:
+            known = ", ".join(sorted(variables)) or "none"
+            raise ConfigError(f"bootstrap: {what} uses {{{{ {name} }}}}, which is not in variables (defined: {known})")
+        return variables[name]
+
+    return PLACEHOLDER.sub(replace, script)
+
+
 def _validate_bootstrap(data: Mapping[str, Any]) -> None:
     """Shell scripts that run once when the CT is created (see ``proxmox.bootstrap``)."""
     block = _single_block(data, "bootstrap", _BOOTSTRAP_KEYS)
@@ -640,6 +683,10 @@ def _validate_bootstrap(data: Mapping[str, Any]) -> None:
             for position, script in enumerate(_check_str_list("bootstrap", key, block[key], unique=False), start=1):
                 if not script.strip():
                     raise ConfigError(f"bootstrap: {key} #{position} is empty")
+    variables = check_variables(block["variables"]) if "variables" in block else {}
+    for key in _BOOTSTRAP_SCRIPT_KEYS:
+        for position, script in enumerate(block.get(key, []), start=1):
+            render_script(script, variables, f"{key} #{position}")
     if "timeout" in block:
         _check_int("bootstrap", "timeout", block["timeout"], minimum=1, maximum=MAX_SCRIPT_TIMEOUT)
     internet = _single_block(block, "internet", _INTERNET_KEYS)

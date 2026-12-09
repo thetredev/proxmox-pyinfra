@@ -578,3 +578,29 @@ def test_no_boot_scripts_means_no_check():
         InternetCheck(True, "example.org", 0), failures=10**6, block={"chroot": ["a"]}
     )
     assert shell.pings == 0
+
+
+# --- variables ---------------------------------------------------------------------------------
+
+
+def test_variables_are_filled_in_by_python_before_the_shell_sees_the_script():
+    block = {
+        "variables": {"PORT": "22", "NAME": "a b"},
+        "chroot": ["echo {{PORT}}"],
+        "boot": ["echo '{{ NAME }}' \\{{ PORT }}"],
+    }
+    _, shell, _, _ = run(block)
+    scripts = [command[-1] for command in shell.commands if command[0] != "pct"] + [shell.commands[-1][-1]]
+    assert "echo 22" in scripts
+    assert "echo 'a b' {{ PORT }}" in scripts
+    assert not any("export" in script for script in scripts)
+
+
+def test_an_undefined_variable_stops_before_anything_runs():
+    with pytest.raises(ConfigError, match=r"boot #1 uses \{\{ MISSING \}\}"):
+        run({"variables": {"A": "1"}, "chroot": ["true"], "boot": ["{{ MISSING }}"]})
+
+
+def test_invalid_variables_in_a_block_are_rejected():
+    with pytest.raises(ConfigError, match="variables must be a map"):
+        run({"variables": ["A=1"], "boot": ["true"]})

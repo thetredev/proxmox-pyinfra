@@ -421,3 +421,13 @@ def test_an_existing_ct_lists_its_bootstrap_scripts_as_run_only_on_request():
     text = render_plan(plan)
 
     assert "Bootstrap scripts (run as root on the node, only with `ct apply --bootstrap`):\n  (none)" in text
+
+
+def test_the_plan_lists_the_variable_names_but_not_their_values():
+    plan = build(new_ct_responses())[0]
+    plan.desired["bootstrap"] = {"variables": {"TOKEN": "hunter2", "PORT": "22"}, "boot": ["echo {{ PORT }}"]}
+
+    text = render_plan(plan)
+
+    assert "variables: TOKEN, PORT" in text
+    assert "hunter2" not in text

@@ -115,7 +115,7 @@ cli.main                       global options, logging (report.configure_logging
 | `plan.py`, `plan_model.py`, `plan_render.py`, `planfile.py` | plan building; data classes, enums and `parse_change_path`; text rendering (incl. bootstrap scripts); the signed binary file format and its key |
 | `apply.py` | applying a plan (`ApplyInterrupted` on Ctrl-C), step validation, secret resolution |
 | `destroy.py`, `power.py` | destroying a CT; `start_ct`, `stop_ct`, `power_ct` |
-| `bootstrap.py` | `bootstrap` block, including the optional internet check and the ID map |
+| `bootstrap.py` | `bootstrap` block, including the optional internet check and the ID map; `bootstrap { variables }` are filled into `{{ NAME }}` placeholders by Python (`ct_validation.check_variables` / `render_script`) before a script goes to the shell |
 | `configure.py` | `proxmox ct configure`: which CT, how to reach it, waiting until online (`--wait-timeout`, default `DEFAULT_WAIT_TIMEOUT` = 10; bootstrap's internet check keeps `bootstrap.INTERNET_TIMEOUT` = 300), choosing the SSH address (`find_ssh_address`: RFC 1918 / ULA addresses first, then the only interface with a public address; `--via ssh` errors if none answers, `auto` falls back to `pct exec`; applies to CT addresses, not `PROXMOX_HOST`), running pyinfra |
 | `pyinfra_connector.py` | the `@pve_lxc/<node>/<vmid>` pyinfra connector (`pct exec` over SSH) |
 | `pve_firewall_data.py` | generated name tables for the PVE firewall |

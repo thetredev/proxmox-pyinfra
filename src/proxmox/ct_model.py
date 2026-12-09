@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from proxmox import schema
-from proxmox.ct_validation import ALIAS_REFERENCE
+from proxmox.ct_validation import ALIAS_REFERENCE, check_variables
 from proxmox.plan_model import OP_ADD, OP_CHANGE, OP_REMOVE, Change
 from proxmox.pve_firewall_data import MACRO_NAMES
 from proxmox.schema import Kind, Option
@@ -172,6 +172,8 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
     if "bootstrap" in config:
         body = config["bootstrap"][0]
         bootstrap: dict[str, Any] = {key: list(body.get(key, [])) for key in ("chroot", "boot")}
+        if "variables" in body:
+            bootstrap["variables"] = dict(sorted(check_variables(body["variables"]).items()))
         if "timeout" in body:
             bootstrap["timeout"] = body["timeout"]
         if "internet" in body:

@@ -11,6 +11,7 @@ from proxmox.ct_validation import (
     ARCHITECTURES,
     MOUNT_OPTIONS,
     OSTYPES,
+    check_variables,
     validate_ct_config,
 )
 from proxmox.pve_firewall_data import (
@@ -2274,3 +2275,40 @@ def test_password_file_must_be_an_absolute_path(path):
 
 def test_only_one_way_to_give_the_password():
     assert_invalid(lambda c: c.update(password="hunter22", password_env="PW"), "set only one of password, password_env")
+
+
+# --- bootstrap variables -------------------------------------------------------------------------
+
+
+def bootstrap_config(**block):
+    return {**sample(), "bootstrap": [block]}
+
+
+def test_bootstrap_variables_are_validated_and_their_placeholders_checked():
+    validate_ct_config(bootstrap_config(variables={"A": "x", "B": 2, "C": True}, boot=["{{ A }}{{B}} \\{{ Z }}"]))
+
+
+@pytest.mark.parametrize(
+    ("block", "message"),
+    [
+        ({"variables": ["A=1"]}, "variables must be a map"),
+        ({"variables": {"1A": "x"}}, "variable name must be"),
+        ({"variables": {"A-B": "x"}}, "variable name must be"),
+        ({"variables": {"A": ["x"]}}, "variable A must be a string, number or boolean"),
+        ({"variables": {"A": "x\0"}}, "variable A must be a string, number or boolean"),
+        ({"variables": {"A": "x"}, "boot": ["{{ B }}"]}, r"boot #1 uses \{\{ B \}\}.*defined: A"),
+        ({"chroot": ["true", "{{ B }}"]}, r"chroot #2 uses .*defined: none"),
+    ],
+)
+def test_invalid_bootstrap_variables(block, message):
+    with pytest.raises(ConfigError, match=message):
+        validate_ct_config(bootstrap_config(**block))
+
+
+def test_variable_values_become_text():
+    assert check_variables({"A": True, "B": False, "C": 7, "D": "x"}) == {
+        "A": "true",
+        "B": "false",
+        "C": "7",
+        "D": "x",
+    }

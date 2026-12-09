@@ -231,7 +231,7 @@ IPSET_ENTRY = ("cidr", "nomatch", "comment")
 LXC = ("cgroup2",)
 CGROUP2 = ("devices_allow", "devices_deny")
 BOOTSTRAP_SCRIPTS = ("chroot", "boot")
-BOOTSTRAP = (*BOOTSTRAP_SCRIPTS, "timeout", "internet")
+BOOTSTRAP = (*BOOTSTRAP_SCRIPTS, "variables", "timeout", "internet")
 INTERNET = ("check", "host", "timeout")
 
 # The options of each block, by the block's name.

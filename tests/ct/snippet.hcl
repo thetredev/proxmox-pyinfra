@@ -202,6 +202,12 @@ lxc {
 bootstrap {
   timeout = 600
 
+  variables = {
+    GREETING = "not booted"
+    PORT     = 22
+    DEBUG    = false
+  }
+
   internet {
     check   = true
     host    = "example.org"
@@ -210,7 +216,7 @@ bootstrap {
 
   chroot = [
     <<-EOT
-    echo "not booted"
+    echo "{{ GREETING }}"
     dnf -y install epel-release
     EOT
   ]

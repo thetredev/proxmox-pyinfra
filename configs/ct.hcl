@@ -644,6 +644,14 @@ network "net0" {
 ##   boot     run inside the booted, running CT with `pct exec`, as soon as `pct exec` gets in
 ##            (it is retried until then; the CT is not checked for an address, and for internet
 ##            only if the `internet` block below asks for it).
+##   variables  map of NAME = value (string, number or boolean; NAME is letters, digits and _, not
+##            starting with a digit). proxmox fills them in, before anything runs: every `{{ NAME }}`
+##            (spaces inside are optional) in a `chroot` / `boot` script is replaced by the value,
+##            and the shell only gets the finished script, so the variables exist in Python only,
+##            not as shell variables or environment. The text is inserted as it is: quote it in the
+##            script where the shell needs it ("{{ NAME }}"). A placeholder without a variable is an
+##            error (also in `ct validate`); `\{{ NAME }}` stays the literal text `{{ NAME }}`. The
+##            plan lists the names only (the SHA-256 of a script is the one of the script as written).
 ##   timeout  seconds each script may run (1 - 86400); a script that runs longer stops the apply
 ##            with an error (it may go on running on the node). Default: 1800.
 ##   internet { }  (optional block, for `boot` only) make the CT prove internet access first:
@@ -666,6 +674,10 @@ network "net0" {
 ## (one contiguous range for users and groups from 0), else it is 100000:65536.
 # bootstrap {
 #   timeout = 1800
+#   variables = {
+#     NTP_SERVER = "pool.ntp.org"
+#     SSH_PORT   = 22
+#   }
 #   internet {
 #     check   = true
 #     host    = "google.com"
@@ -678,6 +690,7 @@ network "net0" {
 #   ]
 #   boot = [
 #     <<-EOT
+#     echo "server {{ NTP_SERVER }} iburst" >> /etc/chrony.conf
 #     systemctl enable --now chronyd
 #     EOT
 #   ]
