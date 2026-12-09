@@ -1,152 +1,51 @@
-# proxmox-pyinfra - CLI tool to configure Proxmox CTs and VMs
+# proxmox-pyinfra
 
-... using [proxmoxer](https://github.com/proxmoxer/proxmoxer) and [pyinfra](https://github.com/pyinfra-dev/pyinfra).
+> Manage Proxmox VE containers and VMs from a text file: plan, apply, bootstrap, configure.
 
-Think of [Terraform](https://developer.hashicorp.com/terraform), but specific to Proxmox. Written in Python, of course.
+Think of [Terraform](https://developer.hashicorp.com/terraform), but specific to Proxmox. You describe a
+container (CT) in an HCL2 file, `proxmox` compares it with the live CT through the PVE API, shows what
+would change, and applies it. Written in Python with [proxmoxer](https://github.com/proxmoxer/proxmoxer)
+and [pyinfra](https://github.com/pyinfra-dev/pyinfra).
 
-This code is *fully* written by Claude (Haiku 5.5, Sonnet 5.5, Opus 5.5). If you don't like it, don't use it.
+Today `proxmox` manages containers (CTs). Virtual machines (VMs) are planned and will follow the same
+workflow; until then a VM is never touched, and `proxmox` refuses to act on one.
 
-## Wiki and Code Architecture
-
-See DeepWiki: https://deepwiki.com/thetredev/proxmox-pyinfra
-
-## CT and VM definitions via HCL2
-
-See [tests/ct/minimal.hcl](tests/ct/minimal.hcl) for a minimal example.
-
-A file can start from other files with `includes = ["template.hcl"]` (paths relative to the
-including file), like C's `#include`: the included files are read first and what the including
-file sets wins. Attributes are replaced, blocks such as `cpu`, `memory` or `firewall` are merged
-option by option, `network "net0"` / `mount_point "/srv"` blocks are merged by label, and firewall
-rules are appended. Included files may be partial and may include others. A plan made from files
-with includes also notices when an included file changes. Details in [configs/ct.hcl](configs/ct.hcl).
-
-See [configs/ct.hcl](configs/ct.hcl) for documentation of all available options. Read this one carefully.
-
-See https://gitlab.com/thetre.dev/cli/proxmox/examples for more examples.
-
-## Bootstrapping a new CT
-
-A `bootstrap` block holds shell scripts that run once, when `proxmox ct <config> --apply` has
-created a CT (cloud-init-like, without any state):
-
-```hcl
-bootstrap {
-  initial = [<<-EOT
-    dnf -y install epel-release
-    EOT
-  ]
-  booted = [<<-EOT
-    systemctl enable --now chronyd
-    EOT
-  ]
-}
+```
+$ proxmox ct alma.hcl            # plan: what would change? (never writes)
+$ proxmox ct alma.hcl --apply    # create or update the CT
 ```
 
-It is the last step of `--apply`, after the CT is applied (and planned and applied again if
-something was left):
+## Features
 
-1. `initial`: the CT is stopped (shut down first if it runs), its volumes are mounted with
-   `pct mount`, and each script runs on the PVE host in that root file system with
-   `systemd-nspawn` (not booted), as `sh -e`. The volumes are unmounted afterwards, also after a
-   failed script.
-2. The CT is started, whatever `boot` says.
-3. `booted`: `pct exec` is tried until it gets in (up to 2 minutes; the CT's address is not
-   checked), then `Bootstrapping CT ... ` is printed and each script runs inside the CT as `sh -e`.
-   Internet access is not checked either, unless you ask for it (see below).
+- **Declarative CTs**: one HCL2 file per CT, with `includes` for shared templates. Every option is
+  documented in [configs/ct.hcl](configs/ct.hcl).
+- **Plan before apply**: a dry run shows every change and every failed check. Plans can be stored as signed
+  files and applied later, like `git push`: nothing happens if the node changed in the meantime.
+- **The file is the whole truth**: what a file leaves out is reset to the Proxmox default.
+- **Bootstrap**: shell scripts that run once for a new CT, on the node and inside the booted CT.
+- **Configure the inside** of a CT with your own [pyinfra](https://github.com/pyinfra-dev/pyinfra) deploy,
+  over SSH or `pct exec`.
+- **Power commands and destroy**: start, shutdown, stop, restart and destroy a CT by ID or file.
+- **Safe by default**: API token login, verified TLS, strict SSH host keys, secrets never printed.
 
-A failing script stops the apply with an error, and so does a script that runs longer than
-`timeout` seconds (`bootstrap { timeout = 1800 }`, the default; the script may go on running on
-the node). The scripts run on the node over the SSH login of `PROXMOX_SSH_PUBKEY` (as root), and
-`systemd-container` has to be installed there. The block runs only for a CT that the apply
-created, never for an existing one, unless you pass `--bootstrap`.
+## Install
 
-- Each script is sent to `sh` on its standard input, never as a command-line argument (which every
-  user of the node could read with `ps`). A command in a script that reads standard input gets
-  end-of-file.
-- Script output is shown line by line while the script runs.
-- For an unprivileged CT, `systemd-nspawn` gets the CT's ID range, without changing any owner:
-  `--private-users=100000:65536`, or the range of the CT's own `lxc.idmap` lines if it has them
-  (they must map users and groups from 0 to one contiguous range; anything else is refused).
-- The plan lists every script (its first line, its number of lines and its SHA-256), and the same
-  list is printed again right before the scripts run.
+Needs [uv](https://docs.astral.sh/uv/) and Python 3.15 (uv fetches it).
 
-The block is not part of the CT's configuration and is never compared with the node.
-
-### Waiting for internet access before `booted`
-
-Scripts that install packages need a working network. Ask for a check with a nested block:
-
-```hcl
-bootstrap {
-  internet {
-    check   = true          # default: false
-    host    = "google.com"  # default: google.com
-    timeout = 300           # seconds, default 300; 0 looks once
-  }
-  booted = [...]
-}
+```
+git clone https://gitlab.com/thetre.dev/cli/proxmox && cd proxmox
+uv tool install .
+proxmox --help
 ```
 
-Before the first `booted` script the CT has to ping `host` three times (run inside the CT with
-`pct exec`, so the CT needs `ping`), retried every 2 seconds until `timeout`. If it still cannot,
-you are asked whether to run the `booted` scripts anyway (default: no). `--yes` answers yes; without
-a terminal and without `--yes` the apply stops with an error and no `booted` script runs
-(`--apply --bootstrap` runs them again later). On the command line, `--bootstrap-internet` or
-`--no-bootstrap-internet` overrides `check`, and `--ping <fqdn>` overrides `host`. `initial` scripts
-are never checked: they run on the node, not in the CT's network.
+## Quick start
 
-## What the configuration removes
-
-For a CT that already exists, the HCL2 file is the whole truth: whatever it does not set is reset to
-the Proxmox default (or removed) if the CT has it set to something else. That includes options,
-options left out of a block (`ip6` of a `network`), and whole networks, mount points, devices,
-firewall rules, aliases, IP sets and raw `lxc` rules. A removed mount point is detached, not
-destroyed: its disk stays as an unused disk of the CT. Add `--destroy-removed-disks` when planning
-to destroy that disk too (only that exact disk, and only after Proxmox has detached it; the data is
-gone for good). The plan lists each as a change, so read it before applying. See `configs/ct.hcl` for
-what is never reset.
-
-## Configuration
-
-The PVE API login is read from the environment or from a `.env` file in the working directory
-(the file wins): `PROXMOX_HOST`, `PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`, and
-optionally `PROXMOX_VERIFY_SSL` and `PROXMOX_CA_BUNDLE`.
-
-- `PROXMOX_HOST` and `PROXMOX_TOKEN_VALUE` must come from the same place: both from `.env`, or both
-  from the environment. Otherwise the command stops with an error, so that a `.env` file in a
-  directory you happen to be in cannot send the token of your environment to a host of its own.
-- A `.env` file that other users can read (or write) is warned about: `chmod 600 .env`.
-- The node's certificate is verified. PVE signs it with its own CA: copy the node's
-  `/etc/pve/pve-root-ca.pem` and set `PROXMOX_CA_BUNDLE` to that file. `PROXMOX_VERIFY_SSL=false`
-  turns verification off (a warning says so every time); use it only as a last resort.
-
-Two things cannot be done with an API token, so they are read and written over SSH, with
-proxmoxer's `ssh_paramiko` session:
-
-- the raw `lxc { }` block of a CT definition (`lxc.*` lines such as `lxc.cgroup2.devices.allow`),
-  which the API cannot set at all;
-- device passthrough (`devices` and `device "<path>" { }`), which Proxmox only allows for the user
-  `root@pam` itself ("configuring device passthrough is only allowed for root@pam"), never for an
-  API token, even one of `root@pam`. The `devN` lines of the CT's config file are written instead.
-
-| Variable | Description |
-| --- | --- |
-| `PROXMOX_SSH_PUBKEY` | Path to your public SSH key file. The matching private key must be in your SSH agent. Optional: without it the `lxc` block of an existing CT is left out of the comparison (the plan shows `[unchecked] lxc`). Needed to create a CT with raw rules or devices, and to change them. |
-| `PROXMOX_SSH_USER` | SSH user, default `root`. |
-| `PROXMOX_SSH_PORT` | SSH port, default `22`. |
-
-The node's host key must be in `~/.ssh/known_hosts`; unknown hosts are refused. Both kinds of
-change only take effect after a reboot of a running CT; the plan says so.
-
-## TLDR
-
-... assuming the following prerequisites are met:
+Prerequisites:
 - An API token for a non-root user is created
 - A `.env` file is setup for the `proxmox` CLI to use
 - The CT template to use is present on the storage, we will use `local:vztmpl/almalinux-10-default_20250930_amd64.tar.xz` as example
 
-Prepare the Proxmox host:
+**1. Prepare the Proxmox host**
 ```
 # create a new role ProxmoxCliGuestAdmin
 pveum role add ProxmoxCliGuestAdmin -privs "Datastore.AllocateSpace Datastore.Audit VM.Allocate VM.Audit VM.Backup VM.Config.CDROM VM.Config.CPU VM.Config.Cloudinit VM.Config.Disk VM.Config.HWType VM.Config.Memory VM.Config.Network VM.Config.Options VM.PowerMgmt"
@@ -164,12 +63,12 @@ pveum acl modify /storage/<storage name> --users 'pyinfra@pve' --tokens 'pyinfra
 pveum acl modify /sdn/zones/localnetwork --users 'pyinfra@pve' --tokens 'pyinfra@pve!proxmox-cli' --roles PVESDNUser
 ```
 
-Fetch the node's CA certificate, so the API's certificate can be verified:
+**2. Fetch the node's CA certificate**, so the API's certificate can be verified:
 ```
 scp root@my-proxmox-host:/etc/pve/pve-root-ca.pem ~/.config/proxmox/pve-root-ca.pem
 ```
 
-Create a `.env` file for authentication with PVE API + SSH (readable by you only):
+**3. Create a `.env` file** for the PVE API and SSH login (readable by you only):
 ```
 cat > .env <<EOF
 PROXMOX_HOST=my-proxmox-host:8006
@@ -182,7 +81,7 @@ EOF
 chmod 600 .env
 ```
 
-Create a CT from an HCL2 config file:
+**4. Describe a CT in an HCL2 file, look at the plan, apply it:**
 ```
 cat > /tmp/my-ct.hcl <<EOF
 
@@ -304,12 +203,29 @@ lxc {
 }
 EOF
 
-# Plan/validate
+# Plan: compare with the node, change nothing
 proxmox ct /tmp/my-ct.hcl
 
 # Apply
 proxmox ct /tmp/my-ct.hcl --apply
 ```
+
+## CT and VM definitions via HCL2
+
+Only CT definitions are supported so far; VM definitions are planned.
+
+See [tests/ct/minimal.hcl](tests/ct/minimal.hcl) for a minimal example.
+
+A file can start from other files with `includes = ["template.hcl"]` (paths relative to the
+including file), like C's `#include`: the included files are read first and what the including
+file sets wins. Attributes are replaced, blocks such as `cpu`, `memory` or `firewall` are merged
+option by option, `network "net0"` / `mount_point "/srv"` blocks are merged by label, and firewall
+rules are appended. Included files may be partial and may include others. A plan made from files
+with includes also notices when an included file changes. Details in [configs/ct.hcl](configs/ct.hcl).
+
+See [configs/ct.hcl](configs/ct.hcl) for documentation of all available options. Read this one carefully.
+
+See https://gitlab.com/thetre.dev/cli/proxmox/examples for more examples.
 
 ## CLI commands
 
@@ -413,6 +329,121 @@ scripts as root on it. So:
   `configs/ct.hcl`) keep the password out of the plan: it is read when the plan is applied.
 - The plan shows the bootstrap scripts it would run (first line, size and SHA-256 of each).
 
+## Bootstrapping a new CT
+
+A `bootstrap` block holds shell scripts that run once, when `proxmox ct <config> --apply` has
+created a CT (cloud-init-like, without any state):
+
+```hcl
+bootstrap {
+  initial = [<<-EOT
+    dnf -y install epel-release
+    EOT
+  ]
+  booted = [<<-EOT
+    systemctl enable --now chronyd
+    EOT
+  ]
+}
+```
+
+It is the last step of `--apply`, after the CT is applied (and planned and applied again if
+something was left):
+
+1. `initial`: the CT is stopped (shut down first if it runs), its volumes are mounted with
+   `pct mount`, and each script runs on the PVE host in that root file system with
+   `systemd-nspawn` (not booted), as `sh -e`. The volumes are unmounted afterwards, also after a
+   failed script.
+2. The CT is started, whatever `boot` says.
+3. `booted`: `pct exec` is tried until it gets in (up to 2 minutes; the CT's address is not
+   checked), then `Bootstrapping CT ... ` is printed and each script runs inside the CT as `sh -e`.
+   Internet access is not checked either, unless you ask for it (see below).
+
+A failing script stops the apply with an error, and so does a script that runs longer than
+`timeout` seconds (`bootstrap { timeout = 1800 }`, the default; the script may go on running on
+the node). The scripts run on the node over the SSH login of `PROXMOX_SSH_PUBKEY` (as root), and
+`systemd-container` has to be installed there. The block runs only for a CT that the apply
+created, never for an existing one, unless you pass `--bootstrap`.
+
+- Each script is sent to `sh` on its standard input, never as a command-line argument (which every
+  user of the node could read with `ps`). A command in a script that reads standard input gets
+  end-of-file.
+- Script output is shown line by line while the script runs.
+- For an unprivileged CT, `systemd-nspawn` gets the CT's ID range, without changing any owner:
+  `--private-users=100000:65536`, or the range of the CT's own `lxc.idmap` lines if it has them
+  (they must map users and groups from 0 to one contiguous range; anything else is refused).
+- The plan lists every script (its first line, its number of lines and its SHA-256), and the same
+  list is printed again right before the scripts run.
+
+The block is not part of the CT's configuration and is never compared with the node.
+
+### Waiting for internet access before `booted`
+
+Scripts that install packages need a working network. Ask for a check with a nested block:
+
+```hcl
+bootstrap {
+  internet {
+    check   = true          # default: false
+    host    = "google.com"  # default: google.com
+    timeout = 300           # seconds, default 300; 0 looks once
+  }
+  booted = [...]
+}
+```
+
+Before the first `booted` script the CT has to ping `host` three times (run inside the CT with
+`pct exec`, so the CT needs `ping`), retried every 2 seconds until `timeout`. If it still cannot,
+you are asked whether to run the `booted` scripts anyway (default: no). `--yes` answers yes; without
+a terminal and without `--yes` the apply stops with an error and no `booted` script runs
+(`--apply --bootstrap` runs them again later). On the command line, `--bootstrap-internet` or
+`--no-bootstrap-internet` overrides `check`, and `--ping <fqdn>` overrides `host`. `initial` scripts
+are never checked: they run on the node, not in the CT's network.
+
+## What the configuration removes
+
+For a CT that already exists, the HCL2 file is the whole truth: whatever it does not set is reset to
+the Proxmox default (or removed) if the CT has it set to something else. That includes options,
+options left out of a block (`ip6` of a `network`), and whole networks, mount points, devices,
+firewall rules, aliases, IP sets and raw `lxc` rules. A removed mount point is detached, not
+destroyed: its disk stays as an unused disk of the CT. Add `--destroy-removed-disks` when planning
+to destroy that disk too (only that exact disk, and only after Proxmox has detached it; the data is
+gone for good). The plan lists each as a change, so read it before applying. See `configs/ct.hcl` for
+what is never reset.
+
+## Configuration
+
+The PVE API login is read from the environment or from a `.env` file in the working directory
+(the file wins): `PROXMOX_HOST`, `PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`, and
+optionally `PROXMOX_VERIFY_SSL` and `PROXMOX_CA_BUNDLE`.
+
+- `PROXMOX_HOST` and `PROXMOX_TOKEN_VALUE` must come from the same place: both from `.env`, or both
+  from the environment. Otherwise the command stops with an error, so that a `.env` file in a
+  directory you happen to be in cannot send the token of your environment to a host of its own.
+- A `.env` file that other users can read (or write) is warned about: `chmod 600 .env`.
+- The node's certificate is verified. PVE signs it with its own CA: copy the node's
+  `/etc/pve/pve-root-ca.pem` and set `PROXMOX_CA_BUNDLE` to that file. `PROXMOX_VERIFY_SSL=false`
+  turns verification off (a warning says so every time); use it only as a last resort.
+
+Two things cannot be done with an API token, so they are read and written over SSH, with
+proxmoxer's `ssh_paramiko` session:
+
+- the raw `lxc { }` block of a CT definition (`lxc.*` lines such as `lxc.cgroup2.devices.allow`),
+  which the API cannot set at all;
+- device passthrough (`devices` and `device "<path>" { }`), which Proxmox only allows for the user
+  `root@pam` itself ("configuring device passthrough is only allowed for root@pam"), never for an
+  API token, even one of `root@pam`. The `devN` lines of the CT's config file are written instead.
+
+| Variable | Description |
+| --- | --- |
+| `PROXMOX_SSH_PUBKEY` | Path to your public SSH key file. The matching private key must be in your SSH agent. Optional: without it the `lxc` block of an existing CT is left out of the comparison (the plan shows `[unchecked] lxc`). Needed to create a CT with raw rules or devices, and to change them. |
+| `PROXMOX_SSH_USER` | SSH user, default `root`. |
+| `PROXMOX_SSH_PORT` | SSH port, default `22`. |
+
+The node's host key must be in `~/.ssh/known_hosts`; unknown hosts are refused. Both kinds of
+change only take effect after a reboot of a running CT; the output of `proxmox ct <config file>` notes
+every change that needs one.
+
 ## Configuring the inside of a CT with pyinfra
 
 `proxmox ct <file>` manages the CT itself through the PVE API. `proxmox ct --configure` manages what
@@ -515,3 +546,11 @@ pyinfra runs as a subprocess (from the same virtualenv) and is never imported in
 `pyinfra_cli` monkey-patches sockets and threads with gevent on import, which would affect the PVE
 API and SSH clients. The `@pve_lxc` connector (`proxmox.pyinfra_connector`, registered as a
 `pyinfra.connectors` entry point) is loaded by pyinfra only.
+
+## Wiki and Code Architecture
+
+See DeepWiki: https://deepwiki.com/thetredev/proxmox-pyinfra
+
+## About
+
+This code is *fully* written by Claude (Haiku 5.5, Sonnet 5.5, Opus 5.5). If you don't like it, don't use it.

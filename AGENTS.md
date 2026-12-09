@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository. `CLAUDE.md` only conta
 
 ## Project overview
 
-`proxmox` (README title: `proxmox-pyinfra`) is a Python CLI that manages a personal Proxmox VE (PVE) node, "like Terraform, but specific to Proxmox":
+`proxmox` (README title: `proxmox-pyinfra`) is a Python CLI that manages a personal Proxmox VE (PVE) node, "like Terraform, but specific to Proxmox". It will cover CTs and VMs; **only CTs are implemented today** (see "Terms"):
 
 - **`proxmox ct <file.hcl>`**: reads an HCL2 container (CT) definition, compares it with the live CT through the PVE API, prints a plan (always a dry run), and with `--apply` / `--store` applies or stores it.
 - **`proxmox ct destroy|start|shutdown|stop|restart`**: destroy a CT, or power commands for a CT.
@@ -15,7 +15,7 @@ Guidance for AI coding agents working in this repository. `CLAUDE.md` only conta
 
 Libraries: [proxmoxer](https://github.com/proxmoxer/proxmoxer) (PVE API, plus its `ssh_paramiko` session class as the base of our SSH login), [pyinfra](https://github.com/pyinfra-dev/pyinfra) (inside-CT configuration), `python-hcl2` (parsing), `msgpack` (plan files), `paramiko`, `python-dotenv`, `requests`.
 
-`pyproject.toml` has the hatchling build backend, the `proxmox = "proxmox.cli:main"` script, the `pyinfra.connectors` entry point `pve_lxc`, and the pytest, coverage, ruff and ty settings. Read `README.md` (user documentation) and `configs/ct.hcl` (the full, commented list of every HCL option) before changing behaviour. `PLAN.md`, if present, is a review/proposal document; check the code, not the plan, for what exists.
+`pyproject.toml` has the hatchling build backend, the `proxmox = "proxmox.cli:main"` script, the `pyinfra.connectors` entry point `pve_lxc`, and the pytest, coverage, ruff and ty settings. Read `README.md` (user documentation) and `configs/ct.hcl` (the full, commented list of every HCL option) before changing behaviour. `PLAN.md` and `OUTLINE.md`, if present, are working documents for the maintainer; check the code, not them, for what exists. Do not mention them in `README.md`.
 
 ## Mandatory rules
 
@@ -26,6 +26,7 @@ Libraries: [proxmoxer](https://github.com/proxmoxer/proxmoxer) (PVE API, plus it
 - **Use `.venv`** as the only working Python environment. Do not create other virtualenvs in the repo.
 - **Use uv's own CPython** `cpython-3.15.2-linux-x86_64-gnu` for `.venv`, not the system interpreter. `requires-python` is `>=3.15`.
 - **Document user-visible changes** in `README.md` and, for HCL options, in `configs/ct.hcl`. Both are part of the interface.
+- **`README.md` is tool-oriented user documentation and never refers to `PLAN.md` or `OUTLINE.md`** (nor to "the plan" of those documents). It is organised as: what the tool is, features, install, quick start, then reference. "Plan" in the README only means the tool's own plan (the output of `proxmox ct <file>` and stored plan files); say so where it could be mistaken, e.g. "the output of `proxmox ct <config file>` notes every change that needs a reboot".
 - **Keep this file (`AGENTS.md`) up to date, always.** Any change that makes a statement here untrue, or that adds something a future agent must know, must update `AGENTS.md` in the same change: new, renamed, moved or removed modules; changed data flow; new or changed invariants, conventions, environment variables, CLI commands/flags or tooling (linters, CI, dependencies); changed test helpers or layout; changed coverage numbers or rules. Do not consider a task done until `AGENTS.md` matches the code. When you notice a stale statement while working on something else, fix it too. Never describe planned or hypothetical behaviour as existing.
 
 ## Environment setup
@@ -114,7 +115,7 @@ cli.main                       global options, logging (report.configure_logging
 
 ### Terms
 
-- **CT**: an LXC container. VMs (`qemu`) are listed by the API but are never managed; code refuses them (`tasks.require_ct`, `Guest.is_ct`).
+- **CT**: an LXC container. The tool will in the end manage both CTs and VMs (`qemu`), but only CTs are implemented. VMs are listed by the API and not managed yet; code refuses them (`tasks.require_ct`, `Guest.is_ct`). Do not hard-wire "CT only" into new designs (names, schemas, file formats, messages) where a VM would need the same thing; keep the CT-specific parts in the CT modules (`ct_*`, `schema`, `bootstrap`) so a VM counterpart can sit next to them. Do not describe VM support as existing until it is.
 - **Canonical form**: the shared dict representation of both the HCL config and the live CT, so they can be compared. Lists are sorted where order does not matter.
 - **desired / prior / wanted / config**: `desired` is the canonical configuration, `prior` the live state when the plan was made, `wanted` is `desired` completed with resets for what the file leaves out (existing CTs only). `Plan.config` is the validated configuration `desired` was made from (stored, and re-checked when a plan file is loaded).
 - **Step**: one API call (`POST`/`PUT`/`DELETE`), or `Method.SSH` (edit of raw config lines) or `Method.DESTROY` (destroy a removed mount point's disk). A create step's `password` may be a secret reference `{"env": NAME}` / `{"file": PATH}`, resolved at apply time.
