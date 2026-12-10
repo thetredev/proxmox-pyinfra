@@ -11,10 +11,15 @@ get_env_value () {
     grep -v '^#' ${root_dir}/.env | grep "^${1}=" | cut -d= -f2-
 }
 
+# KVM is passed through only where the host has it (a runner without it fails on a missing device): without it the
+# entrypoint runs the lab in software mode (--software, as the CI job says too)
+kvm_options=""
+if [ -e /dev/kvm ]; then
+  kvm_options="--device /dev/kvm --group-add keep-groups"
+fi
+
 # /dev/null over /src/.env below: the tool lets a .env win over the -e values, and its key path does not exist here
-docker run --rm \
-  --device /dev/kvm \
-  --group-add keep-groups \
+docker run --rm $kvm_options \
   -e UV_LINK_MODE=copy \
   -e UV_PROJECT_ENVIRONMENT=/opt/venv \
   -e PROXMOX_E2E_TOKEN_VALUE=$(get_env_value 'PROXMOX_E2E_TOKEN_VALUE') \
