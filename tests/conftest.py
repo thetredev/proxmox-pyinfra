@@ -6,9 +6,15 @@ from typing import Any
 
 import pytest
 
+from coverage_report import remove_coverage_gitignore
 from proxmox import pve
 
 pytest_plugins = ["e2e_plugin"]  # --end-to-end: the tests of tests/e2e/, against a lab VM
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Runs after pytest-cov wrote the HTML report: drop the .gitignore it adds (`coverage/` is git-ignored)."""
+    remove_coverage_gitignore(config.rootpath)
 
 
 def is_end_to_end(request: pytest.FixtureRequest) -> bool:
