@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import e2e_plugin
 from e2e_cts import Cts, LabApi
 from e2e_lab import ENV_FILE
 from proxmox.config import Environment, Settings
@@ -50,9 +51,15 @@ def e2e_env() -> Environment:
 
 
 @pytest.fixture(scope="session")
-def lab(request: pytest.FixtureRequest, e2e_env: Environment) -> Iterator[Lab]:
+def software(request: pytest.FixtureRequest) -> bool:
+    """Whether the lab runs without KVM (``--software``): everything on it is much slower, tests may do less."""
+    return e2e_plugin.software(request.config)
+
+
+@pytest.fixture(scope="session")
+def lab(request: pytest.FixtureRequest, e2e_env: Environment, software: bool) -> Iterator[Lab]:
     """Boot the lab VM, wait for it, and shut it down cleanly when the run ends."""
-    config = LabConfig.from_env(e2e_env, software=bool(request.config.getoption("software")))
+    config = LabConfig.from_env(e2e_env, software=software)
     vm = LabVm(config)
     try:
         vm.start()

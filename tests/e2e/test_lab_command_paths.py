@@ -1,6 +1,11 @@
 """The command line's paths that the other end-to-end tests do not take: validation, scaffolding, show/import,
 stored plans, power commands, exec through the node and destroy by host name (``pytest --end-to-end``; developers
 only). Each container has its own ID (9101 ...), like the others.
+
+Creating and booting a CT is what makes these tests slow, and without KVM (``--software``) much slower. There, a
+test only makes a CT when it needs one (the tampered diff file gets none; the power commands, exec and destroy by
+host name share one CT), and the commands run with ``--snapshots off`` (tests/e2e/test_lab_snapshots.py covers the
+snapshots). With KVM, every test has its own CT and the snapshots are on (the default).
 """
 
 import os
@@ -93,8 +98,14 @@ def test_init_writes_a_definition_that_validates_and_never_overwrites(tmp_path):
 # --- the lab: show, import, plans, power, exec, destroy ----------------------------------------
 
 
-def test_a_container_is_shown_imported_and_compared_with_its_own_definition(cts, lab_api, capsys, tmp_path):
-    status, _ = cts.create(9101, MEMORY + TAGS)
+@pytest.fixture
+def snapshots(software):
+    """The --snapshots option of the commands that change a CT: off without KVM (two tasks less per change)."""
+    return ("--snapshots", "off") if software else ()
+
+
+def test_a_container_is_shown_imported_and_compared_with_its_own_definition(cts, lab_api, capsys, tmp_path, snapshots):
+    status, _ = cts.create(9101, MEMORY + TAGS, *snapshots)
     assert status == 0
     capsys.readouterr()
 
@@ -114,8 +125,8 @@ def test_a_container_is_shown_imported_and_compared_with_its_own_definition(cts,
     assert "9101" in capsys.readouterr().out
 
 
-def test_a_stored_plan_is_printed_again_and_compared_with_the_node(cts, capsys):
-    status, _ = cts.create(9102, MEMORY)
+def test_a_stored_plan_is_printed_again_and_compared_with_the_node(cts, capsys, snapshots):
+    status, _ = cts.create(9102, MEMORY, *snapshots)
     assert status == 0
     changed = cts.file(9102, CHANGED_MEMORY)
     diff = cts.directory / "change9102.bin"
@@ -126,13 +137,13 @@ def test_a_stored_plan_is_printed_again_and_compared_with_the_node(cts, capsys):
     assert "memory" in capsys.readouterr().out
     assert cli.main(["ct", "diff", str(diff), "--live"]) == 0  # merged with the node: nothing is applied
     assert "nothing is applied" in capsys.readouterr().err
-    assert cli.main(["ct", "apply", str(changed), "--plan", "--yes"]) == 0  # plan and apply at once
+    assert cli.main(["ct", "apply", str(changed), "--plan", "--yes", *snapshots]) == 0  # plan and apply at once
     assert cli.main(["ct", "diff", str(diff), "--live"]) == 0  # now the change is in place
     assert "already in place" in capsys.readouterr().err
 
 
-def test_a_plan_of_a_node_that_changed_is_refused_until_it_is_planned_again(cts, lab_api, capsys):
-    status, _ = cts.create(9106, MEMORY)
+def test_a_plan_of_a_node_that_changed_is_refused_until_it_is_planned_again(cts, lab_api, capsys, snapshots):
+    status, _ = cts.create(9106, MEMORY, *snapshots)
     assert status == 0
     changed = cts.file(9106, CHANGED_MEMORY)
     diff = cts.directory / "stale9106.bin"
@@ -140,29 +151,32 @@ def test_a_plan_of_a_node_that_changed_is_refused_until_it_is_planned_again(cts,
     lab_api.set_config(9106, memory=512)  # the node changes after the plan was made
     capsys.readouterr()
 
-    assert cli.main(["ct", "apply", str(diff), "--yes"]) == 1  # like git push: refused
-    assert cli.main(["ct", "apply", str(diff), "--yes", "--replan"]) == 0  # planned again, then applied
+    assert cli.main(["ct", "apply", str(diff), "--yes", *snapshots]) == 1  # like git push: refused
+    assert cli.main(["ct", "apply", str(diff), "--yes", "--replan", *snapshots]) == 0  # planned again, then applied
     assert str(lab_api.config(9106)["memory"]) == "384"
 
 
-def test_a_tampered_diff_file_is_refused(cts, capsys):
-    status, _ = cts.create(9107, MEMORY)
-    assert status == 0
-    changed = cts.file(9107, CHANGED_MEMORY)
+def test_a_tampered_diff_file_is_refused(cts, capsys, software, snapshots):
+    # the signature is checked when the file is read, before the node is asked anything: without KVM the plan to
+    # create a CT that does not exist is enough, and nothing is created
+    if not software:
+        status, _ = cts.create(9107, MEMORY)
+        assert status == 0
+    planned = cts.file(9107, MEMORY if software else CHANGED_MEMORY)
     diff = cts.directory / "tampered9107.bin"
-    assert cli.main(["ct", "plan", str(changed), "--yes", "--output", str(diff)]) == 0
+    assert cli.main(["ct", "plan", str(planned), "--yes", "--output", str(diff)]) == 0
     data = bytearray(diff.read_bytes())
     data[-1] ^= 0x01  # one bit of the signed plan
     diff.write_bytes(bytes(data))
     capsys.readouterr()
 
-    assert cli.main(["ct", "apply", str(diff), "--yes"]) == 1
+    assert cli.main(["ct", "apply", str(diff), "--yes", *snapshots]) == 1
     assert "diff file" in capsys.readouterr().err  # damaged or not signed: named as such
 
 
-def test_a_password_from_the_environment_is_used_and_never_shown(cts, capsys, monkeypatch):
+def test_a_password_from_the_environment_is_used_and_never_shown(cts, capsys, monkeypatch, snapshots):
     monkeypatch.setenv("E2E_CT_PASSWORD", "not-in-the-output-9108")
-    status, config = cts.create(9108, '\npassword_env = "E2E_CT_PASSWORD"\n')
+    status, config = cts.create(9108, '\npassword_env = "E2E_CT_PASSWORD"\n', *snapshots)
     assert status == 0
     assert cli.main(["ct", "plan", str(config), "--yes"]) == 0
     out_err = capsys.readouterr()
@@ -171,8 +185,8 @@ def test_a_password_from_the_environment_is_used_and_never_shown(cts, capsys, mo
     assert "no changes needed" in out_err.out
 
 
-def test_exec_is_refused_for_a_stopped_ct(cts, lab_ssh_env, capsys):
-    status, _ = cts.create(9109, MEMORY)
+def test_exec_is_refused_for_a_stopped_ct(cts, lab_ssh_env, capsys, snapshots):
+    status, _ = cts.create(9109, MEMORY, *snapshots)
     assert status == 0
     capsys.readouterr()
 
@@ -180,34 +194,66 @@ def test_exec_is_refused_for_a_stopped_ct(cts, lab_ssh_env, capsys):
     assert "start it with `proxmox ct start 9109`" in capsys.readouterr().err
 
 
-def test_the_power_commands_follow_the_state_of_the_ct(cts, capsys):
+# The power commands, exec in a running CT and destroy by host name: with KVM each on its own CT, without KVM all
+# on one (each CT and each boot takes minutes there).
+
+
+def test_the_power_commands_follow_the_state_of_the_ct(cts, capsys, software):
+    if software:
+        pytest.skip("without KVM: test_power_exec_and_destroy_by_host_name_share_one_ct")
     status, _ = cts.create(9103, MEMORY)
     assert status == 0
-    assert cli.main(["ct", "start", "9103", "--yes"]) == 0
-    assert cli.main(["ct", "start", "9103", "--yes"]) == 0  # already running: nothing to do
-    assert cli.main(["ct", "restart", "9103", "--yes"]) == 0
-    assert cli.main(["ct", "shutdown", "9103", "--yes"]) == 0
-    assert cli.main(["ct", "stop", "9103", "--yes"]) == 0  # already stopped
-    assert "9103" in capsys.readouterr().err
+    _power_commands(9103, capsys)
 
 
-def test_exec_runs_a_command_in_a_running_ct_through_the_node(cts, lab_ssh_env, monkeypatch):
+def test_exec_runs_a_command_in_a_running_ct_through_the_node(cts, lab_ssh_env, monkeypatch, software):
+    if software:
+        pytest.skip("without KVM: test_power_exec_and_destroy_by_host_name_share_one_ct")
     status, _ = cts.create(9104, MEMORY)
     assert status == 0
-    assert cli.main(["ct", "start", "9104", "--yes"]) == 0
-    _use_the_lab_host_key(monkeypatch)
-
-    assert cli.main(["ct", "exec", "9104", "--via", "pct", "--", "true"]) == 0  # the command's exit status
+    _exec_in_the_running_ct(9104, monkeypatch)
 
 
-def test_destroy_by_host_name_removes_the_ct_once(cts, lab_api, capsys):
+def test_destroy_by_host_name_removes_the_ct_once(cts, lab_api, capsys, software):
+    if software:
+        pytest.skip("without KVM: test_power_exec_and_destroy_by_host_name_share_one_ct")
     status, _ = cts.create(9105, MEMORY)
     assert status == 0
-    lab_api.wait_until_listed_as("e2e-ct-9105")
+    _destroy_by_host_name(9105, lab_api, capsys)
 
-    assert cli.main(["ct", "destroy", "--hostname", "e2e-ct-9105", "--force"]) == 0
+
+def test_power_exec_and_destroy_by_host_name_share_one_ct(cts, lab_api, lab_ssh_env, capsys, monkeypatch, software):
+    if not software:
+        pytest.skip("with KVM each has its own CT (the three tests above)")
+    status, _ = cts.create(9103, MEMORY, "--snapshots", "off")
+    assert status == 0
+    _exec_in_the_running_ct(9103, monkeypatch, "--snapshots", "off")
+    _power_commands(9103, capsys, "--snapshots", "off")  # the first start finds it running: nothing to do
+    _destroy_by_host_name(9103, lab_api, capsys)
+
+
+def _power_commands(vmid, capsys, *options):
+    ct = str(vmid)
+    assert cli.main(["ct", "start", ct, "--yes", *options]) == 0
+    assert cli.main(["ct", "start", ct, "--yes", *options]) == 0  # already running: nothing to do
+    assert cli.main(["ct", "restart", ct, "--yes", *options]) == 0
+    assert cli.main(["ct", "shutdown", ct, "--yes", *options]) == 0
+    assert cli.main(["ct", "stop", ct, "--yes", *options]) == 0  # already stopped
+    assert ct in capsys.readouterr().err
+
+
+def _exec_in_the_running_ct(vmid, monkeypatch, *options):
+    assert cli.main(["ct", "start", str(vmid), "--yes", *options]) == 0
+    _use_the_lab_host_key(monkeypatch)
+    assert cli.main(["ct", "exec", str(vmid), "--via", "pct", "--", "true"]) == 0  # the command's exit status
+
+
+def _destroy_by_host_name(vmid, lab_api, capsys):
+    name = f"e2e-ct-{vmid}"
+    lab_api.wait_until_listed_as(name)  # the cluster list shows the default name for a while
+    assert cli.main(["ct", "destroy", "--hostname", name, "--force"]) == 0
     capsys.readouterr()
-    assert cli.main(["ct", "destroy", "--hostname", "e2e-ct-9105", "--force"]) == 0  # nothing left: not an error
+    assert cli.main(["ct", "destroy", "--hostname", name, "--force"]) == 0  # nothing left: not an error
     assert "nothing to destroy" in capsys.readouterr().err
 
 
@@ -352,13 +398,13 @@ rootfs {{
 """
 
 
-def test_a_container_with_many_options_is_applied_read_back_and_reset(cts, lab_api, lab_ssh_env, capsys):
+def test_a_container_with_many_options_is_applied_read_back_and_reset(cts, lab_api, lab_ssh_env, capsys, snapshots):
     big = cts.directory / "big9110.hcl"
     big.write_text(BIG_CT.format(template=cts.template, storage=cts.storage), encoding="utf-8")
     diff = cts.directory / "big9110.bin"
     cts.created.append(9110)
     assert cli.main(["ct", "plan", str(big), "--yes", "--output", str(diff)]) == 0
-    assert cli.main(["ct", "apply", str(diff), "--yes"]) == 0
+    assert cli.main(["ct", "apply", str(diff), "--yes", *snapshots]) == 0
     assert lab_api.config(9110)["memory"] == 1024
 
     imported = cts.directory / "imported9110.hcl"  # the CT as it is now, written by the tool, planned again
@@ -369,6 +415,6 @@ def test_a_container_with_many_options_is_applied_read_back_and_reset(cts, lab_a
     small = cts.directory / "small9110.hcl"  # what the file leaves out goes back to the defaults
     small.write_text(SMALL_CT.format(template=cts.template, storage=cts.storage), encoding="utf-8")
     capsys.readouterr()
-    assert cli.main(["ct", "apply", str(small), "--plan", "--yes"]) == 0
+    assert cli.main(["ct", "apply", str(small), "--plan", "--yes", *snapshots]) == 0
     config = lab_api.config(9110)
     assert config["memory"] == 512 and "net0" not in config  # the LXC default
