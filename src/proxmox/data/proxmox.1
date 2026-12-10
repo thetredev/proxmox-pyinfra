@@ -49,7 +49,7 @@ Check that the setup works: the .env file / environment, the PVE API, the SSH ag
 boot the lab VM of the end\-to\-end tests (QEMU, snapshot=on: the image is never written), check the setup against it with the PROXMOX_E2E_* settings instead of PROXMOX_*, and shut the VM down cleanly. Needs QEMU, KVM (unless \-\-software) and the lab image (PROXMOX_E2E_IMAGE)
 .TP
 \fB\-\-software\fR
-with \-\-prepare\-e2e: run the lab VM without KVM (\-accel tcg \-cpu max): the guest is emulated, so it is much slower and the boot and shutdown timeouts are longer. Same as `pytest \-\-software`; alone it does nothing
+with \-\-prepare\-e2e: run the lab VM without KVM (\-accel tcg \-cpu max): the guest is emulated, so it is much slower, the boot and shutdown timeouts are longer, it gets one virtual CPU per CPU here (2 to 8), and QEMU quits at the end instead of shutting the guest down (snapshot=on: nothing is lost). Same as `pytest \-\-software`; alone it does nothing
 .SS "proxmox doc"
 .nf
 proxmox doc
@@ -344,6 +344,9 @@ the CT's ID
 .TP
 \fB\-\-snapshots\fR \fIoff|atomic|nested\fR
 off: take no snapshot. atomic: every change is preceded by a snapshot of the CT, removed again once the change succeeded, so they are never nested; the one of a failed change is kept for `ct rollback`. nested: keep the snapshots of the changes until everything succeeded, one on top of the other, and remove them all at the end (default: atomic)
+.TP
+\fB\-\-timeout\fR \fISECONDS\fR
+the seconds Proxmox gives the CT to shut down cleanly (also before a restart's boot); a CT that has not stopped by then makes the command fail, it is not killed (default: Proxmox's own, 60)
 .SS "proxmox ct stop"
 .nf
 proxmox ct stop [OPTIONS] ID
@@ -368,6 +371,9 @@ the CT's ID
 .TP
 \fB\-\-snapshots\fR \fIoff|atomic|nested\fR
 off: take no snapshot. atomic: every change is preceded by a snapshot of the CT, removed again once the change succeeded, so they are never nested; the one of a failed change is kept for `ct rollback`. nested: keep the snapshots of the changes until everything succeeded, one on top of the other, and remove them all at the end (default: atomic)
+.TP
+\fB\-\-timeout\fR \fISECONDS\fR
+the seconds Proxmox gives the CT to shut down cleanly (also before a restart's boot); a CT that has not stopped by then makes the command fail, it is not killed (default: Proxmox's own, 60)
 .SH ENVIRONMENT
 Read from the environment and from a \fI.env\fR file in the working directory (the file wins).
 .TP

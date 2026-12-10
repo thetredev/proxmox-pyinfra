@@ -38,7 +38,9 @@ def test_a_plan_with_a_missing_template_fails_its_check(lab_env, tmp_path, capsy
     assert "[FAILED]" in capsys.readouterr().out
 
 
-def test_a_container_is_created_listed_and_destroyed(cts, capsys):
+def test_a_container_is_created_listed_and_destroyed(cts, capsys, software):
+    if software:  # every CT takes minutes there; test_lab_command_paths creates, lists and plans one again too
+        pytest.skip("without KVM: test_lab_command_paths covers creating, listing and planning a CT")
     status, config = cts.create(VMID)
     assert status == 0
     capsys.readouterr()

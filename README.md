@@ -332,8 +332,9 @@ with QEMU (`snapshot=on`, so the image is never written), waits until its API an
 `/var/lib/pve-lab/pve.qcow2`), and shuts the VM down cleanly afterwards. It needs `qemu-system-x86_64` and `/dev/kvm`.
 The lab's SSH host key is not checked: it changes on every boot, so the check neither reads nor saves `known_hosts`
 for that login. Without KVM the VM cannot be started, unless `--software` runs it emulated (`-accel tcg -cpu max`, with
-the longer timeouts of `pytest --software`); `--software` alone does nothing. If the VM does not power off, the command
-prints how to kill it and exits with 1.
+the longer timeouts of `pytest --software`, one virtual CPU per CPU of this machine (2 to 8), and QEMU quits at the end
+instead of shutting the guest down, which takes minutes emulated and loses nothing with `snapshot=on`); `--software`
+alone does nothing. If the VM does not power off, the command prints how to kill it and exits with 1.
 
 ### Manual page
 
@@ -515,9 +516,14 @@ proxmox ct destroy -h <hostname> [--prune]
 # succeeds without doing anything if it already is. `shutdown` is clean (the CT's init shuts down),
 # `stop` is immediate (like pulling the plug), `restart` is a clean reboot of a running CT.
 proxmox ct start <id>
-proxmox ct shutdown <id>
+proxmox ct shutdown <id> [--timeout <seconds>]
 proxmox ct stop <id>
-proxmox ct restart <id>
+proxmox ct restart <id> [--timeout <seconds>]
+
+# Proxmox gives a clean shutdown (also the one before a restart's boot) 60 seconds; a CT that has not
+# stopped by then makes the command fail, and it keeps running (nothing is killed). `--timeout` gives
+# a slow CT more time, e.g. one that is still booting.
+proxmox ct shutdown <id> --timeout 300
 ```
 
 ### Containers: configure the inside with pyinfra

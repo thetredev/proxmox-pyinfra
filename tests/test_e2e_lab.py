@@ -67,6 +67,17 @@ def test_software_gets_longer_timeouts_and_is_marked():
     assert LabConfig.from_env({}).software is False
 
 
+@pytest.mark.parametrize(("host", "cpus"), [(None, 2), (1, 2), (2, 2), (6, 6), (8, 8), (64, 8)])
+def test_software_gets_a_vcpu_per_host_cpu_within_bounds(host, cpus):
+    assert LabConfig.from_env({}, software=True, cpu_count=lambda: host).cpus == cpus
+    assert LabConfig.from_env({}, cpu_count=lambda: 64).cpus == 2  # with KVM: unchanged
+
+
+def test_software_quits_qemu_and_kvm_presses_the_power_button():
+    assert LabConfig(software=True).stop_command == "quit"
+    assert LabConfig().stop_command == "system_powerdown"
+
+
 def test_software_does_not_need_kvm(tmp_path):
     image = tmp_path / "pve.qcow2"
     image.write_text("x")
@@ -263,6 +274,14 @@ def test_a_clean_shutdown_presses_the_power_button_and_waits_for_qemu():
 
     assert sent == ["system_powerdown"]
     assert workdir is not None and not workdir.exists()  # the socket directory is removed
+
+
+def test_an_emulated_lab_is_quit_not_powered_down():
+    vm, _, _, sent = make_vm(FakeProcess(exits_after=1), software=True)
+    vm.start()
+
+    assert vm.shutdown() is True
+    assert sent == ["quit"]  # snapshot=on: nothing to lose, and an emulated shutdown takes minutes
 
 
 def test_a_guest_that_does_not_power_off_is_not_killed():

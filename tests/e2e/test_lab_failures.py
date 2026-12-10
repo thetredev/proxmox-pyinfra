@@ -29,7 +29,9 @@ def test_a_plan_with_a_failed_check_creates_nothing(cts, capsys, extra, message)
     assert cli.main(["ct", "list", "-j"]) == 0
 
 
-def test_a_disk_cannot_shrink(cts, capsys):
+def test_a_disk_cannot_shrink(cts, capsys, software):
+    if software:  # every CT takes minutes there: the CT of test_off_takes_no_snapshot has grown to 2G already
+        pytest.skip("without KVM: test_lab_snapshots.test_off_takes_no_snapshot checks it")
     big = cts.file(9112, size="2G")
     cts.created.append(9112)
     diff = cts.directory / "big9112.bin"

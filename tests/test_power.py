@@ -284,3 +284,49 @@ def test_start_sees_that_the_ct_runs_although_the_cluster_list_still_says_stoppe
 
     assert started is False and api.writes == []
     assert "is already running" in messages[0]
+
+
+# --- the shutdown timeout -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("action", "path"), [("shutdown", "shutdown"), ("restart", "reboot")])
+def test_a_clean_shutdown_gets_the_timeout_proxmox_gives_it(action, path):
+    _, api = node("running")
+    run(api, action, guest("running"), shutdown_timeout=300)
+    assert api.writes == [("POST", f"{CT}/status/{path}", {"timeout": 300})]
+
+
+@pytest.mark.parametrize(("action", "path"), [("shutdown", "shutdown"), ("restart", "reboot")])
+def test_without_a_timeout_proxmox_keeps_its_default(action, path):
+    _, api = node("running")
+    run(api, action, guest("running"))
+    assert api.writes == [("POST", f"{CT}/status/{path}", {})]
+
+
+def test_stopping_at_once_takes_no_timeout():
+    _, api = node("running")
+    run(api, "stop", guest("running"), shutdown_timeout=300)
+    assert api.writes == [("POST", f"{CT}/status/stop", {})]
+
+
+@pytest.mark.parametrize(("command", "path"), [("shutdown", "shutdown"), ("restart", "reboot")])
+def test_the_commands_pass_the_timeout_on(pve, command, path):
+    api = pve(node("running"))
+
+    assert cli.main(["ct", command, "100", "--timeout", "300"]) == 0
+
+    assert api.writes == [("POST", f"{CT}/status/{path}", {"timeout": 300})]
+
+
+@pytest.mark.parametrize("command", ["start", "stop"])
+def test_only_a_clean_shutdown_takes_a_timeout(capsys, command):
+    with pytest.raises(SystemExit):
+        cli.main(["ct", command, "100", "--timeout", "300"])
+    assert "unrecognized arguments: --timeout" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "soon"])
+def test_the_timeout_is_a_positive_number_of_seconds(capsys, value):
+    with pytest.raises(SystemExit):
+        cli.main(["ct", "shutdown", "100", "--timeout", value])
+    assert "--timeout" in capsys.readouterr().err

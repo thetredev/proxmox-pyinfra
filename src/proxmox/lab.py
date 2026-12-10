@@ -36,6 +36,12 @@ QEMU = "qemu-system-x86_64"
 KVM = Path("/dev/kvm")
 SOFTWARE_BOOT_TIMEOUT = 900.0  # seconds: an emulated guest (TCG) boots several times slower than with KVM
 SOFTWARE_SHUTDOWN_TIMEOUT = 300.0
+# --software: one vCPU per host CPU within these bounds; QEMU emulates them on threads of their own (MTTCG), so
+# PVE's daemons and the work of the tests do not have to share two
+SOFTWARE_MIN_CPUS = 2
+SOFTWARE_MAX_CPUS = 8
+POWERDOWN = "system_powerdown"  # QEMU's monitor: an ACPI power button press, the guest shuts down
+QUIT = "quit"  # QEMU's monitor: QEMU ends at once (the image is opened with snapshot=on: nothing is lost)
 GUEST_IP = "10.3.3.15"  # the guest's address in QEMU's user network
 HOST = "127.0.0.1"
 ENV_AGENT = "SSH_AUTH_SOCK"  # the SSH agent of the developer (the lab's key is loaded there)
@@ -63,15 +69,33 @@ class LabConfig:
     software: bool = False  # --software: no KVM, the guest is emulated (TCG): slower, so the timeouts are longer
 
     @classmethod
-    def from_env(cls, environ: Mapping[str, str] | Environment, *, software: bool = False) -> LabConfig:
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | Environment,
+        *,
+        software: bool = False,
+        cpu_count: Callable[[], int | None] = os.cpu_count,
+    ) -> LabConfig:
         if software:
             return cls(
                 image=Path(environ.get(ENV_IMAGE) or DEFAULT_IMAGE),
+                cpus=software_cpus(cpu_count()),
                 boot_timeout=SOFTWARE_BOOT_TIMEOUT,
                 shutdown_timeout=SOFTWARE_SHUTDOWN_TIMEOUT,
                 software=True,
             )
         return cls(image=Path(environ.get(ENV_IMAGE) or DEFAULT_IMAGE))
+
+    @property
+    def stop_command(self) -> str:
+        """What ``LabVm.shutdown`` sends to QEMU's monitor: with --software ``quit``, since an emulated guest takes
+        minutes to shut down and the image is never written (snapshot=on); with KVM the power button."""
+        return QUIT if self.software else POWERDOWN
+
+
+def software_cpus(host_cpus: int | None) -> int:
+    """The vCPUs of an emulated lab: one per host CPU, at least ``SOFTWARE_MIN_CPUS``, at most ``SOFTWARE_MAX_CPUS``."""
+    return max(SOFTWARE_MIN_CPUS, min(host_cpus or SOFTWARE_MIN_CPUS, SOFTWARE_MAX_CPUS))
 
 
 def prerequisites(
@@ -179,7 +203,7 @@ def ssh_port_open(port: int) -> bool:
 
 
 def send_to_monitor(socket_path: Path, command: str) -> None:
-    """Send one command to QEMU's monitor (``system_powerdown``: an ACPI power button press)."""
+    """Send one command to QEMU's monitor (``POWERDOWN`` or ``QUIT``)."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(5)
         connection.connect(str(socket_path))
@@ -266,7 +290,8 @@ class LabVm:
             self.sleep(2)
 
     def shutdown(self) -> bool:
-        """Power the guest off like a power button (ACPI) and wait for QEMU to end; False if that did not work.
+        """Stop the guest and wait for QEMU to end; False if that did not work. With KVM like a power button (ACPI),
+        with --software QEMU quits at once (``LabConfig.stop_command``).
 
         Nothing is killed: the caller tells the developer (``kill -9 PID``) when this returns False.
         """
@@ -274,7 +299,7 @@ class LabVm:
             if not self.alive():
                 return True
             try:
-                self.monitor(self.socket_path, "system_powerdown")
+                self.monitor(self.socket_path, self.config.stop_command)
             except OSError, LabError:
                 return False
             deadline = self.clock() + self.config.shutdown_timeout

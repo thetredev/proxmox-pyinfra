@@ -102,7 +102,7 @@ def run_check(args: argparse.Namespace, reporter: Reporter) -> int:
 
 def run_check_in_lab(reporter: Reporter, *, software: bool = False) -> int:
     """``proxmox check --prepare-e2e``: boot the lab VM as the end-to-end tests do, check the setup against it with
-    the ``PROXMOX_E2E_*`` settings, and shut the VM down cleanly. 1 if the VM does not shut down cleanly.
+    the ``PROXMOX_E2E_*`` settings, and stop the VM (``LabVm.shutdown``). 1 if the VM does not stop cleanly.
     ``software``: without KVM (``--software``, see ``LabConfig.software``)."""
     e2e = e2e_environment()
     config = LabConfig.from_env(e2e, software=software)
@@ -546,12 +546,14 @@ def run_power(args: argparse.Namespace, reporter: Reporter) -> int:
     snapshots = Snapshots(client, options=options, progress=reporter)
     snapshots.bind(guest.node, guest.vmid)
 
+    shutdown_timeout = getattr(args, "timeout", None)  # ct shutdown / restart only
+
     def power() -> int:
         if _power_changes_nothing(guest, args.action):
             power_ct(client, guest, args.action, progress=reporter)  # says that there is nothing to do
             return 0
         with snapshots.around(f"{args.action} of the CT"):
-            power_ct(client, guest, args.action, progress=reporter)
+            power_ct(client, guest, args.action, progress=reporter, shutdown_timeout=shutdown_timeout)
         return 0
 
     return snapshots.run(power)

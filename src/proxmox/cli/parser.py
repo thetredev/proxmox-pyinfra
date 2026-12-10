@@ -23,6 +23,7 @@ from pathlib import Path
 from proxmox.configure import DEFAULT_WAIT_TIMEOUT, INTERNET_HOST, VIA_AUTO, VIA_CHOICES
 from proxmox.ct_validation import MAX_VMID, MIN_VMID, PING_HOST
 from proxmox.power import ACTIONS as POWER_ACTIONS
+from proxmox.power import CLEAN_SHUTDOWN_ACTIONS
 from proxmox.report import DEBUG, NORMAL, QUIET, VERBOSE
 from proxmox.snapshot import snapshot_name
 
@@ -314,6 +315,17 @@ def _add_power(commands: argparse._SubParsersAction) -> None:
         parser.add_argument("id", type=VMID_ARG, metavar="ID", help="the CT's ID")
         parser.set_defaults(action=str(action))
         _snapshot_options(parser)
+        if action in CLEAN_SHUTDOWN_ACTIONS:
+            parser.add_argument(
+                "--timeout",
+                type=bounded_int(1),
+                metavar="SECONDS",
+                help=(
+                    "the seconds Proxmox gives the CT to shut down cleanly (also before a restart's boot); a CT "
+                    "that has not stopped by then makes the command fail, it is not killed "
+                    "(default: Proxmox's own, 60)"
+                ),
+            )
 
 
 def _config_argument(parser: argparse.ArgumentParser) -> None:
@@ -775,7 +787,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--software",
         action="store_true",
         help="with --prepare-e2e: run the lab VM without KVM (-accel tcg -cpu max): the guest is emulated, so it is "
-        "much slower and the boot and shutdown timeouts are longer. Same as `pytest --software`; alone it does nothing",
+        "much slower, the boot and shutdown timeouts are longer, it gets one virtual CPU per CPU here (2 to 8), and "
+        "QEMU quits at the end instead of shutting the guest down (snapshot=on: nothing is lost). Same as "
+        "`pytest --software`; alone it does nothing",
     )
     docs = _leaf(
         subparsers,

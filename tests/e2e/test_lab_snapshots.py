@@ -61,13 +61,18 @@ def test_nested_keeps_the_snapshots_until_the_end_and_removes_them_all(cts, lab_
     assert lab_api.snapshots(90002) == []
 
 
-def test_off_takes_no_snapshot(cts, lab_api, capsys):
+def test_off_takes_no_snapshot(cts, lab_api, capsys, software):
     status, err = change(cts, capsys, 90003, "--snapshots", "off")
 
     assert status == 0, err
     assert SNAPSHOT_LINE not in err and "Removed snapshot" not in err
     assert lab_api.snapshots(90003) == []
     assert str(lab_api.config(90003)["memory"]) == "384"
+    if software:  # test_lab_failures.test_a_disk_cannot_shrink, without a CT of its own
+        capsys.readouterr()
+        assert cli.main(["ct", "plan", str(cts.file(90003, size="1G")), "--yes"]) == 1  # planned, refused
+        text = capsys.readouterr()
+        assert "cannot shrink 2G to 1G" in text.out + text.err
 
 
 def test_a_new_ct_is_only_snapshotted_after_it_was_created(cts, lab_api, capsys):
