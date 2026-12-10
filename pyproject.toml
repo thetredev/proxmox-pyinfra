@@ -23,11 +23,12 @@ proxmox = "proxmox.cli:main"
 pve_lxc = "proxmox.pyinfra_connector:PveLxcConnector"
 
 [build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+requires = ["flit_core >=3.2,<4"]
+build-backend = "flit_core.buildapi"
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/proxmox"]
+# The import name differs from the distribution name; the package lives in src/proxmox.
+[tool.flit.module]
+name = "proxmox"
 
 [dependency-groups]
 dev = [

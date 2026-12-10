@@ -27,7 +27,7 @@ Guidance for AI coding agents working in this repository. `CLAUDE.md` only conta
 
 Libraries: [proxmoxer](https://github.com/proxmoxer/proxmoxer) (PVE API, plus its `ssh_paramiko` session class as the base of our SSH login), [pyinfra](https://github.com/pyinfra-dev/pyinfra) (inside-CT configuration), `python-hcl2` (parsing), `msgpack` (plan files), `paramiko`, `python-dotenv`, `requests`.
 
-`pyproject.toml` has the hatchling build backend, the `proxmox = "proxmox.cli:main"` script, the `pyinfra.connectors` entry point `pve_lxc`, and the pytest, coverage, ruff and ty settings. Read `README.md` (user documentation) and `configs/ct.hcl` (the full, commented list of every HCL option) before changing behaviour. `PLAN.md` and `OUTLINE.md`, if present, are working documents for the maintainer; check the code, not them, for what exists. Do not mention them in `README.md`.
+`pyproject.toml` has the flit build backend (`flit_core`, `[tool.flit.module]` names the package `proxmox` in `src/proxmox`), the `proxmox = "proxmox.cli:main"` script, the `pyinfra.connectors` entry point `pve_lxc`, and the pytest, coverage, ruff and ty settings. Read `README.md` (user documentation) and `configs/ct.hcl` (the full, commented list of every HCL option) before changing behaviour. `PLAN.md` and `OUTLINE.md`, if present, are working documents for the maintainer; check the code, not them, for what exists. Do not mention them in `README.md`.
 
 ## Mandatory rules
 
