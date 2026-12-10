@@ -1,3 +1,7 @@
+# TODO: rework CI completely
+#   see other TODOs of this file
+
+
 variables:
   UV_LINK_MODE: copy
 
@@ -34,6 +38,12 @@ lint:
 #  - add a job that pushes a release build the GitLab PyPi package registry via twine or similar
 #  - add a job that installs the previously pushed release build via uv pip install or similar to run ALL pytests in a fresh environment
 #  - add a job that pushes to PyPi on tag pipelines ---- only if ALL previous jobs pass
+
+
+# TODO: split test jobs
+#   -> unit tests only
+#   -> e2e only
+#  in parallel
 
 .test:
   stage: test
@@ -87,7 +97,7 @@ lint:
     - podman info 2>&1 > /dev/null
   script:
     - env | grep 'PROXMOX_E2E*' > .env
-    - ./docker/e2e-alpine.sh --end-to-end-only
+    - ./docker/e2e-alpine.sh --end-to-end-only --software
   artifacts:
     paths:
       - coverage
