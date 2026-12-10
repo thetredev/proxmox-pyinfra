@@ -8,9 +8,9 @@ from proxmoxer import ResourceException
 from fake_pve import FakeShell
 from proxmox import lab, selfcheck
 from proxmox.cli import commands
-from proxmox.config import PveConfig, Settings
+from proxmox.config import PveConfig, Settings, SshConfig
 from proxmox.lab import LabConfig, LabError, e2e_environment
-from proxmox.plan_model import CHECK_FAILED, CHECK_HINT, CHECK_OK, CHECK_UNCHECKED
+from proxmox.plan_model import CHECK_FAILED, CHECK_HINT, CHECK_OK, CHECK_UNCHECKED, Check
 from proxmox.selfcheck import GREETING, check_setup
 from proxmox.ssh import ShellError
 
@@ -34,8 +34,30 @@ class Client:
         return {"version": "9.0.1"}
 
     def __call__(self, path):
+        if path.endswith("/journal"):
+            return SimpleNamespace(get=self._journal)
+        if path.endswith(("/time", "/status")):
+            return SimpleNamespace(get=lambda: self._fact(path))
         assert path == "nodes"
         return SimpleNamespace(get=lambda: self.nodes)
+
+    facts_error: Exception | None = None
+
+    def _fact(self, path):
+        if self.facts_error:
+            raise self.facts_error
+        if path.endswith("/time"):
+            return {"localtime": 1, "timezone": "UTC"}
+        return {"cpuinfo": {"model": "QEMU", "cpus": 2}, "current-kernel": "6.14"}
+
+    journal: list = []
+    journal_error: Exception | None = None
+
+    def _journal(self, **params):
+        assert params == {"lastentries": 400}
+        if self.journal_error:
+            raise self.journal_error
+        return self.journal
 
 
 class Node(FakeShell):
@@ -432,3 +454,127 @@ def test_prepare_e2e_with_software_runs_the_lab_without_kvm(monkeypatch, capsys)
     assert seen[0].software is True
     assert seen[0].boot_timeout == lab.SOFTWARE_BOOT_TIMEOUT
     assert made.calls == ["start", "wait", "shutdown"]
+
+
+# --- why the lab's sshd refused ------------------------------------------------------------
+
+
+def test_sshd_journal_keeps_the_sshd_and_pam_lines():
+    client = Client()
+    client.journal = [
+        "Dec 10 02:26:33 pve-lab systemd[1]: Started pveproxy.service",
+        "Dec 10 02:26:33 pve-lab sshd-session[900]: Accepted key ECDSA SHA256:abc",
+        {
+            "n": 3,
+            "t": "Dec 10 02:26:34 pve-lab sshd-session[900]: pam_nologin(sshd:account): user root not allowed\x1b[2J",
+        },
+    ]
+    lines = selfcheck.sshd_journal(client)
+
+    assert len(lines) == 2 and "Accepted key" in lines[0]
+    assert "\\x1b" in lines[1] and "\x1b" not in lines[1]  # terminal escapes are shown, not sent
+
+
+def refuse_the_login(monkeypatch):
+    """The checks of a lab whose sshd refused the login (the rest of the setup is not under test here)."""
+    monkeypatch.setattr(commands, "openssh_probe", lambda config: "exit status 255, output ''\ndebug1: failed")
+    refused = Check("ssh login", CHECK_FAILED, "rejected")
+    monkeypatch.setattr(commands, "check_setup", lambda *args, **options: [refused])
+
+
+def test_a_refused_lab_login_prints_the_journal_of_the_lab(lab_vm, monkeypatch, capsys):
+    from proxmox import cli
+
+    client = Client()
+    client.journal = ["Dec 10 pve-lab sshd-session[1]: error: PAM: Authentication failure"]
+    monkeypatch.setattr(commands, "create_client", lambda config: client)
+    refuse_the_login(monkeypatch)
+
+    assert cli.main(["check", "--prepare-e2e"]) == 1
+    assert "sshd and PAM lines (newest last):\nDec 10 pve-lab sshd-session[1]: error: PAM" in capsys.readouterr().err
+
+
+def test_a_refused_lab_login_says_when_the_journal_cannot_be_read(lab_vm, monkeypatch, capsys):
+    from proxmox import cli
+
+    client = Client()
+    client.journal_error = ResourceException(403, "Forbidden", "Permission check failed (Sys.Syslog)")
+    monkeypatch.setattr(commands, "create_client", lambda config: client)
+    refuse_the_login(monkeypatch)
+
+    assert cli.main(["check", "--prepare-e2e"]) == 1
+    assert "cannot read the lab's journal through the API (does the token have Sys.Syslog?)" in capsys.readouterr().err
+
+
+def test_a_refused_lab_login_without_sshd_lines_says_so(lab_vm, monkeypatch, capsys):
+    from proxmox import cli
+
+    monkeypatch.setattr(commands, "create_client", lambda config: Client())
+    refuse_the_login(monkeypatch)
+
+    assert cli.main(["check", "--prepare-e2e"]) == 1
+    assert "(no sshd or PAM lines)" in capsys.readouterr().err
+
+
+def test_a_refused_lab_login_says_when_the_settings_for_the_journal_are_wrong(lab_vm, monkeypatch, capsys):
+    from proxmox import cli
+    from proxmox.config import ConfigError
+
+    refuse_the_login(monkeypatch)
+    monkeypatch.setattr(commands, "create_client", lambda config: (_ for _ in ()).throw(ConfigError("no token")))
+
+    assert cli.main(["check", "--prepare-e2e"]) == 1
+    assert "cannot diagnose the refused login: no token" in capsys.readouterr().err
+
+
+def test_a_refused_lab_login_reports_the_openssh_client_and_the_guest(lab_vm, monkeypatch, capsys):
+    from proxmox import cli
+
+    monkeypatch.setattr(commands, "create_client", lambda config: Client())
+    monkeypatch.setattr(commands.Settings, "from_env", lambda *args: SimpleNamespace(ssh=SSH_CONFIG, pve=None))
+    refuse_the_login(monkeypatch)
+
+    assert cli.main(["check", "--prepare-e2e"]) == 1
+    err = capsys.readouterr().err
+    assert "the OpenSSH client against the same lab, with the same key:\nexit status 255" in err
+    assert "pve time: 1 (UTC)" in err and "pve cpu: QEMU x2; kernel 6.14" in err
+
+
+def test_lab_facts_say_what_cannot_be_read():
+    client = Client()
+    client.facts_error = ResourceException(403, "Forbidden", "denied")
+
+    facts = selfcheck.lab_facts(client)
+
+    assert len(facts) == 2 and all("not readable" in fact for fact in facts)
+
+
+SSH_CONFIG = SshConfig(host="127.0.0.1", user="root", port=2206, public_key=Path("/k.pub"))
+
+
+def test_openssh_probe_shows_the_tail_of_the_client_log():
+    seen = []
+
+    def run(argv, **options):
+        seen.append(argv)
+        return SimpleNamespace(returncode=255, stdout="", stderr="a\nb\x1b[2J\nc")
+
+    text = selfcheck.openssh_probe(SSH_CONFIG, which=lambda name: "/bin/ssh", run=run, tail=2)
+
+    assert text.startswith("exit status 255, output ''\n") and text.endswith("\\x1b[2J\nc")
+    assert "a" not in text.splitlines()[1:2] and seen[0][0] == "/bin/ssh" and "IdentitiesOnly=yes" in seen[0]
+
+
+def test_openssh_probe_without_a_client_or_that_cannot_run():
+    assert "no `ssh` client" in selfcheck.openssh_probe(SSH_CONFIG, which=lambda name: None)
+
+    def broken(argv, **options):
+        raise OSError("boom")
+
+    assert "could not be run: boom" in selfcheck.openssh_probe(SSH_CONFIG, which=lambda name: "/bin/ssh", run=broken)
+
+
+def test_openssh_probe_handles_missing_output():
+    done = SimpleNamespace(returncode=0, stdout=None, stderr=None)
+    text = selfcheck.openssh_probe(SSH_CONFIG, which=lambda name: "/bin/ssh", run=lambda argv, **o: done)
+    assert text.startswith("exit status 0")

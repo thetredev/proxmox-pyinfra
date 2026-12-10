@@ -6,7 +6,7 @@ from proxmoxer import ResourceException
 
 from fake_pve import FakeApi, alma_responses, alma_shell
 from plan_samples import build, drifted_responses
-from proxmox import apply, cli
+from proxmox import apply, cli, snapshot
 from proxmox.apply import ApplyError, apply_plan
 from proxmox.cli import commands
 from proxmox.plan_model import METHOD_DESTROY, Step
@@ -87,6 +87,24 @@ def test_the_snapshots_come_oldest_first_without_the_current_state():
     assert [entry["name"] for entry in found] == ["old", "new"]
     assert describe(found[0]) == "old (first\\x1b[31m)"
     assert describe(found[1]) == "new"
+
+
+def test_snapshots_of_the_same_second_are_ordered_by_their_chain():
+    listed = [  # snaptime has a resolution of a second: all three were taken within one
+        {"name": "third", "snaptime": 5, "parent": "second"},
+        {"name": "first", "snaptime": 5},
+        {"name": "second", "snaptime": 5, "parent": "first"},
+        {"name": "current", "parent": "third"},
+    ]
+    snapshots, _, _ = make(responses={SNAP: listed})
+
+    assert [entry["name"] for entry in snapshots.entries()] == ["first", "second", "third"]
+
+
+def test_a_cyclic_chain_does_not_loop():
+    listed = [{"name": "a", "snaptime": 1, "parent": "b"}, {"name": "b", "snaptime": 1, "parent": "a"}]
+
+    assert {entry["name"] for entry in snapshot.oldest_first(listed)} == {"a", "b"}
 
 
 def test_listing_failure_is_an_error():

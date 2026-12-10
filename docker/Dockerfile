@@ -27,7 +27,7 @@ adduser root qemu
 EOF
 
 COPY --chmod=0755 ci/e2e-entrypoint.sh /usr/local/bin/e2e-entrypoint
+COPY --link=true --chmod=0755 ci/e2e-cmd.sh /usr/local/bin/e2e-cmd
 
 WORKDIR /src
-ENTRYPOINT ["/usr/local/bin/e2e-entrypoint"]
-CMD ["sh", "-c", "uv run proxmox -v check --prepare-e2e ${pytest_arguments} && uv run pytest ${pytest_arguments} --end-to-end-only"]
+ENTRYPOINT ["/usr/local/bin/e2e-entrypoint", "/usr/local/bin/e2e-cmd"]

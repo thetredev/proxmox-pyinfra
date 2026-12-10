@@ -32,6 +32,22 @@ NAME_PREFIX = "proxmox"
 CURRENT = "current"  # the pseudo entry of the snapshot list that is the CT's present state
 
 
+def oldest_first(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Snapshots (without ``current``) oldest first: by ``snaptime``, which has a resolution of one second, so two
+    snapshots taken within the same second are told apart by the chain: a snapshot comes after its ``parent``."""
+    by_name = {entry.get("name"): entry for entry in entries}
+
+    def depth(entry: dict[str, Any]) -> int:
+        seen: set[Any] = set()
+        parent = entry.get("parent")
+        while parent in by_name and parent not in seen:
+            seen.add(parent)
+            parent = by_name[parent].get("parent")
+        return len(seen)
+
+    return sorted(entries, key=lambda entry: (entry.get("snaptime", 0), depth(entry)))
+
+
 def snapshot_name(text: str) -> str:
     """An argparse ``type``: a snapshot name Proxmox accepts."""
     if not SNAPSHOT_NAME.fullmatch(text) or text == CURRENT:
@@ -103,7 +119,7 @@ class Snapshots:
         except api_errors() as exc:
             raise ApplyError(f"cannot list the snapshots of CT {self.vmid}: {exc}") from exc
         found = [entry for entry in entries if entry.get("name") != CURRENT]
-        return sorted(found, key=lambda entry: entry.get("snaptime", 0))
+        return oldest_first(found)
 
     def create(self, description: str, name: str | None = None) -> str:
         """Take a snapshot (the routine behind ``ct snapshot`` and every change); its name."""

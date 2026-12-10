@@ -9,12 +9,14 @@ Nothing on the node is changed: the API is only read, and over SSH only ``echo``
 
 import importlib.util
 import os
+import re
 import shutil
+import subprocess
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from proxmox.config import ConfigError, Settings
+from proxmox.config import ConfigError, Settings, SshConfig
 from proxmox.lab import KVM
 from proxmox.plan_model import CHECK_FAILED, CHECK_HINT, CHECK_OK, CHECK_UNCHECKED, Check
 from proxmox.pve import Api, get_version
@@ -66,6 +68,71 @@ def check_setup(
     )
     checks.append(_kvm((kvm_usable or _kvm_usable)(kvm), kvm))
     return checks
+
+
+SSHD_LINE = re.compile(r"sshd|pam_|PAM|nologin|logind|authorized_keys", re.IGNORECASE)
+
+
+def sshd_journal(client: Api, *, entries: int = 400) -> list[str]:
+    """The sshd and PAM lines among the newest ``entries`` of the node's journal (read through the API).
+
+    For ``check --prepare-e2e`` after a refused SSH login: it says why the lab's sshd refused (the client only
+    sees "Authentication failed"). Raises what a failed API call raises (``tasks.api_errors()``).
+    """
+    lines: list[str] = []
+    for node in client("nodes").get() or []:
+        for entry in client(f"nodes/{node['node']}/journal").get(lastentries=entries) or []:
+            text = entry if isinstance(entry, str) else str(entry.get("t", ""))
+            if SSHD_LINE.search(text):
+                lines.append(sanitize(text))
+    return lines
+
+
+def openssh_probe(
+    config: SshConfig,
+    *,
+    which: Callable[[str], str | None] = shutil.which,
+    run: Callable[..., Any] = subprocess.run,
+    tail: int = 30,
+) -> str:
+    """Log in with the OpenSSH client (``ssh -vv``, the agent's key, nothing checked or saved) and say how it went.
+
+    For ``check --prepare-e2e`` after a refused login: if OpenSSH gets in where paramiko did not, the lab is fine and
+    the login code is not; if both fail, the lab refuses this key. Never raises.
+    """
+    ssh = which("ssh")
+    if ssh is None:
+        return "no `ssh` client on this machine to compare with"
+    argv = [
+        ssh, "-vv", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-i", str(config.public_key),
+        "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=20",
+        "-p", str(config.port), "-l", config.user, "--", config.host, "echo", GREETING,
+    ]  # fmt: skip
+    try:
+        done = run(argv, capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"the `ssh` client could not be run: {exc}"
+    lines = [sanitize(line) for line in (done.stderr or "").splitlines()][-tail:]
+    return f"exit status {done.returncode}, output {sanitize((done.stdout or '').strip())!r}\n" + "\n".join(lines)
+
+
+def lab_facts(client: Api) -> list[str]:
+    """What the API says about the lab guest's clock and CPU (each part left out when the token may not read it)."""
+    facts: list[str] = []
+    for node in client("nodes").get() or []:
+        name = node["node"]
+        for what, path in (("time", f"nodes/{name}/time"), ("status", f"nodes/{name}/status")):
+            try:
+                data = client(path).get() or {}
+            except api_errors() as exc:
+                facts.append(f"{name} {what}: not readable ({exc})")
+                continue
+            if what == "time":
+                facts.append(f"{name} time: {data.get('localtime')} ({data.get('timezone')})")
+            else:
+                cpu = data.get("cpuinfo") or {}
+                facts.append(f"{name} cpu: {cpu.get('model')} x{cpu.get('cpus')}; kernel {data.get('current-kernel')}")
+    return facts
 
 
 def _kvm_usable(path: Path) -> bool:

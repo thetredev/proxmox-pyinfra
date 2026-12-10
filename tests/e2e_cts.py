@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from proxmox import cli
+from proxmox.snapshot import oldest_first
 
 CT_FILE = Path(__file__).resolve().parent / "ct" / "e2e.hcl"  # nesting is always enabled in it
 TEMPLATE = "local:vztmpl/CHANGE-template.tar.xz"  # the placeholders of that file
@@ -47,7 +48,7 @@ class LabApi:
     def snapshots(self, vmid: int) -> list[str]:
         """The snapshots of a CT on the node, oldest first, without the ``current`` pseudo entry."""
         entries = self.client(f"nodes/{self.node}/lxc/{vmid}/snapshot").get() or []
-        return [e["name"] for e in sorted(entries, key=lambda e: e.get("snaptime", 0)) if e["name"] != "current"]
+        return [e["name"] for e in oldest_first([e for e in entries if e["name"] != "current"])]
 
     def wait_until_listed_as(self, name: str, timeout: float = 90.0) -> None:
         """Wait until the cluster list shows a CT under its host name (it first shows the default ``CT<ID>``)."""

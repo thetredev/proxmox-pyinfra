@@ -11,6 +11,7 @@ Today `proxmox` manages containers (CTs). Virtual machines (VMs) are planned and
 workflow; until then a VM is never touched, and `proxmox` refuses to act on one.
 
 ```
+$ proxmox ct init -n alma                  # alma.hcl and infra/deploy.py to start from
 $ proxmox ct plan alma.hcl -o alma.plan    # plan: what would change? (never writes to the node)
 $ proxmox ct apply alma.plan               # create or update the CT
 ```
@@ -34,7 +35,8 @@ $ proxmox ct apply alma.plan               # create or update the CT
 Needs [uv](https://docs.astral.sh/uv/) and Python 3.15 (uv fetches it).
 
 ```
-git clone https://gitlab.com/thetre.dev/cli/proxmox && cd proxmox
+git clone https://gitlab.com/thetre.dev/cli/proxmox/proxmox-cli.git
+cd proxmox-cli
 uv tool install .
 proxmox --help
 ```
@@ -82,7 +84,26 @@ EOF
 chmod 600 .env
 ```
 
-**4. Describe a CT in an HCL2 file, look at the plan, apply it:**
+**4. Start a CT definition with `ct init`**, look at the plan, apply it:
+```
+# writes alma.hcl (a minimal CT definition) and infra/deploy.py (a minimal pyinfra deploy) here
+proxmox ct init --name alma
+
+# edit alma.hcl: the values that depend on your node (template, storage, bridge) are marked CHANGE
+$EDITOR alma.hcl
+
+# check the file (no connection to the node), then see what would change (nothing is written)
+proxmox ct validate alma.hcl
+proxmox ct plan alma.hcl --output alma.plan
+
+# create the CT from that plan
+proxmox ct apply alma.plan
+
+# or plan and apply in one go, and configure the inside of the CT with infra/deploy.py
+proxmox ct apply alma.hcl --plan --configure infra
+```
+
+**5. Or write the definition yourself.** A fuller example, validated, planned and applied:
 ```
 cat > /tmp/my-ct.hcl <<EOF
 
@@ -344,7 +365,7 @@ the tool. When you change either in a checkout, regenerate it with
 
 ```
 # Create web.hcl (a minimal CT definition) and infra/deploy.py (a minimal pyinfra deploy) in the
-# current directory, or in DIR. `--type ct` is the default; `--type vm` is refused: VMs are not managed yet.
+# current directory, or in DIR.
 proxmox ct init --name web
 proxmox ct init -n web ~/work/web
 ```

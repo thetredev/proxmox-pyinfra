@@ -20,7 +20,7 @@ import logging
 import shlex
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Protocol
+from typing import Protocol
 
 lazy import paramiko
 
@@ -29,9 +29,6 @@ from proxmox.ct_raw import conf_path
 from proxmox.plan_model import CHECK_FAILED, CHECK_OK, Check
 from proxmox.report import Output
 lazy from proxmox.ssh_session import connect_with_public_key
-
-if TYPE_CHECKING:  # tasks imports ct_state, which imports this module
-    from proxmox.tasks import Timing
 
 log = logging.getLogger(__name__)
 
@@ -185,36 +182,17 @@ class NodeShell:
             raise ShellError(f"cannot write {path}: {stderr.strip() or f'exit status {status}'}")
 
 
-def create_shell(
-    ssh: SshConfig | None, *, accept_unknown_host_keys: bool = False, retry_login: Timing | None = None
-) -> NodeShell | None:
+def create_shell(ssh: SshConfig | None, *, accept_unknown_host_keys: bool = False) -> NodeShell | None:
     """A shell on the node with the SSH login (``Settings.ssh``), or None if none is configured.
 
-    ``accept_unknown_host_keys`` and ``retry_login`` are only for the lab VM of ``check --prepare-e2e``: its host key
-    changes with every boot (see ``PublicKeySession``), and a login that fails right after boot is tried again until
-    ``retry_login.task_timeout`` has passed (every ``poll_interval`` seconds), each refusal logged as a warning.
+    ``accept_unknown_host_keys``: only for the lab VM of ``check --prepare-e2e`` (see ``PublicKeySession``).
     """
     if ssh is None:
         return None
-    if not accept_unknown_host_keys and retry_login is None:
+    if not accept_unknown_host_keys:
         return NodeShell(ssh)
-
-    def connect(config: SshConfig) -> Session:
-        return _connect_lab(config, accept_unknown_host_keys, retry_login)
-
-    return NodeShell(ssh, connect=connect)
+    return NodeShell(ssh, connect=_connect_accepting_host_keys)
 
 
-def _connect_lab(config: SshConfig, accept_unknown_host_keys: bool, retry_login: Timing | None) -> Session:
-    deadline = retry_login.monotonic() + retry_login.task_timeout if retry_login else 0.0
-    attempt = 1
-    while True:
-        try:
-            return connect_with_public_key(config, accept_unknown_host_keys=accept_unknown_host_keys)
-        except ShellError as exc:
-            if retry_login is None or retry_login.monotonic() >= deadline:
-                raise
-            pause = retry_login.poll_interval
-            log.warning("ssh login attempt %d failed, trying again in %g s: %s", attempt, pause, exc)
-            retry_login.sleep(pause)
-            attempt += 1
+def _connect_accepting_host_keys(config: SshConfig) -> Session:
+    return connect_with_public_key(config, accept_unknown_host_keys=True)

@@ -27,4 +27,4 @@ docker run --rm \
   -v $(pwd):/src \
   -v /dev/null:/src/.env:ro \
   -v /var/lib/pve-lab:/var/lib/pve-lab:ro \
-  -it proxmox-cli-e2e
+  -it proxmox-cli-e2e ${@}
