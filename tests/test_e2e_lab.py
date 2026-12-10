@@ -313,7 +313,8 @@ def config(*, end_to_end: bool = False, only: bool = False, software: bool = Fal
         getoption=lambda name: options[name],
         addinivalue_line=lambda name, text: markers.append(text),
         markers=markers,
-        option=SimpleNamespace(cov_fail_under=98),
+        option=SimpleNamespace(),
+        known_args_namespace=SimpleNamespace(cov_fail_under=98),  # a separate object, as in pytest
         hook=SimpleNamespace(pytest_deselected=manager.pytest_deselected),
         manager=manager,
     )
@@ -384,14 +385,14 @@ def test_the_only_option_without_others_deselects_nothing():
 def test_the_only_option_lowers_the_coverage_gate_and_checks_the_lab(lab_present):
     settings = config(only=True)
     e2e_plugin.pytest_configure(settings)
-    assert settings.option.cov_fail_under == e2e_plugin.END_TO_END_COVERAGE == 80
+    assert settings.known_args_namespace.cov_fail_under == e2e_plugin.END_TO_END_COVERAGE == 80
     assert "end_to_end:" in settings.markers[0]
 
 
 def test_the_plain_end_to_end_option_keeps_the_gate(lab_present):
     settings = config(end_to_end=True)
     e2e_plugin.pytest_configure(settings)
-    assert settings.option.cov_fail_under == 98
+    assert settings.known_args_namespace.cov_fail_under == 98
 
 
 def test_the_option_checks_what_the_lab_needs(monkeypatch, lab_present):

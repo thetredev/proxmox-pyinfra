@@ -1,0 +1,374 @@
+"""The command line's paths that the other end-to-end tests do not take: validation, scaffolding, show/import,
+stored plans, power commands, exec through the node and destroy by host name (``pytest --end-to-end``; developers
+only). Each container has its own ID (9101 ...), like the others.
+"""
+
+import os
+from pathlib import Path
+
+import pytest
+
+from proxmox import cli, remote, schema
+from proxmox.schema import Kind
+
+# TLS is never verified in these tests (like curl -k), so urllib3 warns on every request
+pytestmark = pytest.mark.filterwarnings("ignore::urllib3.exceptions.InsecureRequestWarning")
+
+SNIPPET = Path(__file__).resolve().parents[1] / "ct" / "snippet.hcl"  # every option the schema knows
+MEMORY = "\nmemory {\n  dedicated = 256\n}\n"
+TAGS = '\ntags = ["e2e", "lab"]\n'
+CHANGED_MEMORY = "\nmemory {\n  dedicated = 384\n}\n"
+MINIMAL = Path(__file__).resolve().parents[1] / "ct" / "minimal.hcl"
+WRONG_VALUE = {  # a value of the wrong kind, per option kind
+    Kind.BOOL: '"maybe"',
+    Kind.INT: '"many"',
+    Kind.NUMBER: '"many"',
+    Kind.TEXT: "[1, 2]",
+    Kind.LIST: '"not a list"',
+    Kind.MAP: '"not a map"',
+}
+
+
+# --- offline: validate, init (no node) ----------------------------------------------------------
+
+
+def test_the_full_definition_validates_as_json(capsys):
+    assert cli.main(["ct", "validate", str(SNIPPET), "--json"]) == 0
+
+    assert "full" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("vmid        = 205", "vmid        = 5"),  # below the range of IDs
+        ('hostname    = "full"', 'hostname    = "not a name!"'),
+        ("start           = true", 'start           = "yes please"'),
+        ('tags        = ["web", "prod"]', "tags        = [1]"),
+        ("cores = 2", "cores = 0"),
+        ("dedicated = 1024", 'dedicated = "a lot"'),
+        ('console_mode  = "tty"', 'console_mode  = "vt"'),
+        ('timezone      = "Europe/Berlin"', "timezone      = 3"),
+        ('ostype        = "debian"', 'ostype        = "plan9"'),
+    ],
+)
+def test_a_bad_value_is_rejected(tmp_path, capsys, old, new):
+    text = SNIPPET.read_text(encoding="utf-8")
+    assert old in text, old
+    path = tmp_path / "bad.hcl"
+    path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+    assert cli.main(["ct", "validate", str(path)]) == 1
+    assert "error" in capsys.readouterr().err.lower()
+
+
+def test_an_unknown_option_is_rejected(tmp_path, capsys):
+    path = tmp_path / "unknown.hcl"
+    path.write_text(SNIPPET.read_text(encoding="utf-8") + "\nbogus_option = 1\n", encoding="utf-8")
+
+    assert cli.main(["ct", "validate", str(path)]) == 1
+    assert "bogus_option" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "name",
+    [o.name for o in schema.TOP_LEVEL if o.kind in WRONG_VALUE and f"\n{o.name} " not in MINIMAL.read_text("utf-8")],
+)
+def test_an_option_of_the_wrong_kind_is_rejected(tmp_path, capsys, name):
+    kind = next(o.kind for o in schema.TOP_LEVEL if o.name == name)
+    path = tmp_path / "wrong.hcl"
+    path.write_text(MINIMAL.read_text(encoding="utf-8") + f"\n{name} = {WRONG_VALUE[kind]}\n", encoding="utf-8")
+
+    assert cli.main(["ct", "validate", str(path)]) == 1
+    assert name in capsys.readouterr().err
+
+
+def test_init_writes_a_definition_that_validates_and_never_overwrites(tmp_path):
+    assert cli.main(["ct", "init", "-n", "lab-web", str(tmp_path)]) == 0
+    assert cli.main(["ct", "validate", str(tmp_path / "lab-web.hcl")]) == 0
+    assert cli.main(["ct", "init", "-n", "lab-web", str(tmp_path)]) == 1  # the file exists
+    assert cli.main(["ct", "init", "-n", "lab-vm", "-t", "vm", str(tmp_path)]) == 1  # VMs are not managed yet
+
+
+# --- the lab: show, import, plans, power, exec, destroy ----------------------------------------
+
+
+def test_a_container_is_shown_imported_and_compared_with_its_own_definition(cts, lab_api, capsys, tmp_path):
+    status, _ = cts.create(9101, MEMORY + TAGS)
+    assert status == 0
+    capsys.readouterr()
+
+    assert cli.main(["ct", "show", "9101"]) == 0
+    shown = capsys.readouterr().out
+    assert "memory" in shown and "vmid" in shown
+    lab_api.wait_until_listed_as("e2e-ct-9101")  # the cluster list shows the default name for a while
+    assert cli.main(["ct", "show", "e2e-ct-9101", "-u", "-d"]) == 0  # by host name, unique and with defaults
+    assert capsys.readouterr().out
+
+    imported = tmp_path / "imported.hcl"
+    assert cli.main(["ct", "import", "9101", "-o", str(imported)]) == 0
+    assert cli.main(["ct", "import", "9101", "-o", str(imported)]) == 1  # never overwrites
+    assert cli.main(["ct", "validate", str(imported)]) == 0
+    assert cli.main(["ct", "plan", str(imported), "--yes"]) == 0  # the definition the CT already has
+    assert cli.main(["ct", "list"]) == 0
+    assert "9101" in capsys.readouterr().out
+
+
+def test_a_stored_plan_is_printed_again_and_compared_with_the_node(cts, capsys):
+    status, _ = cts.create(9102, MEMORY)
+    assert status == 0
+    changed = cts.file(9102, CHANGED_MEMORY)
+    diff = cts.directory / "change9102.bin"
+    assert cli.main(["ct", "plan", str(changed), "--yes", "--output", str(diff)]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["ct", "diff", str(diff)]) == 0
+    assert "memory" in capsys.readouterr().out
+    assert cli.main(["ct", "diff", str(diff), "--live"]) == 0  # merged with the node: nothing is applied
+    assert "nothing is applied" in capsys.readouterr().err
+    assert cli.main(["ct", "apply", str(changed), "--plan", "--yes"]) == 0  # plan and apply at once
+    assert cli.main(["ct", "diff", str(diff), "--live"]) == 0  # now the change is in place
+    assert "already in place" in capsys.readouterr().err
+
+
+def test_a_plan_of_a_node_that_changed_is_refused_until_it_is_planned_again(cts, lab_api, capsys):
+    status, _ = cts.create(9106, MEMORY)
+    assert status == 0
+    changed = cts.file(9106, CHANGED_MEMORY)
+    diff = cts.directory / "stale9106.bin"
+    assert cli.main(["ct", "plan", str(changed), "--yes", "--output", str(diff)]) == 0
+    lab_api.set_config(9106, memory=512)  # the node changes after the plan was made
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(diff), "--yes"]) == 1  # like git push: refused
+    assert cli.main(["ct", "apply", str(diff), "--yes", "--replan"]) == 0  # planned again, then applied
+    assert str(lab_api.config(9106)["memory"]) == "384"
+
+
+def test_a_tampered_diff_file_is_refused(cts, capsys):
+    status, _ = cts.create(9107, MEMORY)
+    assert status == 0
+    changed = cts.file(9107, CHANGED_MEMORY)
+    diff = cts.directory / "tampered9107.bin"
+    assert cli.main(["ct", "plan", str(changed), "--yes", "--output", str(diff)]) == 0
+    data = bytearray(diff.read_bytes())
+    data[-1] ^= 0x01  # one bit of the signed plan
+    diff.write_bytes(bytes(data))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(diff), "--yes"]) == 1
+    assert "diff file" in capsys.readouterr().err  # damaged or not signed: named as such
+
+
+def test_a_password_from_the_environment_is_used_and_never_shown(cts, capsys, monkeypatch):
+    monkeypatch.setenv("E2E_CT_PASSWORD", "not-in-the-output-9108")
+    status, config = cts.create(9108, '\npassword_env = "E2E_CT_PASSWORD"\n')
+    assert status == 0
+    assert cli.main(["ct", "plan", str(config), "--yes"]) == 0
+    out_err = capsys.readouterr()
+
+    assert "not-in-the-output-9108" not in out_err.out + out_err.err
+    assert "no changes needed" in out_err.out
+
+
+def test_exec_is_refused_for_a_stopped_ct(cts, lab_ssh_env, capsys):
+    status, _ = cts.create(9109, MEMORY)
+    assert status == 0
+    capsys.readouterr()
+
+    assert cli.main(["ct", "exec", "9109", "--via", "pct", "--", "true"]) == 1
+    assert "start it with `proxmox ct start 9109`" in capsys.readouterr().err
+
+
+def test_the_power_commands_follow_the_state_of_the_ct(cts, capsys):
+    status, _ = cts.create(9103, MEMORY)
+    assert status == 0
+    assert cli.main(["ct", "start", "9103", "--yes"]) == 0
+    assert cli.main(["ct", "start", "9103", "--yes"]) == 0  # already running: nothing to do
+    assert cli.main(["ct", "restart", "9103", "--yes"]) == 0
+    assert cli.main(["ct", "shutdown", "9103", "--yes"]) == 0
+    assert cli.main(["ct", "stop", "9103", "--yes"]) == 0  # already stopped
+    assert "9103" in capsys.readouterr().err
+
+
+def test_exec_runs_a_command_in_a_running_ct_through_the_node(cts, lab_ssh_env, monkeypatch):
+    status, _ = cts.create(9104, MEMORY)
+    assert status == 0
+    assert cli.main(["ct", "start", "9104", "--yes"]) == 0
+    _use_the_lab_host_key(monkeypatch)
+
+    assert cli.main(["ct", "exec", "9104", "--via", "pct", "--", "true"]) == 0  # the command's exit status
+
+
+def test_destroy_by_host_name_removes_the_ct_once(cts, lab_api, capsys):
+    status, _ = cts.create(9105, MEMORY)
+    assert status == 0
+    lab_api.wait_until_listed_as("e2e-ct-9105")
+
+    assert cli.main(["ct", "destroy", "--hostname", "e2e-ct-9105", "--force"]) == 0
+    capsys.readouterr()
+    assert cli.main(["ct", "destroy", "--hostname", "e2e-ct-9105", "--force"]) == 0  # nothing left: not an error
+    assert "nothing to destroy" in capsys.readouterr().err
+
+
+def _use_the_lab_host_key(monkeypatch):
+    """ssh finds known_hosts through the password database, not $HOME: point it at the test's copy of the lab's keys."""
+    known_hosts = Path(os.environ["HOME"]) / ".ssh" / "known_hosts"
+    original = remote.build_ssh_argv
+
+    def with_known_hosts(*args, **options):
+        argv = original(*args, **options)
+        return [argv[0], "-o", f"UserKnownHostsFile={known_hosts}", *argv[1:]]
+
+    monkeypatch.setattr(remote, "build_ssh_argv", with_known_hosts)
+
+
+# --- a CT with many options of the schema that this lab can hold: applied, read back, reset ---------------
+
+BIG_CT = """hostname    = "e2e-ct-9110"
+vmid        = 9110
+ostemplate  = "{template}"
+password    = "change-me-9110"
+tags        = ["e2e", "lab"]
+description = <<-EOT
+  Uses many options of the schema, on the lab.
+EOT
+
+ostype        = "ubuntu"
+architecture  = "amd64"
+unprivileged  = true
+start_on_boot = true
+protection    = false
+console       = true
+console_mode  = "tty"
+tty           = 2
+timezone      = "Europe/Berlin"
+
+features {{
+  nesting = true
+}}
+
+cpu {{
+  cores = 1
+  units = 1024
+}}
+
+memory {{
+  dedicated = 1024
+  swap      = 128
+}}
+
+startup {{
+  order = 2
+  up    = 5
+  down  = 5
+}}
+
+rootfs {{
+  storage = "{storage}"
+  size    = "1G"
+  acl     = true
+  quota   = false
+}}
+
+mount_point "/srv" {{
+  storage       = "{storage}"
+  size          = "1G"
+  backup        = true
+  mount_options = ["nosuid"]
+}}
+
+device "/dev/fuse" {{
+  mode = "0660"
+  uid  = 100
+  gid  = 100
+}}
+
+dns {{
+  domain  = ["example.local"]
+  servers = ["192.0.2.53"]
+}}
+
+network "net0" {{
+  name       = "eth0"
+  bridge     = "vmbr0"
+  firewall   = true
+  mtu        = 1500
+  ip         = "192.0.2.10/24"
+  gateway    = "192.0.2.1"
+  vlan_tag   = 100
+  rate_limit = 12.5
+}}
+
+firewall {{
+  enable     = true
+  policy_in  = "DROP"
+  policy_out = "ACCEPT"
+
+  alias "lan" {{
+    cidr    = "192.0.2.0/24"
+    comment = "LAN"
+  }}
+
+  ipset "trusted" {{
+    comment = "trusted hosts"
+
+    entry {{
+      cidr = "192.0.2.1"
+    }}
+  }}
+
+  rule {{
+    type    = "in"
+    action  = "ACCEPT"
+    proto   = "tcp"
+    dport   = "22"
+    comment = "ssh"
+  }}
+}}
+
+lxc {{
+  cgroup2 {{
+    devices_allow = ["c 10:200 rwm"]
+  }}
+}}
+
+bootstrap {{
+  timeout   = 300
+  variables = {{ GREETING = "not booted" }}
+  chroot    = ["true"]
+  boot      = ["true"]
+}}
+"""
+
+SMALL_CT = """hostname   = "e2e-ct-9110"
+vmid       = 9110
+ostemplate = "{template}"
+
+rootfs {{
+  storage = "{storage}"
+  size    = "1G"
+}}
+"""
+
+
+def test_a_container_with_many_options_is_applied_read_back_and_reset(cts, lab_api, lab_ssh_env, capsys):
+    big = cts.directory / "big9110.hcl"
+    big.write_text(BIG_CT.format(template=cts.template, storage=cts.storage), encoding="utf-8")
+    diff = cts.directory / "big9110.bin"
+    cts.created.append(9110)
+    assert cli.main(["ct", "plan", str(big), "--yes", "--output", str(diff)]) == 0
+    assert cli.main(["ct", "apply", str(diff), "--yes"]) == 0
+    assert lab_api.config(9110)["memory"] == 1024
+
+    imported = cts.directory / "imported9110.hcl"  # the CT as it is now, written by the tool, planned again
+    assert cli.main(["ct", "import", "9110", "-u", "-d", "-o", str(imported)]) == 0
+    assert cli.main(["ct", "validate", str(imported)]) == 0
+    assert cli.main(["ct", "plan", str(imported), "--yes"]) == 0
+
+    small = cts.directory / "small9110.hcl"  # what the file leaves out goes back to the defaults
+    small.write_text(SMALL_CT.format(template=cts.template, storage=cts.storage), encoding="utf-8")
+    capsys.readouterr()
+    assert cli.main(["ct", "apply", str(small), "--plan", "--yes"]) == 0
+    config = lab_api.config(9110)
+    assert config["memory"] == 512 and "net0" not in config  # the LXC default

@@ -85,8 +85,9 @@ def pytest_configure(config: pytest.Config) -> None:
             option = ONLY_OPTION if only(config) else OPTION
             raise pytest.UsageError(f"{option}: " + "; ".join(problems))
     if only(config):
-        # pytest-cov reads its gate when the run ends; the whole-suite gate of pyproject would fail this run
-        config.option.cov_fail_under = END_TO_END_COVERAGE
+        # pytest-cov reads its gate from known_args_namespace, which is not config.option (a separate object):
+        # the whole-suite gate of pyproject would fail this run
+        config.known_args_namespace.cov_fail_under = END_TO_END_COVERAGE
 
 
 def is_end_to_end(path: Path) -> bool:
