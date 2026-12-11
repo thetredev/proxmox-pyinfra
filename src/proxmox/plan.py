@@ -11,8 +11,6 @@ from typing import Any
 lazy from proxmoxer import ResourceException
 
 from proxmox.ct_checks import Probe
-from proxmox.ct_model import CREATE_ONLY_KEYS, manages_lxc
-from proxmox.ct_params import removed_volumes
 from proxmox.ct_state import CurrentCt, Guest, GuestKind, PveReader
 from proxmox.guest_types import CT_TYPE, GuestType
 from proxmox.plan_model import (
@@ -20,7 +18,6 @@ from proxmox.plan_model import (
     ACTION_NONE,
     ACTION_UPDATE,
     CHECK_UNCHECKED,
-    OP_ADD,
     Change,
     Check,
     Plan,
@@ -29,13 +26,6 @@ from proxmox.plan_model import (
 from proxmox.selection import Selection, restore
 
 Confirm = Callable[[Guest], bool]
-
-
-_DEVICES_NEED_SSH = (
-    "the configuration sets devices, which only root@pam may set through the API (an API token "
-    "never may), so they are written over SSH: set PROXMOX_SSH_PUBKEY to the path of your "
-    "public SSH key (see configs/ct.hcl)"
-)
 
 
 class PlanError(Exception):
@@ -55,18 +45,19 @@ def build_plan(
     guest_type: GuestType = CT_TYPE,
     select: Selection | None = None,
 ) -> Plan:
-    """Plan what it takes to make the CT (a guest of ``guest_type``) described by ``config`` exist and match it.
+    """Plan what it takes to make the guest (a CT or VM, by ``guest_type``) described by ``config`` exist and match it.
 
     ``select`` (``--hcl``): plan only the selected parts of the configuration; the other changes are left out
     (``Plan.deselected``). Only for a CT that exists: a new CT can only be created as a whole.
 
-    ``vmid`` names the CT explicitly and wins over the ``vmid`` and ``hostname`` of the file.
+    ``vmid`` names the guest explicitly and wins over the ``vmid`` and the name (``hostname`` of a CT, ``name`` of
+    a VM) of the file.
 
     ``destroy_volumes``: also destroy the disks of mount points that the configuration removes
     (otherwise Proxmox keeps them as unused disks of the CT).
 
     ``config`` is a validated config (see ``load_ct_config``). ``confirm`` is asked whether an
-    existing CT with the same hostname is the one meant.
+    existing guest with the same name is the one meant.
     """
     if vmid is not None:
         config = {**config, "vmid": vmid}
@@ -110,7 +101,7 @@ def plan_desired(
     created = (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
     common: dict[str, Any] = {
         "kind": guest_type.kind.value,
-        "hostname": desired.get("hostname") or (target.name if target else None) or "",
+        "hostname": desired.get(guest_type.name_option) or (target.name if target else None) or "",
         "config_file": config_path,
         "config_sha256": config_sha256,
         "created": created,
@@ -131,26 +122,28 @@ def plan_desired(
 def find_target(
     desired: Mapping[str, Any], guests: list[Guest], confirm: Confirm, *, kind: str = GuestKind.CT
 ) -> Guest | None:
-    """The existing guest of ``kind`` (a CT) the configuration is about, or None if a new one has to be created."""
+    """The existing guest of ``kind`` the configuration is about, or None if a new one has to be created."""
     vmid = desired.get("vmid")
+    noun = GuestKind(kind).noun
     if vmid is not None:
         match = next((guest for guest in guests if guest.vmid == vmid), None)
         if match is not None and match.kind != kind:
             what = GuestKind(match.kind).description
-            raise PlanError(f"ID {vmid} belongs to {what} ({match.name}), not a {GuestKind(kind).noun}")
+            raise PlanError(f"ID {vmid} belongs to {what} ({match.name}), not a {noun}")
         return match
 
-    hostname = desired.get("hostname")
-    if hostname is None:
-        raise PlanError("nothing says which CT is meant: set vmid or hostname in the configuration")
-    named = [guest for guest in guests if guest.kind == kind and guest.name == hostname]
+    option = GuestKind(kind).name_option
+    name = desired.get(option)
+    if name is None:
+        raise PlanError(f"nothing says which {noun} is meant: set vmid or {option} in the configuration")
+    named = [guest for guest in guests if guest.kind == kind and guest.name == name]
     if len(named) > 1:
         ids = ", ".join(str(guest.vmid) for guest in named)
-        raise PlanError(f"several CTs are named {hostname!r} (IDs {ids}); set vmid to choose one")
+        raise PlanError(f"several {noun}s are named {name!r} (IDs {ids}); set vmid to choose one")
     if named and not confirm(named[0]):
         raise PlanError(
-            f"CT {named[0].vmid} - {hostname} was not confirmed; set vmid in the configuration "
-            f"to name the CT explicitly"
+            f"{noun} {named[0].vmid} - {name} was not confirmed; set vmid in the configuration "
+            f"to name the {noun} explicitly"
         )
     return named[0] if named else None
 
@@ -169,23 +162,19 @@ def _choose_node(desired: Mapping[str, Any], nodes: list[str]) -> str:
 def _plan_create(
     desired: dict[str, Any], reader: PveReader, guests: list[Guest], common: dict[str, Any], guest_type: GuestType
 ) -> Plan:
-    _require_creatable(desired)
-    if reader.shell is None and desired.get("devices"):
-        raise PlanError(_DEVICES_NEED_SSH)
-    if reader.shell is None and any(rules for body in desired.get("lxc", {}).values() for rules in body.values()):
-        raise PlanError(
-            "the configuration sets raw LXC options, which are written over SSH: set "
-            "PROXMOX_SSH_PUBKEY to the path of your public SSH key (see configs/ct.hcl)"
-        )
+    problems = guest_type.create_problems(desired, reader.shell is not None)
+    if problems:
+        raise PlanError(problems[0])
     node = _choose_node(desired, reader.nodes())
+    name = desired[guest_type.name_option]
     warnings = [
-        f"a CT named {desired['hostname']!r} already exists (ID {guest.vmid}); the new one has ID {desired['vmid']}"
+        f"a {guest_type.noun} named {name!r} already exists (ID {guest.vmid}); the new one has ID {desired['vmid']}"
         for guest in guests
-        if guest.kind == guest_type.kind and guest.name == desired["hostname"]
+        if guest.kind == guest_type.kind and guest.name == name
     ]
     changes = guest_type.diff_config(desired, {}, existing=False)
     checks = guest_type.run_checks(desired, {}, changes, Probe(reader, node), create=True)
-    checks += _ssh_checks(desired, reader, devices=bool(desired.get("devices")))
+    checks += _ssh_checks(guest_type, desired, changes, reader)
     return Plan(
         action=ACTION_CREATE,
         node=node,
@@ -212,8 +201,8 @@ def _plan_update(
 ) -> Plan:
     if desired.get("node") not in (None, target.node):
         raise PlanError(
-            f"CT {target.vmid} is on node {target.node!r}, but the configuration says "
-            f"{desired['node']!r}; moving a CT to another node is not part of the plan"
+            f"{guest_type.noun} {target.vmid} is on node {target.node!r}, but the configuration says "
+            f"{desired['node']!r}; moving a {guest_type.noun} to another node is not part of the plan"
         )
     # Raw LXC options can only be compared over SSH; without a login they are left out.
     compare_lxc = reader.shell is not None
@@ -228,14 +217,12 @@ def _plan_update(
         # the steps are made from what is wanted of the selected parts only: the rest stays as it is
         changes, deselected = select.split(changes, wanted, current.canonical)
         wanted = restore(wanted, current.canonical, deselected)
-    _require_new_volumes(wanted, changes)
-    devices_change = any(change.path.startswith("device[") for change in changes)
-    if devices_change and reader.shell is None:
-        raise PlanError(_DEVICES_NEED_SSH)
+    problems = guest_type.update_problems(wanted, changes, reader.shell is not None)
+    if problems:
+        raise PlanError(problems[0])
     probe = Probe(reader, target.node)
     checks = read_checks + guest_type.run_checks(wanted, current.canonical, changes, probe, create=False)
-    lxc_change = any(change.path.startswith("lxc.") for change in changes)
-    checks += _ssh_checks(desired, reader, devices=devices_change or lxc_change)
+    checks += _ssh_checks(guest_type, desired, changes, reader)
 
     steps = guest_type.update_steps(
         target.node,
@@ -257,24 +244,10 @@ def _plan_update(
         changes=changes,
         checks=checks,
         steps=steps,
-        warnings=_ignored_warnings(desired) + _volume_warnings(changes, destroy_volumes),
+        warnings=guest_type.update_warnings(desired, changes, destroy_volumes),
         deselected=deselected,
         **common,
     )
-
-
-def _volume_warnings(changes: list[Change], destroy_volumes: bool) -> list[str]:
-    """What happens to the disk of a mount point that is removed."""
-    if destroy_volumes:
-        return [
-            f"mount_point[{label}]: the disk {volume} will be DESTROYED, its data is gone"
-            for label, volume in removed_volumes(changes).items()
-        ]
-    return [
-        f"mount_point[{label}]: the disk {volume} stays as an unused disk of the CT "
-        f"(--destroy-removed-disks destroys it)"
-        for label, volume in removed_volumes(changes).items()
-    ]
 
 
 def _read_current(
@@ -300,54 +273,13 @@ def _read_current(
         return current, [Check("firewall", CHECK_UNCHECKED, detail)]
 
 
-def _has_volume(body: Mapping[str, Any]) -> bool:
-    """A rootfs or mount point that says where its volume comes from (new or existing)."""
-    return "volume" in body or ("storage" in body and "size" in body)
-
-
-def _require_creatable(desired: Mapping[str, Any]) -> None:
-    """What a new CT needs; a CT that exists needs none of it (it is already there)."""
-    missing = [key for key in ("hostname", "rootfs") if key not in desired]
-    if "rootfs" in desired and not _has_volume(desired["rootfs"]):
-        missing.append("rootfs.storage and rootfs.size (or rootfs.volume)")
-    missing += [
-        f"mount_point[{path}].storage and size (or volume)"
-        for path, body in desired.get("mount_points", {}).items()
-        if not _has_volume(body)
-    ]
-    if missing:
-        raise PlanError(f"the CT does not exist yet, so the configuration must set: {', '.join(missing)}")
-
-
-def _require_new_volumes(desired: Mapping[str, Any], changes: list[Change]) -> None:
-    """A mount point that is added to an existing CT needs a volume."""
-    missing = [
-        f"mount_point[{path}].storage and size (or volume)"
-        for change in changes
-        if change.op == OP_ADD and change.path.startswith("mount_point[") and change.path.endswith("]")
-        for path in [change.path[len("mount_point[") : -1]]
-        if not _has_volume(desired["mount_points"][path])
-    ]
-    if missing:
-        raise PlanError(f"a new mount point needs a volume; the configuration must set: {', '.join(missing)}")
-
-
-def _ssh_checks(desired: Mapping[str, Any], reader: PveReader, *, devices: bool) -> list[Check]:
-    """Whether the node can be reached over SSH, if the configuration needs that."""
-    if not (manages_lxc(desired) or devices):
+def _ssh_checks(
+    guest_type: GuestType, desired: Mapping[str, Any], changes: list[Change], reader: PveReader
+) -> list[Check]:
+    """Whether the node can be reached over SSH, if the plan needs that (raw LXC options and devices of a CT)."""
+    if not guest_type.needs_ssh(desired, changes):
         return []
     if reader.shell is None:
         detail = "not compared: raw LXC options are read over SSH, but PROXMOX_SSH_PUBKEY is not set"
         return [Check("lxc", CHECK_UNCHECKED, detail)]
     return [reader.shell.check()]
-
-
-def _ignored_warnings(desired: Mapping[str, Any]) -> list[str]:
-    """Create-only options in the configuration are ignored for a CT that already exists."""
-    warnings = []
-    if "ostemplate" in desired:
-        warnings.append("ostemplate is ignored: the CT already has a root filesystem")
-    ignored = [key for key in CREATE_ONLY_KEYS if key in desired and key not in ("ostemplate", "vmid", "node")]
-    if ignored:
-        warnings.append(f"only used when a CT is created, so ignored: {', '.join(ignored)}")
-    return warnings

@@ -1,8 +1,22 @@
 import pytest
 
-from proxmox import ct, ct_checks, ct_hcl, ct_model, ct_params, ct_validation
+from proxmox import (
+    ct,
+    ct_checks,
+    ct_hcl,
+    ct_model,
+    ct_params,
+    ct_planning,
+    ct_validation,
+    vm,
+    vm_checks,
+    vm_model,
+    vm_params,
+    vm_planning,
+    vm_validation,
+)
 from proxmox.ct_state import KIND_CT, KIND_VM, GuestKind, PveReader
-from proxmox.guest_types import CT_TYPE, GUEST_TYPES, UnmanagedKindError, guest_type
+from proxmox.guest_types import CT_TYPE, GUEST_TYPES, VM_TYPE, UnmanagedKindError, guest_type
 from proxmox.plan_model import GUEST_KINDS
 
 
@@ -21,16 +35,41 @@ def test_the_ct_type_is_made_of_the_ct_modules():
     assert CT_TYPE.run_checks is ct_checks.run_checks
     assert CT_TYPE.render_hcl is ct_hcl.render_ct
     assert CT_TYPE.read_current is PveReader.read_ct
+    assert CT_TYPE.reboot_note is ct_model.reboot_note
+    assert CT_TYPE.create_problems is ct_planning.create_problems
+    assert CT_TYPE.update_problems is ct_planning.update_problems
+    assert CT_TYPE.needs_ssh is ct_planning.needs_ssh
+    assert CT_TYPE.update_warnings is ct_planning.update_warnings
+    assert CT_TYPE.name_option == "hostname"
 
 
-def test_only_cts_are_managed():
-    assert dict(GUEST_TYPES) == {KIND_CT: CT_TYPE}
+def test_the_vm_type_is_made_of_the_vm_modules():
+    assert VM_TYPE.kind is GuestKind.VM
+    assert VM_TYPE.noun == "VM"
+    assert VM_TYPE.name_option == "name"
+    assert VM_TYPE.load is vm.load_vm_config_with_digest
+    assert VM_TYPE.validate is vm_validation.validate_vm_config
+    assert VM_TYPE.canonicalize is vm_model.canonicalize
+    assert VM_TYPE.config_from_api is vm_model.config_from_api
+    assert VM_TYPE.complete_with_defaults is vm_model.complete_with_defaults
+    assert VM_TYPE.diff_config is vm_model.diff_config
+    assert VM_TYPE.create_steps is vm_params.create_steps
+    assert VM_TYPE.update_steps is vm_params.update_steps
+    assert VM_TYPE.step_problem is vm_params.step_problem
+    assert VM_TYPE.run_checks is vm_checks.run_checks
+    assert VM_TYPE.render_hcl is None  # `vm show` / `vm import` do not exist yet
+    assert VM_TYPE.read_current is PveReader.read_vm
+    assert VM_TYPE.reboot_note is vm_model.reboot_note
+    assert VM_TYPE.create_problems is vm_planning.create_problems
+    assert VM_TYPE.update_problems is vm_planning.update_problems
+    assert VM_TYPE.needs_ssh is vm_planning.needs_ssh
+    assert VM_TYPE.update_warnings is vm_planning.update_warnings
+
+
+def test_cts_and_vms_are_managed():
+    assert dict(GUEST_TYPES) == {KIND_CT: CT_TYPE, KIND_VM: VM_TYPE}
     assert guest_type("lxc") is CT_TYPE
-
-
-def test_a_vm_has_no_type_yet():
-    with pytest.raises(UnmanagedKindError, match=r"^VMs are not managed by this tool$"):
-        guest_type(KIND_VM)
+    assert guest_type(KIND_VM) is VM_TYPE
 
 
 def test_an_unknown_kind_is_named():

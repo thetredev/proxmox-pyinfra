@@ -31,11 +31,12 @@ from proxmox.cli.prompts import (
 )
 from proxmox.config import ConfigError, Settings
 from proxmox.configure import VIA_PCT, NodeLogin, check_infra_dir, find_ct
-from proxmox.ct import load_ct_config, load_ct_config_with_digest
+from proxmox.ct import load_ct_config
 from proxmox.ct_hcl import Rendered, render_ct
 from proxmox.ct_model import canonicalize
-from proxmox.ct_state import Guest, GuestStatus, PveReader
+from proxmox.ct_state import KIND_CT, Guest, GuestKind, GuestStatus, PveReader
 from proxmox.destroy import destroy_ct, referenced_disks
+from proxmox.guest_types import CT_TYPE, GuestType, guest_type
 from proxmox.lab import (
     ENV_AGENT,
     LabConfig,
@@ -341,12 +342,17 @@ def run_exec(args: argparse.Namespace, reporter: Reporter) -> int:
     )
 
 
+def _kind(args: argparse.Namespace) -> GuestType:
+    """The kind of guest the command acts on: ``ct`` commands on CTs, ``vm`` commands on VMs."""
+    return guest_type(args.kind)
+
+
 def run_validate(args: argparse.Namespace, reporter: Reporter) -> int:
-    """``proxmox ct validate``: parse and check the file; with ``--json`` print the configuration."""
+    """``proxmox ct|vm validate``: parse and check the file; with ``--json`` print the configuration."""
     if args.show_sensitive and not args.json:
         raise ConfigError("--show-sensitive only works together with --json")
     _require_file(args.config_file)
-    config = load_ct_config(args.config_file)
+    config = _kind(args).load(args.config_file)[0]
     if args.json:
         print(json.dumps(config if args.show_sensitive else hide_secrets(config), indent=2))
     else:
@@ -355,14 +361,19 @@ def run_validate(args: argparse.Namespace, reporter: Reporter) -> int:
 
 
 def make_plan(
-    config_file: Path, *, confirm: Confirm, destroy_volumes: bool = False, vmid: int | None = None
+    config_file: Path,
+    *,
+    confirm: Confirm,
+    destroy_volumes: bool = False,
+    vmid: int | None = None,
+    kind: GuestType = CT_TYPE,
 ) -> tuple[Plan, Connection]:
     """Read ``config_file`` (a bad file is reported before anything connects), then plan it against the node.
 
     Returns the plan and the connection that planned it (planning only reads).
     """
     _require_file(config_file)
-    config, sha256 = load_ct_config_with_digest(config_file)  # one read of every file
+    config, sha256 = kind.load(config_file)  # one read of every file
     node = connect(Settings.from_env(), with_shell=True)
     plan = build_plan(
         config,
@@ -372,6 +383,7 @@ def make_plan(
         confirm=confirm,
         destroy_volumes=destroy_volumes,
         vmid=vmid,
+        guest_type=kind,
     )
     return plan, node
 
@@ -383,6 +395,7 @@ def run_plan(args: argparse.Namespace, reporter: Reporter) -> int:
         confirm=confirmer(_assume_yes(args)),
         destroy_volumes=args.destroy_removed_disks,
         vmid=args.id,
+        kind=_kind(args),
     )
     if args.output is None:
         print(render_plan(plan, color=use_color(sys.stdout)))  # the result: on standard output
@@ -402,12 +415,15 @@ def run_plan(args: argparse.Namespace, reporter: Reporter) -> int:
     return 0
 
 
-def read_diff_file(path: Path, *, trust: bool) -> Plan:
-    """The plan in a diff file (``-``: standard input); its signature is checked unless ``trust``."""
+def read_diff_file(path: Path, *, trust: bool, kind: str = KIND_CT) -> Plan:
+    """The plan in a diff file (``-``: standard input); its signature is checked unless ``trust``.
+
+    The plan must be about a guest of ``kind``: ``ct`` commands read plans of CTs, ``vm`` commands of VMs.
+    """
     key = load_key()
     if path == STDIO:
-        return read_plan_stream(sys.stdin.buffer, key, trust=trust)
-    return read_plan(path, key, trust=trust)
+        return read_plan_stream(sys.stdin.buffer, key, trust=trust, kind=kind)
+    return read_plan(path, key, trust=trust, kind=kind)
 
 
 def _paths(plan: Plan) -> list[str]:
@@ -422,9 +438,12 @@ def _live_diff(plan: Plan, args: argparse.Namespace, reporter: Reporter) -> Plan
     node = connect(Settings.from_env(), with_shell=True)
     fresh = replan(plan, PveReader(node.client, node.shell), confirm=confirmer(_assume_yes(args)))
     stored, now = _paths(plan), _paths(fresh)
-    reporter(f"Diff file made {plan.created} from {plan.config_file}; merged with the live CT, nothing is applied.")
+    noun = GuestKind(plan.kind).noun
+    reporter(f"Diff file made {plan.created} from {plan.config_file}; merged with the live {noun}, nothing is applied.")
     if plan.action != fresh.action:
-        reporter(f"The diff file was made to {plan.action} the CT; with the node as it is now it is to {fresh.action}.")
+        reporter(
+            f"The diff file was made to {plan.action} the {noun}; with the node as it is now it is to {fresh.action}."
+        )
     done = [path for path in stored if path not in now]
     if done:
         reporter(
@@ -432,7 +451,7 @@ def _live_diff(plan: Plan, args: argparse.Namespace, reporter: Reporter) -> Plan
         )
     since = [path for path in now if path not in stored]
     if since:
-        reporter(f"{len(since)} change(s) are not in the diff file (the CT changed since): {', '.join(since)}")
+        reporter(f"{len(since)} change(s) are not in the diff file (the {noun} changed since): {', '.join(since)}")
     return fresh
 
 
@@ -441,7 +460,7 @@ def run_diff(args: argparse.Namespace, reporter: Reporter) -> int:
 
     With ``--live`` the plan is merged with the live CT first (the node is read, never written).
     """
-    plan = read_diff_file(args.diff_file, trust=args.trust_plan)
+    plan = read_diff_file(args.diff_file, trust=args.trust_plan, kind=args.kind)
     if args.live:
         plan = _live_diff(plan, args, reporter)
     else:
@@ -484,41 +503,46 @@ def run_apply(args: argparse.Namespace, reporter: Reporter) -> int:
     """``proxmox ct apply``: apply a diff file (``-``: from standard input), unless the node changed since."""
     options = apply_options(args)
     if args.plan:
-        plan, node = make_plan(args.diff_file, confirm=options.confirm)
+        plan, node = make_plan(args.diff_file, confirm=options.confirm, kind=_kind(args))
         if not plan.ok:
             reporter(render_plan(plan, color=reporter.color))
             raise PlanError("not applying a plan that cannot be applied")
         return apply_and_report(plan, node, options, reporter)
-    plan = read_diff_file(args.diff_file, trust=args.trust_plan)
+    plan = read_diff_file(args.diff_file, trust=args.trust_plan, kind=args.kind)
     return apply_and_report(plan, connect(Settings.from_env(), with_shell=True), options, reporter)
 
 
 def run_destroy(args: argparse.Namespace, reporter: Reporter) -> int:
-    """Destroy the CT of ``--id``, of ``--hostname``, or that a configuration file describes.
+    """Destroy the CT or VM of ``--id``, of ``--hostname``, or that a configuration file describes.
 
-    With ``--id`` or ``--hostname`` the file is not read; the file only needs ``vmid`` or ``hostname``.
+    With ``--id`` or ``--hostname`` the file is not read; the file only needs ``vmid`` or the name (``hostname`` of
+    a CT, ``name`` of a VM).
     """
+    kind = _kind(args)
+    noun = kind.noun
     if args.id is not None:
         desired, source = {"vmid": args.id}, f"ID {args.id}"
     elif args.hostname is not None:
-        desired, source = {"hostname": args.hostname}, f"hostname {args.hostname!r}"
+        desired, source = {kind.name_option: args.hostname}, f"{kind.name_option} {args.hostname!r}"
     elif args.config_file is None:
-        raise ConfigError("say which CT to destroy: give a CONFIG_FILE, or --id, or --hostname")
+        raise ConfigError(f"say which {noun} to destroy: give a CONFIG_FILE, or --id, or --hostname")
     else:
         _require_file(args.config_file)
-        desired, source = canonicalize(load_ct_config(args.config_file)), str(args.config_file)
+        desired, source = kind.canonicalize(kind.load(args.config_file)[0]), str(args.config_file)
     client = connect(Settings.from_env(), with_shell=False).client
     reader = PveReader(client)
 
-    guest = find_target(desired, reader.guests(), confirmer(_assume_yes(args)))
+    guest = find_target(desired, reader.guests(), confirmer(_assume_yes(args)), kind=kind.kind)
     if guest is None:
-        reporter(f"No CT matches {source}; nothing to destroy.")
+        reporter(f"No {noun} matches {source}; nothing to destroy.")
         return 0
     if desired.get("node") not in (None, guest.node):
-        raise PlanError(f"CT {guest.vmid} is on node {guest.node!r}, but the configuration says {desired['node']!r}")
+        raise PlanError(
+            f"{noun} {guest.vmid} is on node {guest.node!r}, but the configuration says {desired['node']!r}"
+        )
     guest = reader.with_current_status(guest)  # the cluster list lags behind a power change
 
-    disks = referenced_disks(reader.get(guest.path("config")))
+    disks = referenced_disks(reader.get(guest.path("config")), guest.kind)
     reporter(f"{guest.label} on node {guest.node} ({guest.status}) will be DESTROYED.")
     reporter("Its disks are destroyed with it:")
     reporter("\n".join(f"  {key}: {volume}" for key, volume in disks) or "  (none)")
@@ -533,9 +557,9 @@ def run_destroy(args: argparse.Namespace, reporter: Reporter) -> int:
     if guest.status == GuestStatus.RUNNING:
         how = ask_how_to_stop(guest, _assume_yes(args))
         if how is None:
-            raise PlanError("the CT is running; nothing was stopped or destroyed")
-        guest = stop_ct(client, guest, force=how == STOP, progress=reporter)
-    destroy_ct(client, guest, prune=args.prune, progress=reporter)
+            raise PlanError(f"the {noun} is running; nothing was stopped or destroyed")
+        guest = stop_ct(client, guest, force=how == STOP, progress=reporter, kind=guest.kind)
+    destroy_ct(client, guest, prune=args.prune, progress=reporter, kind=guest.kind)
     return 0
 
 

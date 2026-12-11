@@ -10,9 +10,9 @@ from typing import Any
 
 lazy from proxmoxer import ResourceException
 
-from proxmox.ct_model import touched_options
 from proxmox.ct_state import PveReader
 from proxmox.firewall import ALIAS_REFERENCE
+from proxmox.model_common import touched_options
 from proxmox.plan_model import (
     CHECK_FAILED,
     CHECK_OK,
@@ -81,15 +81,15 @@ class Probe:
         return {item["name"].lower() for item in self._fetch("cluster/firewall/ipset")}
 
 
-def _ok(subject: str, detail: str) -> Check:
+def ok(subject: str, detail: str) -> Check:
     return Check(subject, CHECK_OK, detail)
 
 
-def _failed(subject: str, detail: str) -> Check:
+def failed(subject: str, detail: str) -> Check:
     return Check(subject, CHECK_FAILED, detail)
 
 
-def _guarded(subject: str, lookup: Callable[[], list[Check]]) -> list[Check]:
+def guarded(subject: str, lookup: Callable[[], list[Check]]) -> list[Check]:
     try:
         return lookup()
     except Unavailable as exc:
@@ -115,30 +115,30 @@ def run_checks(
 
     if "rootfs" in scope and create:
         checks.extend(_check_volume("rootfs", desired["rootfs"], probe))
-    for label in _new_items(changes, "mount_point", desired.get("mount_points", {}), create):
+    for label in new_items(changes, "mount_point", desired.get("mount_points", {}), create):
         checks.extend(_check_volume(f"mount_point[{label}]", desired["mount_points"][label], probe))
-    for label in _new_items(changes, "device", desired.get("devices", {}), create):
+    for label in new_items(changes, "device", desired.get("devices", {}), create):
         checks.append(Check(f"device[{label}]", CHECK_UNCHECKED, f"whether {label} exists {_SHELL}"))
-    for label in _bridge_changes(changes, desired.get("networks", {}), create):
-        checks.extend(_check_bridge(label, desired["networks"][label]["bridge"], probe))
+    for label in bridge_changes(changes, desired.get("networks", {}), create):
+        checks.extend(check_bridge(label, desired["networks"][label]["bridge"], probe))
     if "hookscript" in scope:
         checks.extend(_check_hookscript(desired["hookscript"], probe))
     if "timezone" in scope and desired["timezone"] not in ("host", "UTC"):
         detail = f"whether the zone {desired['timezone']!r} exists {_SHELL}"
         checks.append(Check("timezone", CHECK_UNCHECKED, detail))
     if "firewall" in scope:
-        checks.extend(_check_firewall_references(desired, current, probe))
+        checks.extend(check_firewall_references(desired, current, probe))
     return checks
 
 
 def _check_create_options(desired: Mapping[str, Any], probe: Probe) -> list[Check]:
     checks: list[Check] = []
     if "ostemplate" not in desired:
-        checks.append(_failed("ostemplate", "required to create a new CT"))
+        checks.append(failed("ostemplate", "required to create a new CT"))
     else:
         checks.extend(_check_ostemplate(desired["ostemplate"], probe))
     if "pool" in desired:
-        checks.extend(_guarded("pool", lambda: _check_pool(desired["pool"], probe)))
+        checks.extend(guarded("pool", lambda: check_pool(desired["pool"], probe)))
     return checks
 
 
@@ -151,24 +151,24 @@ def _check_ostemplate(template: str, probe: Probe) -> list[Check]:
     def lookup() -> list[Check]:
         entry = probe.storages().get(storage)
         if entry is None:
-            return [_failed(subject, _missing_storage(storage))]
+            return [failed(subject, missing_storage(storage))]
         if "vztmpl" not in str(entry.get("content", "")).split(","):
-            return [_failed(subject, f"storage {storage!r} does not allow container templates")]
+            return [failed(subject, f"storage {storage!r} does not allow container templates")]
         if template not in probe.volumes(storage, "vztmpl"):
-            return [_failed(subject, f"{template} does not exist (see: pveam list {storage})")]
-        return [_ok(subject, f"{template} exists")]
+            return [failed(subject, f"{template} does not exist (see: pveam list {storage})")]
+        return [ok(subject, f"{template} exists")]
 
-    return _guarded(subject, lookup)
+    return guarded(subject, lookup)
 
 
-def _missing_storage(storage: str) -> str:
+def missing_storage(storage: str) -> str:
     return f"storage {storage!r} does not exist on the node (or the token cannot see it)"
 
 
-def _check_pool(pool: str, probe: Probe) -> list[Check]:
+def check_pool(pool: str, probe: Probe) -> list[Check]:
     if pool in probe.pools():
-        return [_ok("pool", f"pool {pool!r} exists")]
-    return [_failed("pool", f"pool {pool!r} does not exist")]
+        return [ok("pool", f"pool {pool!r} exists")]
+    return [failed("pool", f"pool {pool!r} does not exist")]
 
 
 def _check_volume(subject: str, body: Mapping[str, Any], probe: Probe) -> list[Check]:
@@ -182,32 +182,32 @@ def _check_volume(subject: str, body: Mapping[str, Any], probe: Probe) -> list[C
     def lookup() -> list[Check]:
         entry = probe.storages().get(storage)
         if entry is None:
-            return [_failed(subject, _missing_storage(storage))]
+            return [failed(subject, missing_storage(storage))]
         if volume is None:
             if "rootdir" not in str(entry.get("content", "")).split(","):
-                return [_failed(subject, f"storage {storage!r} does not allow container volumes")]
-            return [_ok(subject, f"storage {storage!r} allows container volumes")]
+                return [failed(subject, f"storage {storage!r} does not allow container volumes")]
+            return [ok(subject, f"storage {storage!r} allows container volumes")]
         if volume not in probe.volumes(storage):
-            return [_failed(subject, f"volume {volume} does not exist")]
-        return [_ok(subject, f"volume {volume} exists")]
+            return [failed(subject, f"volume {volume} does not exist")]
+        return [ok(subject, f"volume {volume} exists")]
 
-    return _guarded(subject, lookup)
+    return guarded(subject, lookup)
 
 
-def _check_bridge(label: str, bridge: str, probe: Probe) -> list[Check]:
+def check_bridge(label: str, bridge: str, probe: Probe) -> list[Check]:
     subject = f"network[{label}].bridge"
 
     def lookup() -> list[Check]:
         if bridge in probe.bridges():
-            return [_ok(subject, f"bridge {bridge!r} exists")]
+            return [ok(subject, f"bridge {bridge!r} exists")]
         try:
             if bridge in probe.vnets():
-                return [_ok(subject, f"{bridge!r} is an SDN virtual network")]
+                return [ok(subject, f"{bridge!r} is an SDN virtual network")]
         except Unavailable:
             pass
-        return [_failed(subject, f"bridge {bridge!r} does not exist on the node")]
+        return [failed(subject, f"bridge {bridge!r} does not exist on the node")]
 
-    return _guarded(subject, lookup)
+    return guarded(subject, lookup)
 
 
 def _check_hookscript(volume: str, probe: Probe) -> list[Check]:
@@ -216,15 +216,15 @@ def _check_hookscript(volume: str, probe: Probe) -> list[Check]:
     def lookup() -> list[Check]:
         entry = probe.storages().get(storage)
         if entry is None:
-            return [_failed("hookscript", _missing_storage(storage))]
+            return [failed("hookscript", missing_storage(storage))]
         if volume not in probe.volumes(storage, "snippets"):
-            return [_failed("hookscript", f"{volume} does not exist (storage content: snippets)")]
-        return [_ok("hookscript", f"{volume} exists")]
+            return [failed("hookscript", f"{volume} does not exist (storage content: snippets)")]
+        return [ok("hookscript", f"{volume} exists")]
 
-    return _guarded("hookscript", lookup)
+    return guarded("hookscript", lookup)
 
 
-def _new_items(changes: list[Change], name: str, items: Mapping[str, Any], create: bool) -> list[str]:
+def new_items(changes: list[Change], name: str, items: Mapping[str, Any], create: bool) -> list[str]:
     """Labels of collection items that are being added (all of them for a new CT)."""
     if create:
         return list(items)
@@ -236,7 +236,7 @@ def _new_items(changes: list[Change], name: str, items: Mapping[str, Any], creat
     return labels
 
 
-def _bridge_changes(changes: list[Change], networks: Mapping[str, Any], create: bool) -> list[str]:
+def bridge_changes(changes: list[Change], networks: Mapping[str, Any], create: bool) -> list[str]:
     if create:
         return [label for label, body in networks.items() if "bridge" in body]
     labels = []
@@ -254,7 +254,7 @@ def _check_immutable(changes: list[Change]) -> list[Check]:
     checks: list[Check] = []
     for change in changes:
         if change.path == "unprivileged":
-            checks.append(_failed(change.path, "cannot be changed after the CT was created"))
+            checks.append(failed(change.path, "cannot be changed after the CT was created"))
         item = parse_change_path(change.path)
         is_disk = change.path.startswith("rootfs.") or (item is not None and item.name == "mount_point")
         if not is_disk:
@@ -262,11 +262,11 @@ def _check_immutable(changes: list[Change]) -> list[Check]:
         match (change.path.rsplit(".", 1)[-1], change.op, change.note):
             case ("storage" | "volume", Op.CHANGE, _):
                 detail = "moving or replacing a volume is not part of this plan (use pct move-volume)"
-                checks.append(_failed(change.path, detail))
+                checks.append(failed(change.path, detail))
             case ("size", _, "shrink"):
-                checks.append(_failed(change.path, f"cannot shrink {change.before} to {change.after}"))
+                checks.append(failed(change.path, f"cannot shrink {change.before} to {change.after}"))
             case ("size", _, _):
-                checks.append(_ok(change.path, f"grows from {change.before} to {change.after}"))
+                checks.append(ok(change.path, f"grows from {change.before} to {change.after}"))
     return checks
 
 
@@ -281,7 +281,9 @@ def _reference(spec: str) -> tuple[str, str | None, str] | None:
     return None
 
 
-def _check_firewall_references(desired: Mapping[str, Any], current: Mapping[str, Any], probe: Probe) -> list[Check]:
+def check_firewall_references(
+    desired: Mapping[str, Any], current: Mapping[str, Any], probe: Probe, noun: str = "CT"
+) -> list[Check]:
     wanted = desired.get("firewall", {})
     have = current.get("firewall", {})
     local = {
@@ -298,17 +300,17 @@ def _check_firewall_references(desired: Mapping[str, Any], current: Mapping[str,
             if reference is not None:
                 kind, scope, name = reference
                 subject = f"firewall.rule[{index}].{key}"
-                checks.extend(_check_reference(subject, kind, scope, name, local, datacenter))
+                checks.extend(_check_reference(subject, kind, scope, name, local, datacenter, noun))
     return checks
 
 
 def _check_group(subject: str, group: str, probe: Probe) -> list[Check]:
     def lookup() -> list[Check]:
         if group in probe.groups():
-            return [_ok(subject, f"security group {group!r} exists")]
-        return [_failed(subject, f"security group {group!r} does not exist on the datacenter")]
+            return [ok(subject, f"security group {group!r} exists")]
+        return [failed(subject, f"security group {group!r} does not exist on the datacenter")]
 
-    return _guarded(subject, lookup)
+    return guarded(subject, lookup)
 
 
 def _check_reference(
@@ -318,18 +320,19 @@ def _check_reference(
     name: str,
     local: Mapping[str, set[str]],
     datacenter: Mapping[str, Callable[[], set[str]]],
+    noun: str,
 ) -> list[Check]:
     label = "IP set" if kind == "ipset" else "alias"
     if scope == "sdn":
         return [Check(subject, CHECK_UNCHECKED, f"SDN {label}s are not checked")]
     if scope in (None, "guest") and name in local[kind]:
-        return [_ok(subject, f"{label} {name!r} is defined for this CT")]
+        return [ok(subject, f"{label} {name!r} is defined for this {noun}")]
     if scope in (None, "dc"):
 
         def lookup() -> list[Check]:
             if name in datacenter[kind]():
-                return [_ok(subject, f"{label} {name!r} is defined on the datacenter")]
-            return [_failed(subject, f"{label} {name!r} is not defined")]
+                return [ok(subject, f"{label} {name!r} is defined on the datacenter")]
+            return [failed(subject, f"{label} {name!r} is not defined")]
 
-        return _guarded(subject, lookup)
-    return [_failed(subject, f"{label} {name!r} is not defined for this CT")]
+        return guarded(subject, lookup)
+    return [failed(subject, f"{label} {name!r} is not defined for this {noun}")]

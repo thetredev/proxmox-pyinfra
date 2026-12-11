@@ -346,6 +346,8 @@ def _validate_steps(steps: list[Step], node: str | None, vmid: int, kind: GuestT
     for step in steps:
         if step.method not in _METHODS:
             raise ApplyError(f"unsupported method {step.method!r} in step {step.description!r}")
+        if step.method in (METHOD_SSH, METHOD_DESTROY) and kind.kind != KIND_CT:
+            raise ApplyError(f"refusing step {step.description!r}: a {kind.noun} has no such steps")
         if step.method == METHOD_SSH:
             _validate_raw_step(step, f"{base}/{vmid}/raw")
             continue

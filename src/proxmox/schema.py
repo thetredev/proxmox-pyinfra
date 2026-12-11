@@ -54,28 +54,28 @@ class Option:
         return self.default if self.reset is SAME else self.reset
 
 
-def _flag(name: str, default: Any = False, *, api: str | None = None) -> Option:
+def flag(name: str, default: Any = False, *, api: str | None = None) -> Option:
     return Option(name, Kind.BOOL, api or name, default)
 
 
-def _removed(name: str, kind: Kind, api: str | None = None) -> Option:
+def removed(name: str, kind: Kind, api: str | None = None) -> Option:
     """An option without a default; when the file leaves it out, it is removed."""
     return Option(name, kind, api or name, reset=None)
 
 
-def _create(name: str, kind: Kind, api: str | None) -> Option:
+def create(name: str, kind: Kind, api: str | None) -> Option:
     return Option(name, kind, api, reset=NEVER, create_only=True)
 
 
-def _items(name: str, *, reboot: bool = False) -> Option:
+def items(name: str, *, reboot: bool = False) -> Option:
     return Option(name, Kind.ITEMS, reset=NEVER, reboot=reboot)
 
 
-def _block(name: str, *, api: str | None = None, reboot: bool = False) -> Option:
+def block(name: str, *, api: str | None = None, reboot: bool = False) -> Option:
     return Option(name, Kind.BLOCK, api, reset=NEVER, reboot=reboot)
 
 
-def _kept(name: str, kind: Kind, api: str | None = None) -> Option:
+def kept(name: str, kind: Kind, api: str | None = None) -> Option:
     """An option that is never reset (and has no default)."""
     return Option(name, kind, api, reset=NEVER)
 
@@ -93,47 +93,47 @@ def by_name(options: Iterable[Option]) -> dict[str, Option]:
 TOP_LEVEL: tuple[Option, ...] = (
     # identity and placement
     Option("hostname", Kind.TEXT, "hostname", reset=NEVER, reboot=True),
-    _create("vmid", Kind.INT, "vmid"),
-    _create("node", Kind.TEXT, None),
-    _create("pool", Kind.TEXT, "pool"),
+    create("vmid", Kind.INT, "vmid"),
+    create("node", Kind.TEXT, None),
+    create("pool", Kind.TEXT, "pool"),
     Option("description", Kind.TEXT, "description", ""),
     Option("tags", Kind.LIST, "tags", []),
     # creation
-    _create("ostemplate", Kind.TEXT, "ostemplate"),
-    _create("password", Kind.TEXT, "password"),
-    _create("password_env", Kind.TEXT, "password"),  # the name of a variable: read when applying
-    _create("password_file", Kind.TEXT, "password"),  # a file: read when applying
-    _create("ssh_public_keys", Kind.LIST, "ssh-public-keys"),
-    _create("start", Kind.BOOL, "start"),
-    _create("ha_managed", Kind.BOOL, "ha-managed"),
+    create("ostemplate", Kind.TEXT, "ostemplate"),
+    create("password", Kind.TEXT, "password"),
+    create("password_env", Kind.TEXT, "password"),  # the name of a variable: read when applying
+    create("password_file", Kind.TEXT, "password"),  # a file: read when applying
+    create("ssh_public_keys", Kind.LIST, "ssh-public-keys"),
+    create("start", Kind.BOOL, "start"),
+    create("ha_managed", Kind.BOOL, "ha-managed"),
     # after applying
     Option("boot", Kind.BOOL, reset=NEVER, tool=True),
     # general behaviour
     Option("ostype", Kind.TEXT, "ostype", reset=NEVER, reboot=True),
     Option("architecture", Kind.TEXT, "arch", "amd64", NEVER, reboot=True),
     Option("unprivileged", Kind.BOOL, "unprivileged", False, NEVER),
-    _flag("start_on_boot", api="onboot"),
-    _flag("protection"),
+    flag("start_on_boot", api="onboot"),
+    flag("protection"),
     Option("template", Kind.BOOL, "template", False, NEVER),
-    _flag("debug"),
-    _flag("console", True),
+    flag("debug"),
+    flag("console", True),
     Option("console_mode", Kind.TEXT, "cmode", "tty", reboot=True),
     Option("tty", Kind.INT, "tty", 2, reboot=True),
     Option("entrypoint", Kind.TEXT, "entrypoint", "/sbin/init", None, reboot=True),
     Option("environment", Kind.MAP, "env", {}, reboot=True),
-    _removed("hookscript", Kind.TEXT),
+    removed("hookscript", Kind.TEXT),
     Option("timezone", Kind.TEXT, "timezone", reset=None, reboot=True),
     # blocks
-    _block("features", api="features", reboot=True),
-    _block("cpu"),
-    _block("memory"),
-    _block("startup", api="startup"),
-    _block("rootfs", api="rootfs", reboot=True),
-    _items("mount_point", reboot=True),
-    _items("devices"),  # shorthand of `device`: paths without options
-    _items("device", reboot=True),
-    _block("dns", reboot=True),
-    _items("network"),
+    block("features", api="features", reboot=True),
+    block("cpu"),
+    block("memory"),
+    block("startup", api="startup"),
+    block("rootfs", api="rootfs", reboot=True),
+    items("mount_point", reboot=True),
+    items("devices"),  # shorthand of `device`: paths without options
+    items("device", reboot=True),
+    block("dns", reboot=True),
+    items("network"),
     Option("firewall", Kind.SECTION, reset=NEVER),
     Option("lxc", Kind.SECTION, reset=NEVER, reboot=True),
     Option("bootstrap", Kind.SECTION, reset=NEVER, tool=True),
@@ -142,70 +142,70 @@ TOP_LEVEL: tuple[Option, ...] = (
 # --- the blocks ---------------------------------------------------------------------------
 
 FEATURES: tuple[Option, ...] = (
-    *(_flag(name) for name in ("force_rw_sys", "fuse", "keyctl", "mknod", "nesting")),
+    *(flag(name) for name in ("force_rw_sys", "fuse", "keyctl", "mknod", "nesting")),
     Option("mount", Kind.LIST, "mount", []),
 )
 CPU: tuple[Option, ...] = (
-    _removed("cores", Kind.NUMBER),
+    removed("cores", Kind.NUMBER),
     Option("limit", Kind.NUMBER, "cpulimit", 0),
-    _removed("units", Kind.NUMBER, "cpuunits"),
+    removed("units", Kind.NUMBER, "cpuunits"),
 )
 MEMORY: tuple[Option, ...] = (
     Option("dedicated", Kind.INT, "memory", 512),
     Option("swap", Kind.INT, "swap", 512),
 )
-STARTUP: tuple[Option, ...] = tuple(_removed(name, Kind.INT) for name in ("order", "up", "down"))
+STARTUP: tuple[Option, ...] = tuple(removed(name, Kind.INT) for name in ("order", "up", "down"))
 DNS: tuple[Option, ...] = (
-    _removed("domain", Kind.LIST, "searchdomain"),  # one name is written as a string
-    _removed("servers", Kind.LIST, "nameserver"),
+    removed("domain", Kind.LIST, "searchdomain"),  # one name is written as a string
+    removed("servers", Kind.LIST, "nameserver"),
 )
 VOLUME: tuple[Option, ...] = (
-    _kept("volume", Kind.TEXT),  # where the disk is: never reset
-    _kept("storage", Kind.TEXT),
-    _kept("size", Kind.TEXT),
-    _removed("acl", Kind.BOOL),
-    _removed("idmap", Kind.TEXT),
-    _removed("mount_options", Kind.LIST, "mountoptions"),
-    _flag("quota"),
-    _flag("replicate", True),
-    _flag("read_only", api="ro"),
-    _flag("shared"),
+    kept("volume", Kind.TEXT),  # where the disk is: never reset
+    kept("storage", Kind.TEXT),
+    kept("size", Kind.TEXT),
+    removed("acl", Kind.BOOL),
+    removed("idmap", Kind.TEXT),
+    removed("mount_options", Kind.LIST, "mountoptions"),
+    flag("quota"),
+    flag("replicate", True),
+    flag("read_only", api="ro"),
+    flag("shared"),
 )
 ROOTFS = VOLUME
-MOUNT_POINT: tuple[Option, ...] = (*VOLUME, _flag("backup"), _flag("keepattrs"))
+MOUNT_POINT: tuple[Option, ...] = (*VOLUME, flag("backup"), flag("keepattrs"))
 DEVICE: tuple[Option, ...] = (
-    _flag("deny_write", api="deny-write"),
-    _removed("gid", Kind.INT),
-    _removed("mode", Kind.TEXT),
-    _removed("uid", Kind.INT),
+    flag("deny_write", api="deny-write"),
+    removed("gid", Kind.INT),
+    removed("mode", Kind.TEXT),
+    removed("uid", Kind.INT),
 )
 NETWORK: tuple[Option, ...] = (
-    _kept("name", Kind.TEXT, "name"),  # which interface it is: never reset
+    kept("name", Kind.TEXT, "name"),  # which interface it is: never reset
     Option("type", Kind.TEXT, "type", "veth", NEVER),
-    _kept("bridge", Kind.TEXT, "bridge"),
-    _flag("firewall"),
-    _kept("mac_address", Kind.TEXT, "hwaddr"),
-    _removed("mtu", Kind.INT),
-    _removed("ip", Kind.TEXT),
-    _removed("gateway", Kind.TEXT, "gw"),
-    _removed("ip6", Kind.TEXT),
-    _removed("gateway6", Kind.TEXT, "gw6"),
-    _removed("vlan_tag", Kind.INT, "tag"),
-    _removed("trunks", Kind.LIST),
-    _removed("rate_limit", Kind.NUMBER, "rate"),
-    _flag("link_down"),
-    _flag("host_managed", api="host-managed"),
+    kept("bridge", Kind.TEXT, "bridge"),
+    flag("firewall"),
+    kept("mac_address", Kind.TEXT, "hwaddr"),
+    removed("mtu", Kind.INT),
+    removed("ip", Kind.TEXT),
+    removed("gateway", Kind.TEXT, "gw"),
+    removed("ip6", Kind.TEXT),
+    removed("gateway6", Kind.TEXT, "gw6"),
+    removed("vlan_tag", Kind.INT, "tag"),
+    removed("trunks", Kind.LIST),
+    removed("rate_limit", Kind.NUMBER, "rate"),
+    flag("link_down"),
+    flag("host_managed", api="host-managed"),
 )
 FIREWALL_OPTIONS: tuple[Option, ...] = (
-    *(_flag(name) for name in ("enable", "radv", "dhcp", "ipfilter")),
-    _flag("macfilter", True),
-    _flag("ndp", True),
+    *(flag(name) for name in ("enable", "radv", "dhcp", "ipfilter")),
+    flag("macfilter", True),
+    flag("ndp", True),
     Option("log_level_in", Kind.TEXT, "log_level_in", "nolog"),
     Option("log_level_out", Kind.TEXT, "log_level_out", "nolog"),
-    _removed("policy_in", Kind.TEXT),
-    _removed("policy_out", Kind.TEXT),
+    removed("policy_in", Kind.TEXT),
+    removed("policy_out", Kind.TEXT),
 )
-FIREWALL: tuple[Option, ...] = (*FIREWALL_OPTIONS, *(_items(name) for name in ("rule", "alias", "ipset")))
+FIREWALL: tuple[Option, ...] = (*FIREWALL_OPTIONS, *(items(name) for name in ("rule", "alias", "ipset")))
 
 # Blocks of their own rules: only their keys are kept here.
 RULE = (

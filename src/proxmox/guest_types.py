@@ -2,7 +2,7 @@
 
 ``plan``, ``apply`` and ``planfile`` do not import the CT modules for what differs between kinds of
 guest: they look the ``GuestType`` up by kind (``Plan.kind``, the command, ``Guest.kind``) and call its
-functions. Only CTs are managed so far, so ``GUEST_TYPES`` has one entry; a VM gets its own next to it.
+functions. ``GUEST_TYPES`` has a ``GuestType`` for CTs and one for VMs.
 """
 
 from collections.abc import Callable, Mapping
@@ -10,8 +10,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from proxmox import ct, ct_checks, ct_hcl, ct_model, ct_params, ct_validation
-from proxmox.ct_state import KIND_CT, CurrentCt, GuestKind, PveReader
+from proxmox import (
+    ct,
+    ct_checks,
+    ct_hcl,
+    ct_model,
+    ct_params,
+    ct_planning,
+    ct_validation,
+    vm,
+    vm_checks,
+    vm_model,
+    vm_params,
+    vm_planning,
+    vm_validation,
+)
+from proxmox.ct_state import KIND_CT, KIND_VM, CurrentCt, GuestKind, PveReader
 from proxmox.plan_model import Change, Check, Step
 
 
@@ -30,12 +44,23 @@ class GuestType:
     update_steps: Callable[..., list[Step]]
     step_problem: Callable[[Step, str, int], str | None]  # why a step of a diff file is not allowed (None: it is)
     run_checks: Callable[..., list[Check]]  # (desired, current, changes, probe, *, create)
-    render_hcl: Callable[..., Any]  # canonical form -> HCL2 text (``show`` / ``import``)
+    render_hcl: Callable[..., Any] | None  # canonical form -> HCL2 text (``show`` / ``import``); None: not written yet
     read_current: Callable[..., CurrentCt]  # (reader, guest, *, with_firewall, ...) -> the live guest
+    reboot_note: Callable[[str], str | None]  # what a change to an option needs of a running guest
+    # what planning needs of this kind: the texts of the PlanError for a plan that cannot be made ...
+    create_problems: Callable[[Mapping[str, Any], bool], list[str]]  # (desired, has an SSH login)
+    update_problems: Callable[[Mapping[str, Any], list[Change], bool], list[str]]  # (wanted, changes, has SSH login)
+    needs_ssh: Callable[[Mapping[str, Any], list[Change]], bool]  # does the plan read or write over SSH?
+    update_warnings: Callable[[Mapping[str, Any], list[Change], bool], list[str]]  # (desired, changes, destroy disks)
 
     @property
     def noun(self) -> str:
         return self.kind.noun
+
+    @property
+    def name_option(self) -> str:
+        """The option of a definition that holds the guest's name (``hostname`` of a CT, ``name`` of a VM)."""
+        return self.kind.name_option
 
 
 CT_TYPE = GuestType(
@@ -52,22 +77,44 @@ CT_TYPE = GuestType(
     run_checks=ct_checks.run_checks,
     render_hcl=ct_hcl.render_ct,
     read_current=PveReader.read_ct,
+    reboot_note=ct_model.reboot_note,
+    create_problems=ct_planning.create_problems,
+    update_problems=ct_planning.update_problems,
+    needs_ssh=ct_planning.needs_ssh,
+    update_warnings=ct_planning.update_warnings,
 )
 
-GUEST_TYPES: Mapping[str, GuestType] = {KIND_CT: CT_TYPE}
+VM_TYPE = GuestType(
+    kind=KIND_VM,
+    load=vm.load_vm_config_with_digest,
+    validate=vm_validation.validate_vm_config,
+    canonicalize=vm_model.canonicalize,
+    config_from_api=vm_model.config_from_api,
+    complete_with_defaults=vm_model.complete_with_defaults,
+    diff_config=vm_model.diff_config,
+    create_steps=vm_params.create_steps,
+    update_steps=vm_params.update_steps,
+    step_problem=vm_params.step_problem,
+    run_checks=vm_checks.run_checks,
+    render_hcl=None,
+    read_current=PveReader.read_vm,
+    reboot_note=vm_model.reboot_note,
+    create_problems=vm_planning.create_problems,
+    update_problems=vm_planning.update_problems,
+    needs_ssh=vm_planning.needs_ssh,
+    update_warnings=vm_planning.update_warnings,
+)
+
+GUEST_TYPES: Mapping[str, GuestType] = {KIND_CT: CT_TYPE, KIND_VM: VM_TYPE}
 
 
 class UnmanagedKindError(ValueError):
-    """A kind of guest this tool does not manage (yet), or no kind of guest at all."""
+    """A kind of guest this tool does not manage, or no kind of guest at all."""
 
 
 def guest_type(kind: str) -> GuestType:
-    """The ``GuestType`` of ``kind`` (``lxc``); UnmanagedKindError if it is not managed."""
+    """The ``GuestType`` of ``kind`` (``lxc``, ``qemu``); UnmanagedKindError if there is none."""
     found = GUEST_TYPES.get(kind)
-    if found is not None:
-        return found
-    try:
-        noun = GuestKind(kind).noun
-    except ValueError:
-        raise UnmanagedKindError(f"unknown kind of guest {kind!r}") from None
-    raise UnmanagedKindError(f"{noun}s are not managed by this tool")
+    if found is None:
+        raise UnmanagedKindError(f"unknown kind of guest {kind!r}")
+    return found

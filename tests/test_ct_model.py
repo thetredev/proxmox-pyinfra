@@ -11,10 +11,9 @@ from proxmox.ct_model import (
     diff_config,
     manages_lxc,
     reboot_note,
-    touched_options,
 )
 from proxmox.firewall import canonical_address_spec, canonical_cidr, canonical_rule, firewall_from_api
-from proxmox.model_common import format_size, gib, parse_property_string, parse_size
+from proxmox.model_common import format_size, gib, parse_property_string, parse_size, touched_options
 from proxmox.plan_model import OP_ADD, OP_CHANGE, OP_REMOVE, Change
 
 # --- sizes -----------------------------------------------------------------------------

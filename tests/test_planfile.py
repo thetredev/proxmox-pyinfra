@@ -96,8 +96,10 @@ def test_a_command_reads_only_plans_about_its_kind_of_guest():
 
     with pytest.raises(PlanFileError, match=r"^the diff file is about a VM, not a CT$"):
         loads(data, KEY)
-    with pytest.raises(PlanFileError, match=r"^the diff file cannot be used: VMs are not managed by this tool$"):
-        loads(data, KEY, kind="qemu")
+    with pytest.raises(
+        PlanFileError, match=r"^the configuration in the diff file is not valid: config: unknown option"
+    ):
+        loads(data, KEY, kind="qemu")  # a VM plan is checked with the VM's rules: this one holds a CT's configuration
 
 
 def test_a_plan_about_no_kind_of_guest_is_damaged():
@@ -398,3 +400,8 @@ def test_a_plan_without_its_configuration_cannot_be_loaded():
     plan = replace(sample_plans()[0], config={})
     with pytest.raises(PlanFileError, match="desired state is not what its configuration gives"):
         loads(dumps(plan, KEY), KEY)
+
+
+def test_a_stored_plan_of_an_unknown_kind_cannot_be_used():
+    with pytest.raises(PlanFileError, match=r"^the diff file cannot be used: unknown kind of guest 'storage'$"):
+        planfile.check_plan(replace(sample_plans()[0], kind="storage"))

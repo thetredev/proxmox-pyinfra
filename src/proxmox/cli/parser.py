@@ -6,6 +6,7 @@ The shape is ``proxmox [options] COMMAND [SUBCOMMAND] [arguments]``::
     proxmox pve version
     proxmox ct init|list|show|import|exec|snapshot|rollback|validate|plan|diff|apply|configure|destroy ...
     proxmox ct start|shutdown|stop|restart ID
+    proxmox vm validate|plan|diff|apply|destroy ...
 
 The options ``-v``/``--verbose``, ``-q``/``--quiet``, ``--debug``, ``--log-file PATH``,
 ``-f``/``--force`` and ``-y``/``--yes`` work with every command and anywhere before a ``--``
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from proxmox.configure import DEFAULT_WAIT_TIMEOUT, INTERNET_HOST, VIA_AUTO, VIA_CHOICES
+from proxmox.ct_state import KIND_CT, KIND_VM, GuestKind
 from proxmox.ct_validation import PING_HOST
 from proxmox.power import ACTIONS as POWER_ACTIONS
 from proxmox.power import CLEAN_SHUTDOWN_ACTIONS
@@ -157,7 +159,7 @@ def _add_global_options(parser: argparse.ArgumentParser) -> None:
 
 
 def _hostname_short_option(arguments: list[str]) -> list[str]:
-    """``ct destroy -h NAME`` is ``--hostname NAME``; a bare ``-h`` (nothing or an option after it) is help."""
+    """``ct|vm destroy -h NAME`` is ``--hostname NAME``; a bare ``-h`` (nothing or an option after it) is help."""
     out: list[str] = []
     for position, argument in enumerate(arguments):
         following = arguments[position + 1] if position + 1 < len(arguments) else "-"
@@ -171,7 +173,7 @@ def parse_arguments(arguments: list[str]) -> argparse.Namespace:
     Everything after the first ``--`` of ``ct configure`` goes to pyinfra unchanged, of ``ct exec`` is the command.
     """
     extra: list[str] = []
-    if arguments[:2] == ["ct", "destroy"]:
+    if arguments[:2] in (["ct", "destroy"], ["vm", "destroy"]):
         arguments = _hostname_short_option(arguments)
     if arguments[:2] in (["ct", "configure"], ["ct", "exec"], ["ct", "console"]) and "--" in arguments:
         cut = arguments.index("--")
@@ -225,6 +227,17 @@ class _GivenHost(argparse.Action):
         namespace.ping_given = True
 
 
+_THING: dict[str, str] = {
+    KIND_CT: "container",
+    KIND_VM: "virtual machine",
+}  # what a definition describes, in help texts
+
+
+def kind_command(kind: str) -> str:
+    """The command group of a kind of guest: ``ct`` or ``vm``."""
+    return "ct" if kind == KIND_CT else "vm"
+
+
 _WAIT_TIMEOUT_HELP = (
     "how long to wait for the CT to be running and online, and then for an SSH server to answer on one of its "
     f"addresses (RFC 1918 / ULA first; a lone public interface only after that) (default: {DEFAULT_WAIT_TIMEOUT}; "
@@ -255,15 +268,17 @@ def _add_pve(subparsers: argparse._SubParsersAction) -> None:
 SNAPSHOT_MODES = ("off", "atomic", "nested")
 
 
-def _snapshot_options(parser: argparse.ArgumentParser) -> None:
-    """``--snapshots`` of every command that changes a CT."""
+def _snapshot_options(parser: argparse.ArgumentParser, kind: str = KIND_CT) -> None:
+    """``--snapshots`` of every command that changes a CT or VM."""
+    noun = GuestKind(kind).noun
+    kept = "for `ct rollback`" if kind == KIND_CT else "to roll back to (in the Proxmox web interface)"
     parser.add_argument(
         "--snapshots",
         choices=SNAPSHOT_MODES,
         default="atomic",
         help=(
-            "off: take no snapshot. atomic: every change is preceded by a snapshot of the CT, removed again once "
-            "the change succeeded, so they are never nested; the one of a failed change is kept for `ct rollback`. "
+            f"off: take no snapshot. atomic: every change is preceded by a snapshot of the {noun}, removed again "
+            f"once the change succeeded, so they are never nested; the one of a failed change is kept {kept}. "
             "nested: keep the snapshots of the changes until everything succeeded, one on top of the other, and "
             "remove them all at the end (default: atomic)"
         ),
@@ -329,8 +344,10 @@ def _add_power(commands: argparse._SubParsersAction) -> None:
             )
 
 
-def _config_argument(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("config_file", type=Path, metavar="CONFIG_FILE", help="the HCL2 definition of the CT")
+def _config_argument(parser: argparse.ArgumentParser, kind: str = KIND_CT) -> None:
+    parser.add_argument(
+        "config_file", type=Path, metavar="CONFIG_FILE", help=f"the HCL2 definition of the {GuestKind(kind).noun}"
+    )
 
 
 def ct_reference(text: str) -> int | str:
@@ -472,36 +489,37 @@ def _add_init(commands: argparse._SubParsersAction) -> None:
     )
 
 
-def _add_validate(commands: argparse._SubParsersAction) -> None:
+def _add_validate(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
     parser = _leaf(
         commands,
         "validate",
         "validate",
-        "Parse and validate an HCL2 container definition. Needs no connection to the node.",
+        f"Parse and validate an HCL2 {_THING[kind]} definition. Needs no connection to the node.",
     )
-    _config_argument(parser)
+    _config_argument(parser, kind)
     parser.add_argument(
         "-j", "--json", action="store_true", help="pretty print the parsed and validated configuration as JSON"
     )
     parser.add_argument(
         "--show-sensitive",
         action="store_true",
-        help="with --json: print secrets (the root password) as they are, instead of (sensitive)",
+        help="with --json: print secrets (a password) as they are, instead of (sensitive)",
     )
 
 
-def _add_plan(commands: argparse._SubParsersAction) -> None:
+def _add_plan(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
+    noun, option = GuestKind(kind).noun, GuestKind(kind).name_option
     parser = _leaf(
         commands,
         "plan",
         "plan",
-        "Compare a container definition with the node and print what would change (the diff). "
-        "This is always a dry run; it never changes anything on the node. The CT is found by --id, "
-        "else by the vmid of the file, else by its hostname.",
+        f"Compare a {_THING[kind]} definition with the node and print what would change (the diff). "
+        f"This is always a dry run; it never changes anything on the node. The {noun} is found by --id, "
+        f"else by the vmid of the file, else by its {option}.",
     )
-    _config_argument(parser)
+    _config_argument(parser, kind)
     parser.add_argument(
-        "-i", "--id", type=VMID_ARG, metavar="ID", help="the CT's ID; wins over `vmid` and `hostname` of the file"
+        "-i", "--id", type=VMID_ARG, metavar="ID", help=f"the {noun}'s ID; wins over `vmid` and `{option}` of the file"
     )
     parser.add_argument(
         "-o",
@@ -509,10 +527,13 @@ def _add_plan(commands: argparse._SubParsersAction) -> None:
         type=Path,
         metavar="DIFF_FILE",
         help=(
-            "save the plan to a (binary, signed) diff file that `ct apply` uses, instead of printing it; "
-            "'-' writes it to standard output"
+            f"save the plan to a (binary, signed) diff file that `{kind_command(kind)} apply` uses, instead of "
+            "printing it; '-' writes it to standard output"
         ),
     )
+    if kind == KIND_VM:  # a removed disk of a VM is detached; destroying it is not part of the plan
+        parser.set_defaults(destroy_removed_disks=False)
+        return
     parser.add_argument(
         "--destroy-removed-disks",
         action="store_true",
@@ -523,16 +544,17 @@ def _add_plan(commands: argparse._SubParsersAction) -> None:
     )
 
 
-def _add_diff(commands: argparse._SubParsersAction) -> None:
+def _add_diff(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
+    noun, command = GuestKind(kind).noun, kind_command(kind)
     parser = _leaf(
         commands,
         "diff",
         "diff",
-        "Print the plan stored in a diff file (made by `ct plan --output`) again, as `ct plan` printed it, "
-        "without applying it: to review a diff file you got from somewhere else. The signature is checked "
-        "(a file from another machine needs --trust-plan). It shows the state when the file was made; "
-        "nothing is read from the node, and `ct apply` checks the node again. With --live the CT is read "
-        "from the node and only what the diff file would still change is shown.",
+        f"Print the plan stored in a diff file (made by `{command} plan --output`) again, as `{command} plan` "
+        "printed it, without applying it: to review a diff file you got from somewhere else. The signature is "
+        "checked (a file from another machine needs --trust-plan). It shows the state when the file was made; "
+        f"nothing is read from the node, and `{command} apply` checks the node again. With --live the {noun} is "
+        "read from the node and only what the diff file would still change is shown.",
     )
     parser.add_argument(
         "-l",
@@ -541,9 +563,9 @@ def _add_diff(commands: argparse._SubParsersAction) -> None:
         dest="live",
         action="store_true",
         help=(
-            "read the CT from the node (like `ct show`) and show the diff file merged with it: the stored "
-            "configuration planned against the CT as it is now. Changes that are already in place are left "
-            "out; changes the CT got since are shown. Only reads the node"
+            f"read the {noun} from the node and show the diff file merged with it: the stored "
+            f"configuration planned against the {noun} as it is now. Changes that are already in place are left "
+            f"out; changes the {noun} got since are shown. Only reads the node"
         ),
     )
     parser.add_argument(
@@ -556,33 +578,8 @@ def _add_diff(commands: argparse._SubParsersAction) -> None:
     )
 
 
-def _add_apply(commands: argparse._SubParsersAction) -> None:
-    parser = _leaf(
-        commands,
-        "apply",
-        "apply",
-        "Apply a diff file (made by `ct plan --output`), unless the node changed since the "
-        "plan was made. Then bootstrap a new CT and boot or configure it, if asked to.",
-    )
-    parser.set_defaults(ping_given=False)
-    _snapshot_options(parser)
-    parser.add_argument(
-        "diff_file",
-        type=Path,
-        metavar="DIFF_FILE",
-        help="the diff file; '-' reads it from standard input (with --plan: the CONFIG_FILE to plan)",
-    )
-    parser.add_argument(
-        "--plan",
-        action="store_true",
-        help=(
-            "the argument is a CONFIG_FILE, not a diff file: plan it and apply that plan right away, with "
-            "nothing written to disk (like `ct plan CONFIG_FILE --output - | ct apply -`)"
-        ),
-    )
-    parser.add_argument(
-        "-b", "--boot", action="store_true", help="boot the CT afterwards, whatever `boot` in the configuration says"
-    )
+def _add_ct_apply_options(parser: argparse.ArgumentParser) -> None:
+    """The options of ``ct apply`` that only a CT has: the bootstrap, ``--configure`` and ``--hcl``."""
     parser.add_argument(
         "--bootstrap",
         action="store_true",
@@ -655,6 +652,55 @@ def _add_apply(commands: argparse._SubParsersAction) -> None:
             "network[eth0.100]"
         ),
     )
+
+
+def _add_apply(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
+    noun, command = GuestKind(kind).noun, kind_command(kind)
+    then = (
+        "Then bootstrap a new CT and boot or configure it, if asked to."
+        if kind == KIND_CT
+        else "Then boot the VM, if asked to."
+    )
+    parser = _leaf(
+        commands,
+        "apply",
+        "apply",
+        f"Apply a diff file (made by `{command} plan --output`), unless the node changed since the "
+        f"plan was made. {then}",
+    )
+    parser.set_defaults(ping_given=False)
+    _snapshot_options(parser, kind)
+    parser.add_argument(
+        "diff_file",
+        type=Path,
+        metavar="DIFF_FILE",
+        help="the diff file; '-' reads it from standard input (with --plan: the CONFIG_FILE to plan)",
+    )
+    parser.add_argument(
+        "--plan",
+        action="store_true",
+        help=(
+            "the argument is a CONFIG_FILE, not a diff file: plan it and apply that plan right away, with "
+            f"nothing written to disk (like `{command} plan CONFIG_FILE --output - | {command} apply -`)"
+        ),
+    )
+    parser.add_argument(
+        "-b",
+        "--boot",
+        action="store_true",
+        help=f"boot the {noun} afterwards, whatever `boot` in the configuration says",
+    )
+    if kind == KIND_CT:
+        _add_ct_apply_options(parser)
+    else:  # what only a CT has (bootstrap, configure, --hcl) is off
+        parser.set_defaults(
+            bootstrap=False,
+            bootstrap_internet=None,
+            configure=None,
+            ping=INTERNET_HOST,
+            wait_timeout=DEFAULT_WAIT_TIMEOUT,
+            hcl=None,
+        )
     parser.add_argument(
         "--replan",
         action="store_true",
@@ -733,14 +779,16 @@ def _add_configure(commands: argparse._SubParsersAction) -> None:
     )
 
 
-def _add_destroy(commands: argparse._SubParsersAction) -> None:
+def _add_destroy(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
+    noun, option = GuestKind(kind).noun, GuestKind(kind).name_option
+    disks = "the disks its config references" if kind == KIND_CT else "the disks of its config"
     parser = _leaf(
         commands,
         "destroy",
         "destroy",
-        "Destroy a CT with the disks its config references. The data is gone for good. The CT is "
-        "--id, or --hostname (exact match), or the one that CONFIG_FILE describes (its vmid, else its "
-        "hostname); with --id or --hostname the file is not read. "
+        f"Destroy a {noun} with {disks}. The data is gone for good. The {noun} is "
+        f"--id, or --hostname (exact match), or the one that CONFIG_FILE describes (its vmid, else its "
+        f"{option}); with --id or --hostname the file is not read. "
         "-h NAME is --hostname NAME (a bare -h shows this help, as everywhere).",
     )
     parser.add_argument(
@@ -748,18 +796,18 @@ def _add_destroy(commands: argparse._SubParsersAction) -> None:
         nargs="?",
         type=Path,
         metavar="CONFIG_FILE",
-        help="the HCL2 definition of the CT; not needed with --id or --hostname",
+        help=f"the HCL2 definition of the {noun}; not needed with --id or --hostname",
     )
     which = parser.add_mutually_exclusive_group()
-    which.add_argument("-i", "--id", type=VMID_ARG, metavar="ID", help="the CT's ID")
+    which.add_argument("-i", "--id", type=VMID_ARG, metavar="ID", help=f"the {noun}'s ID")
     which.add_argument(
-        "--hostname", metavar="NAME", help="the CT's name on the cluster (exact match); `-h NAME` works too"
+        "--hostname", metavar="NAME", help=f"the {noun}'s name on the cluster (exact match); `-h NAME` works too"
     )
     parser.add_argument(
         "--prune",
         action="store_true",
         help=(
-            "also purge the CT from job configurations (backup, replication, HA) and destroy the "
+            f"also purge the {noun} from job configurations (backup, replication, HA) and destroy the "
             "unreferenced disks it owns"
         ),
     )
@@ -831,6 +879,7 @@ def build_parser() -> argparse.ArgumentParser:
             "configure, destroy, power commands"
         ),
     )
+    ct.set_defaults(kind=KIND_CT)
     commands = ct.add_subparsers(dest="subcommand", required=True, metavar="SUBCOMMAND")
     _add_init(commands)
     _add_list(commands)
@@ -846,5 +895,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_configure(commands)
     _add_destroy(commands)
     _add_power(commands)
+
+    vm = subparsers.add_parser("vm", help="virtual machines: validate, plan, diff, apply, destroy")
+    vm.set_defaults(kind=KIND_VM)
+    vm_commands = vm.add_subparsers(dest="subcommand", required=True, metavar="SUBCOMMAND")
+    _add_validate(vm_commands, KIND_VM)
+    _add_plan(vm_commands, KIND_VM)
+    _add_diff(vm_commands, KIND_VM)
+    _add_apply(vm_commands, KIND_VM)
+    _add_destroy(vm_commands, KIND_VM)
     add_global_options(parser)
     return parser

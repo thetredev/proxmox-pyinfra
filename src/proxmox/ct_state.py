@@ -12,13 +12,14 @@ from proxmox.ct_raw import lxc_from_conf
 from proxmox.firewall import firewall_from_api
 from proxmox.pve import Api
 from proxmox.ssh import Shell, ShellError
+from proxmox.vm_model import config_from_api as vm_config_from_api
 
 
 class GuestKind(StrEnum):
     """A kind of guest; the value is the API's own word for it, which is also its API path segment."""
 
     CT = "lxc"  # a container
-    VM = "qemu"  # a virtual machine: listed by the API, never managed
+    VM = "qemu"  # a virtual machine
 
     @property
     def noun(self) -> str:
@@ -29,6 +30,11 @@ class GuestKind(StrEnum):
     def description(self) -> str:
         """What a guest of this kind is, in a sentence: ``a container``, ``a virtual machine``."""
         return "a container" if self is GuestKind.CT else "a virtual machine"
+
+    @property
+    def name_option(self) -> str:
+        """The option of a definition that holds the guest's name: ``hostname`` of a CT, ``name`` of a VM."""
+        return "hostname" if self is GuestKind.CT else "name"
 
     @property
     def api(self) -> str:
@@ -88,7 +94,7 @@ class Guest:
 
 @dataclass(slots=True)
 class CurrentCt:
-    """A live container in canonical form."""
+    """A live guest (a container or a virtual machine) in canonical form."""
 
     guest: Guest
     canonical: dict[str, Any]
@@ -158,6 +164,17 @@ class PveReader:
             if self.shell is None:
                 raise ShellError("raw LXC options are read over SSH, but no SSH login is configured")
             canonical["lxc"] = lxc_from_conf(self.shell.read_ct_config(guest.node, guest.vmid))
+        return CurrentCt(guest, canonical, slots, config.get("digest"))
+
+    def read_vm(self, guest: Guest, *, with_firewall: bool, with_lxc: bool = False) -> CurrentCt:
+        """The config of a VM (with pending changes applied) and, if asked, its firewall.
+
+        ``with_lxc`` is the CT's raw options: a VM has none (the parameter is what ``GuestType.read_current`` passes).
+        """
+        config = self.get(guest.path("config"))
+        canonical, slots = vm_config_from_api(config)
+        if with_firewall:
+            canonical["firewall"] = self._read_firewall(guest.path("firewall"))
         return CurrentCt(guest, canonical, slots, config.get("digest"))
 
     def _read_firewall(self, base: str) -> dict[str, Any]:

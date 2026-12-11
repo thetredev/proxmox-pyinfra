@@ -389,7 +389,7 @@ modules, logs in to the node with pyinfra's SSH connector as root.
 
 1. **Refactor (4.0): DONE.** Kind-aware paths, `GuestType`, `Plan.kind` + `PLAN_VERSION = 4`, shared firewall
    and validators. No user-visible change apart from the plan version.
-2. **`vm validate` / `plan` / `apply` / `destroy` / `diff`:** `vm_schema` (identity, hardware, disks
+2. **`vm validate` / `plan` / `apply` / `destroy` / `diff`: DONE.** `vm_schema` (identity, hardware, disks
    with `import_from`, network, firewall), `configs/vm.hcl`, README "Virtual machines" section.
 3. **Power, snapshots, `vm list/show/import/init`.**
 4. **Reaching the guest:** `guest_agent.py`, VM `_poll`, `vm exec`/`vm console` (`ssh`, `agent`, `serial`),

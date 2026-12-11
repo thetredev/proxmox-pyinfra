@@ -1,4 +1,4 @@
-"""Destroying a CT (``proxmox ct destroy``).
+"""Destroying a CT or VM (``proxmox ct destroy``, ``proxmox vm destroy``).
 
 Like the Proxmox web UI's "Destroy" dialog: the CT's disks that its config references are always
 destroyed. ``prune`` additionally purges the CT from job configurations (backup, replication, HA)
@@ -11,20 +11,25 @@ from typing import Any
 lazy from proxmoxer import ResourceException
 
 from proxmox.ct_raw import DISK_KEY
-from proxmox.ct_state import KIND_CT, Guest, GuestStatus, PveReader, does_not_exist
+from proxmox.ct_state import KIND_CT, KIND_VM, Guest, GuestStatus, PveReader, does_not_exist
 from proxmox.pve import Api
 from proxmox.report import Progress
 from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing, api_errors, require_kind, run_task, wait_until
+from proxmox.vm_model import DISK_KEY as VM_DISK_KEY
 
 DEFAULT_GONE_TIMEOUT = 60.0  # seconds for a destroyed CT to disappear after the task ended
 
 
-def referenced_disks(config: dict[str, Any]) -> list[tuple[str, str]]:
-    """``(config key, volume)`` of every disk the CT's config references, bind mounts excluded."""
+def referenced_disks(config: dict[str, Any], kind: str = KIND_CT) -> list[tuple[str, str]]:
+    """``(config key, volume)`` of every disk the config of a CT (or VM) references, bind mounts excluded.
+
+    A VM's CD-ROM drives (ISO images) and empty drives (``none``) are not disks that go with it.
+    """
+    pattern = VM_DISK_KEY if kind == KIND_VM else DISK_KEY
     disks = []
     for key, value in config.items():
         volume = str(value).split(",")[0]
-        if DISK_KEY.fullmatch(key) and not volume.startswith("/"):
+        if pattern.fullmatch(key) and not volume.startswith("/") and volume != "none" and ":iso/" not in volume:
             disks.append((key, volume))
     return disks
 

@@ -12,7 +12,7 @@ from proxmox.plan import Confirm, PlanError
 from proxmox.power import SHUTDOWN, STOP
 
 STOP_PROMPT = (
-    "CT {vmid} is running and has to be stopped first. Shut it down? "
+    "{noun} {vmid} is running and has to be stopped first. Shut it down? "
     "[Y/stop/n] (y or Enter: shut down; stop: stop it forcefully; anything else: cancel)"
 )
 
@@ -36,7 +36,8 @@ def confirmer(assume_yes: bool) -> Confirm:
 
     def confirm(guest: Guest) -> bool:
         question = (
-            f"A CT named {guest.name!r} already exists: {guest.label} (node {guest.node}). Is this the CT you mean?"
+            f"A {guest.noun} named {guest.name!r} already exists: {guest.label} (node {guest.node}). "
+            f"Is this the {guest.noun} you mean?"
         )
         if assume_yes:
             say(f"{question} yes (--yes)")
@@ -67,7 +68,7 @@ def offline_confirmer(assume_yes: bool) -> ConfirmOffline:
 
 
 def confirm_destroy(guest: Guest, force: bool) -> bool:
-    """Like the web UI: the ID of the CT has to be typed.
+    """Like the web UI: the ID of the CT (or VM) has to be typed.
 
     ``force`` skips that (``--force``, and ``ct destroy --id``, where the ID was typed already);
     ``--yes`` does not.
@@ -76,19 +77,19 @@ def confirm_destroy(guest: Guest, force: bool) -> bool:
         return True
     if not can_ask():
         raise PlanError("cannot ask for the ID here; pass --force to destroy without asking")
-    return ask(f"Type the ID of the CT to confirm ({guest.vmid}):") == str(guest.vmid)
+    return ask(f"Type the ID of the {guest.noun} to confirm ({guest.vmid}):") == str(guest.vmid)
 
 
 def ask_how_to_stop(guest: Guest, assume_yes: bool) -> str | None:
-    """How to stop a running CT before destroying it: ``"shutdown"``, ``"stop"``, or None (cancel).
+    """How to stop a running CT or VM before destroying it: ``"shutdown"``, ``"stop"``, or None (cancel).
 
     ``y`` and Enter shut it down; only the word ``stop`` stops it forcefully. ``--yes`` shuts down.
     """
     if assume_yes:
         return SHUTDOWN
     if not can_ask():
-        raise PlanError("cannot ask whether to stop the running CT here; pass --yes to shut it down")
-    answer = ask(STOP_PROMPT.format(vmid=guest.vmid))
+        raise PlanError(f"cannot ask whether to stop the running {guest.noun} here; pass --yes to shut it down")
+    answer = ask(STOP_PROMPT.format(noun=guest.noun, vmid=guest.vmid))
     if answer in ("", "y", "yes"):
         return SHUTDOWN
     return STOP if answer == STOP else None

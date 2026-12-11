@@ -268,7 +268,9 @@ def test_a_target_of_another_kind_is_named_by_its_kind():
 
     with pytest.raises(PlanError, match=r"^ID 100 belongs to a container \(alma\), not a VM$"):
         find_target({"vmid": 100}, found, lambda guest: True, kind=KIND_VM)
-    assert find_target({"hostname": "alma"}, found, lambda guest: True, kind=KIND_VM) is None
+    assert find_target({"name": "alma"}, found, lambda guest: True, kind=KIND_VM) is None
+    with pytest.raises(PlanError, match=r"^nothing says which VM is meant: set vmid or name in the configuration$"):
+        find_target({"hostname": "alma"}, found, lambda guest: True, kind=KIND_VM)
 
 
 def test_an_existing_hostname_is_confirmed_with_the_user():

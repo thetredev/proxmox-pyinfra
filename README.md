@@ -3,12 +3,13 @@
 > Manage Proxmox VE containers and VMs from a text file: plan, apply, bootstrap, configure.
 
 Think of [Terraform](https://developer.hashicorp.com/terraform), but specific to Proxmox. You describe a
-container (CT) in an HCL2 file, `proxmox` compares it with the live CT through the PVE API, shows what
+container (CT) or a virtual machine (VM) in an HCL2 file, `proxmox` compares it with the live CT through the PVE API, shows what
 would change, and applies it. Written in Python with [proxmoxer](https://github.com/proxmoxer/proxmoxer)
 and [pyinfra](https://github.com/pyinfra-dev/pyinfra).
 
-Today `proxmox` manages containers (CTs). Virtual machines (VMs) are planned and will follow the same
-workflow; until then a VM is never touched, and `proxmox` refuses to act on one.
+`proxmox ct ...` manages containers (CTs), `proxmox vm ...` virtual machines (VMs, QEMU). A VM has
+`validate`, `plan`, `diff`, `apply` and `destroy` (see "Virtual machines"); bootstrap, configuring the
+inside, power and snapshot commands, `list`, `show` and `import` exist for CTs only so far.
 
 ```
 $ proxmox ct init -n alma                  # alma.hcl and infra/deploy.py to start from
@@ -18,8 +19,8 @@ $ proxmox ct apply alma.plan               # create or update the CT
 
 ## Features
 
-- **Declarative CTs**: one HCL2 file per CT, with `includes` for shared templates. Every option is
-  documented in [configs/ct.hcl](configs/ct.hcl).
+- **Declarative CTs and VMs**: one HCL2 file per guest, with `includes` for shared templates. Every option is
+  documented in [configs/ct.hcl](configs/ct.hcl) and [configs/vm.hcl](configs/vm.hcl).
 - **Plan before apply**: a dry run shows every change and every failed check. Plans can be stored as signed
   files and applied later, like `git push`: nothing happens if the node changed in the meantime.
 - **Apply in parts**: `ct apply --hcl network.eth0.bridge` applies only the picked options, items or blocks.
@@ -238,9 +239,8 @@ proxmox ct apply /tmp/my-ct.plan
 
 ## CT and VM definitions via HCL2
 
-Only CT definitions are supported so far; VM definitions are planned.
-
-See [tests/ct/minimal.hcl](tests/ct/minimal.hcl) for a minimal example.
+See [tests/ct/minimal.hcl](tests/ct/minimal.hcl) for a minimal CT and [tests/vm/minimal.hcl](tests/vm/minimal.hcl)
+for a minimal VM. A VM is named by `name` (a CT by `hostname`).
 
 A file can start from other files with `includes = ["template.hcl"]` (paths relative to the
 including file), like C's `#include`: the included files are read first and what the including
@@ -249,7 +249,8 @@ option by option, `network "net0"` / `mount_point "/srv"` blocks are merged by l
 rules are appended. Included files may be partial and may include others. A plan made from files
 with includes also notices when an included file changes. Details in [configs/ct.hcl](configs/ct.hcl).
 
-See [configs/ct.hcl](configs/ct.hcl) for documentation of all available options. Read this one carefully.
+See [configs/ct.hcl](configs/ct.hcl) (CTs) and [configs/vm.hcl](configs/vm.hcl) (VMs) for documentation of all
+available options. Read them carefully.
 
 See https://gitlab.com/thetre.dev/cli/proxmox/examples for more examples.
 
@@ -807,6 +808,33 @@ a terminal and without `--yes` the apply stops with an error and no `boot` scrip
 (`ct apply --bootstrap` runs them again later). On the command line, `--bootstrap-internet` or
 `--no-bootstrap-internet` overrides `check`, and `--ping <fqdn>` overrides `host`. `chroot` scripts
 are never checked: they run on the node, not in the CT's network.
+
+## Virtual machines
+
+```
+proxmox vm validate <config file> [--json]           # offline
+proxmox vm plan <config file> [-i ID] [-o DIFF_FILE] # dry run, or store the diff file
+proxmox vm diff <diff file> [--live] [--trust-plan]  # show a stored diff file again
+proxmox vm apply <diff file> [-b] [--replan] [--trust-plan] [--snapshots off|atomic|nested]
+proxmox vm apply <config file> --plan                # plan and apply at once
+proxmox vm destroy <config file> | --id ID | --hostname NAME [--prune]
+```
+
+These work like their `ct` counterparts (same plan, diff file, drift check, `--replan`, snapshots, destroy
+confirmation), on the VM options of [configs/vm.hcl](configs/vm.hcl): identity, CPU, memory, boot order,
+firmware (`bios`, `efi_disk`, `tpm`), the QEMU guest agent, disks (`disk "scsi0" { }`, a new volume, an existing
+`volume`, or an image to `import_from`), network cards (`network "net0" { }`) and the firewall. A VM is found by
+`--id`, else `vmid`, else `name`. Differences to a CT:
+
+- A VM needs no SSH login: planning and applying use the API only.
+- Disks may grow, never shrink or move. The contents of `efi_disk` and `tpm` cannot change after they were
+  created; a plan that tries it fails its check.
+- A removed `disk` is detached by Proxmox and stays as an unused disk of the VM (the plan warns about it).
+- `vmid`, `node`, `pool` and `import_from` only matter when the VM is created.
+- Snapshots are on by default (`atomic`); use `--snapshots off` for a storage that cannot snapshot.
+- Not yet for VMs: `bootstrap`, `ct configure`-style configuring, `--hcl`, power commands, snapshot commands,
+  `list`, `show`, `import`, `init`, cloud-init, CD-ROM drives and PCI/USB devices
+  (see the end of [configs/vm.hcl](configs/vm.hcl)).
 
 ## What the configuration removes
 

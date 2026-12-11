@@ -197,3 +197,8 @@ def api_value(value: Any) -> Any:
     if isinstance(value, bool):
         return int(value)
     return value
+
+
+def touched_options(changes: list[Change]) -> set[str]:
+    """The top-level options (``rootfs``, ``network``, ...) that the changes touch."""
+    return {re.split(r"[.\[]", change.path, maxsplit=1)[0] for change in changes}

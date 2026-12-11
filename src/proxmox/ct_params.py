@@ -9,11 +9,11 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from proxmox import schema
-from proxmox.ct_model import SCALAR_KEYS, Slots, manages_lxc, touched_options
+from proxmox.ct_model import SCALAR_KEYS, Slots, manages_lxc
 from proxmox.ct_raw import DEVICES_KEY, RAW_KEYS, is_own_volume, raw_params
 from proxmox.ct_state import KIND_CT, guest_path
 from proxmox.firewall import FIREWALL_STEP_SHAPES, firewall_steps
-from proxmox.model_common import api_value, gib
+from proxmox.model_common import api_value, gib, touched_options
 from proxmox.plan_model import (
     METHOD_DESTROY,
     METHOD_SSH,

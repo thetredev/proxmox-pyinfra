@@ -241,8 +241,8 @@ def test_an_id_that_now_belongs_to_a_virtual_machine_is_never_forced():
 def test_a_plan_about_a_kind_of_guest_that_is_not_managed_is_not_applied():
     api = FakeApi(drifted_responses())
 
-    with pytest.raises(ApplyError, match=r"^the plan cannot be applied: VMs are not managed by this tool$"):
-        run(replace(drifted_plan(), kind="qemu"), api)
+    with pytest.raises(ApplyError, match=r"^the plan cannot be applied: unknown kind of guest 'storage'$"):
+        run(replace(drifted_plan(), kind="storage"), api)
 
     assert api.writes == []
 

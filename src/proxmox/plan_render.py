@@ -4,7 +4,8 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from proxmox.ct_model import reboot_note
+from proxmox.ct_state import GuestKind
+from proxmox.guest_types import guest_type
 from proxmox.plan_model import (
     ACTION_CREATE,
     ACTION_NONE,
@@ -103,13 +104,14 @@ def headline(plan: Plan) -> str:
 
 
 def _headline(plan: Plan) -> str:
+    noun = GuestKind(plan.kind).noun
     if plan.action == ACTION_CREATE:
         where = f"on node {plan.node}"
         ident = f"ID {plan.vmid}" if plan.vmid is not None else "ID chosen when applied"
-        return f'CT "{plan.hostname}" does not exist yet. It will be created {where} ({ident}).'
+        return f'{noun} "{plan.hostname}" does not exist yet. It will be created {where} ({ident}).'
     if plan.action == ACTION_NONE:
-        return f"CT {plan.vmid} - {plan.hostname} on node {plan.node} matches the configuration."
-    return f"CT {plan.vmid} - {plan.hostname} on node {plan.node} will be updated in place."
+        return f"{noun} {plan.vmid} - {plan.hostname} on node {plan.node} matches the configuration."
+    return f"{noun} {plan.vmid} - {plan.hostname} on node {plan.node} will be updated in place."
 
 
 def summary(plan: Plan) -> str:
@@ -117,20 +119,20 @@ def summary(plan: Plan) -> str:
         failed = sum(1 for check in plan.checks if check.status == CHECK_FAILED)
         return f"Plan: cannot be applied, {failed} check(s) failed."
     if plan.action == ACTION_CREATE:
-        return f"Plan: 1 CT to create, {len(plan.changes)} option(s) to set."
+        return f"Plan: 1 {GuestKind(plan.kind).noun} to create, {len(plan.changes)} option(s) to set."
     if plan.action == ACTION_NONE:
         return "Plan: no changes needed."
     return f"Plan: {len(plan.changes)} change(s) to apply."
 
 
 def _change_lines(plan: Plan, change: Change, color: bool) -> list[str]:
-    """A change; one that a running CT only picks up after a reboot says so on the next line.
+    """A change; one that a running guest only picks up after a reboot says so on the next line.
 
-    A CT that is created has nothing running, so it never needs a reboot.
+    A guest that is created has nothing running, so it never needs a reboot.
     """
     text = describe_change(change)
     lines = [f"  {_COLORS[change.op]}{text}{_RESET}" if color else f"  {text}"]
-    note = None if plan.action == ACTION_CREATE else reboot_note(change.path)
+    note = None if plan.action == ACTION_CREATE else guest_type(plan.kind).reboot_note(change.path)
     if note:
         tag = f"[{note}]"
         lines.append(f"    {_ATTENTION}{tag}{_RESET}" if color else f"    {tag}")

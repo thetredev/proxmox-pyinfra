@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -42,10 +43,20 @@ def load_ct_config_with_digest(path: Path) -> tuple[dict[str, Any], str]:
 
     So a file that is edited meanwhile cannot give a plan whose digest is not its content's.
     """
+    return load_config_with_digest(path, validate_ct_config, _BLOCKS)
+
+
+def load_config_with_digest(
+    path: Path, validate: Callable[[Mapping[str, Any]], None], blocks: dict[str, tuple[str, dict[str, Any]]]
+) -> tuple[dict[str, Any], str]:
+    """The merged config of ``path`` (its blocks merge as ``blocks`` says), checked by ``validate``, and its digest.
+
+    The loading every kind of guest shares: only the blocks and the validation differ.
+    """
     files: dict[Path, bytes] = {}
-    data = _load(path, (), files)
+    data = _load(path, (), files, blocks)
     try:
-        validate_ct_config(data)
+        validate(data)
     except ConfigError as exc:
         raise ConfigError(f"invalid config {path}: {exc}") from exc
     return data, _digest(files)
@@ -80,7 +91,9 @@ def load_with_includes(path: Path) -> tuple[dict[str, Any], list[Path]]:
     return _load(path, (), files), list(files)
 
 
-def _load(path: Path, stack: tuple[Path, ...], files: dict[Path, bytes]) -> dict[str, Any]:
+def _load(
+    path: Path, stack: tuple[Path, ...], files: dict[Path, bytes], blocks: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """The merged config of ``path``; ``files`` gets every file read and its bytes, in order."""
     resolved = path.resolve()
     if resolved in stack:
@@ -101,9 +114,9 @@ def _load(path: Path, stack: tuple[Path, ...], files: dict[Path, bytes]) -> dict
         target = path.parent / name  # relative to the including file; absolute paths work as is
         if not target.is_file():
             raise ConfigError(f"cannot read config file {target}: not found (included from {path})")
-        merged = merge_configs(merged, _load(target, (*stack, resolved), files))
+        merged = _merge(merged, _load(target, (*stack, resolved), files, blocks), blocks or _BLOCKS)
     files.setdefault(resolved, content)
-    return merge_configs(merged, data)
+    return _merge(merged, data, blocks or _BLOCKS)
 
 
 def _parse(path: Path, content: bytes) -> dict[str, Any]:

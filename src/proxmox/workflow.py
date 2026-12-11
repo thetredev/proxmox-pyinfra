@@ -14,9 +14,9 @@ from proxmox.apply import ApplyResult, apply_plan
 from proxmox.bootstrap import ConfirmOffline, bootstrap_ct, internet_check
 from proxmox.config import ConfigError, Settings
 from proxmox.configure import DEFAULT_WAIT_TIMEOUT, INTERNET_HOST, VIA_AUTO, NodeLogin, check_internet, configure
-from proxmox.ct import config_digest, load_ct_config
-from proxmox.ct_model import canonicalize
-from proxmox.ct_state import Guest, GuestStatus, PveReader
+from proxmox.ct import config_digest
+from proxmox.ct_state import Guest, GuestKind, GuestStatus, PveReader
+from proxmox.guest_types import guest_type
 from proxmox.plan import Confirm, plan_desired
 from proxmox.plan_model import ACTION_CREATE, Plan
 from proxmox.plan_render import bootstrap_lines, describe_change, render_plan
@@ -62,7 +62,7 @@ def apply_and_report(plan: Plan, node: Connection, options: ApplyOptions, report
     ``boot = true``, ``options.boot`` or ``options.configure`` (which needs a running CT) boot it,
     with the CT ID the apply returned (also known for a CT that was just created).
     """
-    snapshots = Snapshots(node.client, options=options.snapshot, progress=reporter)
+    snapshots = Snapshots(node.client, options=options.snapshot, progress=reporter, kind=plan.kind)
     return snapshots.run(lambda: _apply_and_follow(plan, node, options, reporter, snapshots))
 
 
@@ -76,7 +76,7 @@ def _apply_and_follow(
     bootstrapped = run_bootstrap(plan, node, vmid, options, reporter, snapshots=snapshots)
     wants_running = plan.desired.get("boot") or options.boot or options.configure is not None
     if wants_running and not bootstrapped:
-        _boot(node, plan.node, vmid, reporter, snapshots)
+        _boot(node, plan.node, vmid, reporter, snapshots, plan.kind)
     if options.configure is None:
         return status
     reporter(f"\nConfiguring CT {vmid} with {options.configure} ...")
@@ -92,14 +92,16 @@ def _apply_and_follow(
     )
 
 
-def _boot(node: Connection, node_name: str | None, vmid: int, reporter: Reporter, snapshots: Snapshots) -> None:
-    """Boot the CT; a snapshot only if that changes something (a CT that runs is left alone)."""
+def _boot(
+    node: Connection, node_name: str | None, vmid: int, reporter: Reporter, snapshots: Snapshots, kind: str
+) -> None:
+    """Boot the guest; a snapshot only if that changes something (one that runs is left alone)."""
     guest = PveReader(node.client).find_guest(vmid)
     if guest is not None and guest.status == GuestStatus.RUNNING:
-        start_ct(node.client, node_name, vmid, progress=reporter)  # says that it runs already
+        start_ct(node.client, node_name, vmid, progress=reporter, kind=kind)  # says that it runs already
         return
-    with snapshots.around("booting the CT"):
-        start_ct(node.client, node_name, vmid, progress=reporter)
+    with snapshots.around(f"booting the {GuestKind(kind).noun}"):
+        start_ct(node.client, node_name, vmid, progress=reporter, kind=kind)
 
 
 def run_bootstrap(
@@ -154,10 +156,15 @@ def apply_rounds(
     if result.executed == 0:
         return 0, result.vmid
     if result.remaining:
-        _report_remaining(result, reporter, "")
+        _report_remaining(result, reporter, "", _noun(plan))
         return apply_again(plan, result.vmid, node, options, reporter, snapshots), result.vmid
-    reporter(f"\nApplied {result.executed} step(s). CT {result.vmid} now matches the configuration.")
+    reporter(f"\nApplied {result.executed} step(s). {_noun(plan)} {result.vmid} now matches the configuration.")
     return 0, result.vmid
+
+
+def _noun(plan: Plan) -> str:
+    """``CT`` or ``VM``: what the plan is about."""
+    return GuestKind(plan.kind).noun
 
 
 def _finish_selection(result: ApplyResult, select: Selection, reporter: Reporter) -> int:
@@ -166,7 +173,7 @@ def _finish_selection(result: ApplyResult, select: Selection, reporter: Reporter
     The parts that were selected have to match now; the rest of the diff file is deliberately not applied.
     """
     if result.remaining:
-        _report_remaining(result, reporter, "")
+        _report_remaining(result, reporter, "", "CT")  # --hcl is for CTs
         return 1
     if result.executed:
         reporter(f"\nApplied {result.executed} step(s). The selected parts ({select}) of CT {result.vmid} now match.")
@@ -198,8 +205,8 @@ def _apply(
     )
 
 
-def _report_remaining(result: ApplyResult, reporter: Reporter, more: str) -> None:
-    reporter(f"\nApplied {result.executed}{more} step(s), but CT {result.vmid} still differs:")
+def _report_remaining(result: ApplyResult, reporter: Reporter, more: str, noun: str) -> None:
+    reporter(f"\nApplied {result.executed}{more} step(s), but {noun} {result.vmid} still differs:")
     reporter("\n".join(f"  {describe_change(change)}" for change in result.remaining))
 
 
@@ -234,14 +241,16 @@ def apply_again(
         return 1
 
     reporter(f"\nPlanning {plan.config_file} again ...")
-    desired = canonicalize(load_ct_config(path))
+    kind = guest_type(plan.kind)
+    desired = kind.canonicalize(kind.load(path)[0])
     desired["vmid"] = vmid
     second = plan_desired(
         desired,
         PveReader(node.client, node.shell),
         config_path=plan.config_file,
         config_sha256=plan.config_sha256,
-        confirm=lambda guest: True,  # the CT was just applied to: the ID says which one it is
+        confirm=lambda guest: True,  # the guest was just applied to: the ID says which one it is
+        guest_type=kind,
     )
     if not second.ok:
         reporter(render_plan(second, color=reporter.color))
@@ -249,9 +258,9 @@ def apply_again(
         return 1
     result = _apply(second, node, False, options.confirm, reporter, snapshots)
     if result.remaining:
-        _report_remaining(result, reporter, " more")
+        _report_remaining(result, reporter, " more", _noun(plan))
         return 1
-    reporter(f"\nApplied {result.executed} more step(s). CT {result.vmid} now matches the configuration.")
+    reporter(f"\nApplied {result.executed} more step(s). {_noun(plan)} {result.vmid} now matches the configuration.")
     return 0
 
 

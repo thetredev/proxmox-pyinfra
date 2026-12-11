@@ -399,11 +399,6 @@ def _diff_lxc(
                 changes.append(Change(path, OP_CHANGE, list(old), list(rules)))
 
 
-def touched_options(changes: list[Change]) -> set[str]:
-    """The top-level options (``rootfs``, ``network``, ...) that the changes touch."""
-    return {re.split(r"[.\[]", change.path, maxsplit=1)[0] for change in changes}
-
-
 def reboot_note(path: str) -> str | None:
     """What applying a change to ``path`` needs of a running CT, or None if it applies live."""
     option = re.split(r"[.\[]", path, maxsplit=1)[0]

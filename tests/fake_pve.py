@@ -145,7 +145,7 @@ class FakeApi:
         if method == "GET" and key not in self.responses:
             derived = _CURRENT.fullmatch(path)
             if derived and "cluster/resources" in self.responses:
-                return self._current(int(derived[1]))
+                return self._current(int(derived[2]), derived[1])
             raise ResourceException(404, "Not Found", f"no such path: {path}")
         value = self.responses.get(key)
         if callable(value):
@@ -156,8 +156,8 @@ class FakeApi:
             self.on_write(method, path, params)
         return copy.deepcopy(value)
 
-    def _current(self, vmid: int) -> dict[str, Any]:
-        """``status/current`` of a CT that the test did not script: what the cluster list says."""
+    def _current(self, vmid: int, kind: str = "lxc") -> dict[str, Any]:
+        """``status/current`` of a guest that the test did not script: what the cluster list says."""
         listed = self.responses["cluster/resources"]
         listed = listed(type="vm") if callable(listed) else listed
         if isinstance(listed, Exception):
@@ -166,12 +166,12 @@ class FakeApi:
             if item.get("vmid") == vmid:
                 return {"vmid": vmid, "name": item.get("name"), "status": item.get("status")}
         raise ResourceException(
-            500, "Internal Server Error", f"Configuration file 'nodes/pve/lxc/{vmid}.conf' does not exist"
+            500, "Internal Server Error", f"Configuration file 'nodes/pve/{kind}/{vmid}.conf' does not exist"
         )
 
 
-# A CT's own state: unless a test scripts it, FakeApi answers it from the cluster resources.
-_CURRENT = re.compile(r"nodes/[^/]+/lxc/([0-9]+)/status/current")
+# A guest's own state: unless a test scripts it, FakeApi answers it from the cluster resources.
+_CURRENT = re.compile(r"nodes/[^/]+/(lxc|qemu)/([0-9]+)/status/current")
 
 
 def forbidden(path: str = "") -> ResourceException:
@@ -224,6 +224,47 @@ def alma_responses(*, node: str = "pve", vmid: int = 100) -> dict[str, Any]:
     return responses
 
 
+# VM 200 "debian" exactly as the Proxmox API returns it for tests/vm/debian.hcl (plus the values Proxmox generates
+# itself: the volume names, the CD-ROM drive, the generated IDs, the digest).
+DEBIAN_CONFIG: dict[str, Any] = {
+    "acpi": 1,
+    "agent": "1",
+    "bios": "ovmf",
+    "boot": "order=scsi0;net0",
+    "cores": 2,
+    "cpu": "host",
+    "description": "Debian lab VM\n",
+    "digest": "vm-digest-1",
+    "efidisk0": "vmdata:vm-200-disk-0,efitype=4m,pre-enrolled-keys=1,size=4M",
+    "ide2": "none,media=cdrom",
+    "machine": "q35",
+    "memory": 2048,
+    "meta": "creation-qemu=9.0.2,ctime=1765000000",
+    "name": "debian",
+    "net0": "virtio=BC:24:11:AA:BB:01,bridge=vmbr0,firewall=1",
+    "onboot": 1,
+    "ostype": "l26",
+    "scsi0": "vmdata:vm-200-disk-1,discard=on,iothread=1,size=32G",
+    "scsihw": "virtio-scsi-single",
+    "smbios1": "uuid=5e9b3c9a-7b3c-4f4e-8f3a-0a1b2c3d4e5f",
+    "tags": "debian;lab",
+    "vmgenid": "0b2c4d6e-8f10-4a2b-9c3d-5e7f9a1b3c5d",
+}
+
+DEBIAN_RULES: list[dict[str, Any]] = [
+    {
+        "pos": 0,
+        "type": "in",
+        "action": "ACCEPT",
+        "iface": "net0",
+        "proto": "tcp",
+        "dport": "22",
+        "log": "nolog",
+        "enable": 1,
+        "digest": "r",
+    }
+]
+
 # The config file of CT 100 "alma" on the node: what the API shows, plus the raw lxc.* lines of
 # tests/ct/almalinux.hcl, then a snapshot section that must never be touched.
 ALMA_CONF = """\
@@ -242,6 +283,45 @@ lxc.cgroup2.devices.allow: c 226:0 rw
 snaptime: 1765000000
 """
 NEW_CONF = "arch: amd64\nhostname: alma\nostype: centos\n"  # a CT that was just created
+
+
+def vm_node_responses(*, node: str = "pve") -> dict[str, Any]:
+    """A node with the storages, bridges and disk image the debian VM needs."""
+    responses = node_responses(node=node)
+    responses[f"nodes/{node}/storage"] = [
+        {"storage": "local", "content": "iso,vztmpl,backup,snippets,import", "enabled": 1},
+        {"storage": "vmdata", "content": "images,rootdir", "enabled": 1},
+        {"storage": "isos", "content": "iso", "enabled": 1},
+    ]
+
+    def local_content(content: str | None = None, **_: Any) -> list[dict[str, str]]:
+        if content == "import":
+            return [{"volid": "local:import/debian-13-genericcloud-amd64.qcow2", "content": "import"}]
+        return []
+
+    responses[f"nodes/{node}/storage/local/content"] = local_content
+    responses[f"nodes/{node}/storage/vmdata/content"] = [
+        {"volid": "vmdata:vm-200-disk-0"},
+        {"volid": "vmdata:vm-200-disk-1"},
+        {"volid": "vmdata:vm-205-disk-1"},
+        {"volid": "vmdata:vm-205-disk-2"},
+    ]
+    return responses
+
+
+def debian_responses(*, node: str = "pve", vmid: int = 200) -> dict[str, Any]:
+    """A node on which VM ``vmid`` "debian" exists and matches tests/vm/debian.hcl."""
+    responses = vm_node_responses(node=node)
+    base = f"nodes/{node}/qemu/{vmid}"
+    responses["cluster/resources"] = [
+        {"type": "qemu", "vmid": vmid, "name": "debian", "node": node, "status": "running"}
+    ]
+    responses[f"{base}/config"] = copy.deepcopy(DEBIAN_CONFIG)
+    responses[f"{base}/firewall/options"] = {"enable": 1, "digest": "fw-digest-1"}
+    responses[f"{base}/firewall/rules"] = copy.deepcopy(DEBIAN_RULES)
+    responses[f"{base}/firewall/aliases"] = []
+    responses[f"{base}/firewall/ipset"] = []
+    return responses
 
 
 class FakeShell:

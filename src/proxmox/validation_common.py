@@ -156,12 +156,13 @@ def is_clean_absolute_path(path: str) -> bool:
 # --- names, network devices and other values every kind of guest has ------------------------
 
 
-def validate_hostname(value: Any) -> None:
-    hostname = check_str("config", "hostname", value)
+def validate_hostname(value: Any, key: str = "hostname") -> None:
+    """A DNS name: dot-separated labels of letters, digits and hyphens (``key`` is the option that holds it)."""
+    hostname = check_str("config", key, value)
     labels = hostname.split(".")
     if len(hostname) > MAX_DOMAIN_LENGTH or not all(DOMAIN_LABEL.fullmatch(x) for x in labels):
         raise ConfigError(
-            f"config: hostname must consist of letters, digits and hyphens "
+            f"config: {key} must consist of letters, digits and hyphens "
             f"(dot-separated labels of at most 63 characters), got {value!r}"
         )
 
