@@ -214,10 +214,21 @@ bootstrap {
     timeout = 60
   }
 
+  # prepend, then the list, then append (the lists of every included file are added up)
+  chroot_prepend = ["echo before the chroot list"]
+
   chroot = [
     <<-EOT
     echo "{{ GREETING }}"
     dnf -y install epel-release
+    EOT
+  ]
+
+  chroot_append = ["echo after the chroot list"]
+
+  boot_prepend = [
+    <<-EOT
+    echo "{{ PORT }}"
     EOT
   ]
 
@@ -226,4 +237,6 @@ bootstrap {
     systemctl enable --now chronyd
     EOT
   ]
+
+  boot_append = ["systemctl is-active chronyd"]
 }

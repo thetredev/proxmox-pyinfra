@@ -2312,3 +2312,14 @@ def test_variable_values_become_text():
         "C": "7",
         "D": "x",
     }
+
+
+@pytest.mark.parametrize("key", ["chroot_prepend", "chroot_append", "boot_prepend", "boot_append"])
+def test_the_prepend_and_append_scripts_are_checked_like_the_others(key):
+    validate_ct_config(bootstrap_config(**{key: ["true"]}))
+    with pytest.raises(ConfigError, match=f"bootstrap: {key} #1 is empty"):
+        validate_ct_config(bootstrap_config(**{key: [" "]}))
+    with pytest.raises(ConfigError, match=rf"{key} #2 uses .*defined: none"):
+        validate_ct_config(bootstrap_config(**{key: ["true", "{{ B }}"]}))
+    with pytest.raises(ConfigError, match=f"bootstrap: {key} must be a list"):
+        validate_ct_config(bootstrap_config(**{key: "true"}))

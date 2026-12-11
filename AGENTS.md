@@ -178,7 +178,7 @@ For a new HCL option, check each of these and add tests in the matching test fil
 
 1. `schema.py`: the `Option` in its table (`TOP_LEVEL` or the block's), in documentation order: kind, API name, default, reset value (`SAME`, `None` to remove, `NEVER`), `create_only`, `reboot`, `tool`. The allowed keys of `ct_validation`, the defaults/reset tables and `_REBOOT_OPTIONS` of `ct_model`, the API names of `ct_params` (also the parameters a step may carry) and the reading in `config_from_api` follow from it.
 2. `ct_validation.py`: the value rules.
-3. `ct.py`: `_BLOCKS` if it is a block (how includes merge it: `single`, `labelled`, `repeated`; nested blocks go in the inner dict, e.g. `bootstrap` → `internet`).
+3. `ct.py`: `_BLOCKS` if it is a block (how includes merge it: `single`, `labelled`, `repeated`; nested blocks go in the inner dict, e.g. `bootstrap` → `internet`; a list of strings inside it is `accumulate`d, i.e. added up across includes, as `bootstrap`'s `chroot_prepend` / `chroot_append` / `boot_prepend` / `boot_append` are; `canonicalize` puts them around `chroot` / `boot`).
 4. `ct_model.py`: `canonicalize`; `config_from_api` only if the kind's conversion (`_from_api`) does not fit; `diff_config` for a new kind of block.
 5. `ct_params.py`: how it goes into the create and update parameters; `_STEP_SHAPES` for a new API path.
 6. `ct_checks.py`: a check, if the value refers to something on the node.

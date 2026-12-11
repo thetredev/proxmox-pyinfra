@@ -728,6 +728,29 @@ created, never for an existing one, unless you pass `--bootstrap`.
 
 The block is not part of the CT's configuration and is never compared with the node.
 
+### Adding scripts from included files
+
+`chroot` and `boot` are replaced by the including file, as every list is. To add scripts to the ones of an
+included template instead, use `chroot_prepend` and `chroot_append` (and `boot_prepend` and `boot_append`):
+the scripts of every file are added up in the order the files are read, and they run as the prepended
+ones, then the list, then the appended ones.
+
+```hcl
+# base.hcl: a template for every CT
+bootstrap {
+  chroot_prepend = ["dnf -y update"]
+  chroot         = ["dnf -y install chrony"]
+}
+
+# web.hcl
+includes = ["base.hcl"]
+hostname = "web"
+bootstrap {
+  chroot_append = ["dnf -y install nginx"]  # runs after the template's scripts
+  boot_append   = ["systemctl enable --now nginx"]
+}
+```
+
 ### Variables
 
 Values a script needs go into `variables`; `{{ NAME }}` in a `chroot` or `boot` script is replaced by

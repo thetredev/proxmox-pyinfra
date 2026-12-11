@@ -10,6 +10,7 @@ import hcl2
 from hcl2.utils import SerializationOptions
 from lark.exceptions import LarkError
 
+from proxmox import schema
 from proxmox.config import ConfigError
 from proxmox.ct_validation import validate_ct_config
 
@@ -130,7 +131,9 @@ def _parse(path: Path, content: bytes) -> dict[str, Any]:
 # How the blocks of a config merge: ``single`` (at most one: the bodies are merged, key by key),
 # ``labelled`` (``name "label" {}``: blocks with the same label are merged, others are added) and
 # ``repeated`` (every block counts: the later ones are appended). The inner dict names the blocks
-# inside such a block. Everything else (attributes, lists, maps) is replaced by the later file.
+# inside such a block, and, with ``accumulate``, the lists inside it whose items are added up (lists of
+# strings, such as the ``*_prepend`` / ``*_append`` scripts of ``bootstrap``). Everything else (attributes,
+# other lists, maps) is replaced by the later file.
 _BLOCKS: dict[str, tuple[str, dict[str, Any]]] = {
     "features": ("single", {}),
     "cpu": ("single", {}),
@@ -138,7 +141,13 @@ _BLOCKS: dict[str, tuple[str, dict[str, Any]]] = {
     "startup": ("single", {}),
     "rootfs": ("single", {}),
     "dns": ("single", {}),
-    "bootstrap": ("single", {"internet": ("single", {})}),
+    "bootstrap": (
+        "single",
+        {
+            "internet": ("single", {}),
+            **{name: ("accumulate", {}) for name in schema.BOOTSTRAP_EXTRA},
+        },
+    ),
     "lxc": ("single", {"cgroup2": ("single", {})}),
     "mount_point": ("labelled", {}),
     "device": ("labelled", {}),
@@ -170,7 +179,9 @@ def _merge(base: dict[str, Any], over: dict[str, Any], blocks: dict[str, Any]) -
         value = copy.deepcopy(original)
         kind, inner = blocks.get(key, (None, {}))
         current = result.get(key)
-        if kind is None or not _is_block_list(current) or not _is_block_list(value):
+        if kind == "accumulate" and isinstance(current, list) and isinstance(value, list):
+            result[key] = current + value
+        elif kind is None or not _is_block_list(current) or not _is_block_list(value):
             result[key] = value  # an attribute, or something validation will complain about
         elif kind == "single":
             if len(current) == 1 and len(value) == 1:

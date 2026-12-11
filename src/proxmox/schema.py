@@ -230,8 +230,11 @@ IPSET = ("comment", "entry")
 IPSET_ENTRY = ("cidr", "nomatch", "comment")
 LXC = ("cgroup2",)
 CGROUP2 = ("devices_allow", "devices_deny")
-BOOTSTRAP_SCRIPTS = ("chroot", "boot")
-BOOTSTRAP = (*BOOTSTRAP_SCRIPTS, "variables", "timeout", "internet")
+BOOTSTRAP_SCRIPTS = ("chroot", "boot")  # the scripts that run, in this order
+# Scripts put before / after the ones above, for an included file's list that is not replaced: the lists of every
+# file are added up (see ct._BLOCKS), and the scripts run as prepend, then the list, then append.
+BOOTSTRAP_EXTRA = ("chroot_prepend", "chroot_append", "boot_prepend", "boot_append")
+BOOTSTRAP = (*BOOTSTRAP_SCRIPTS, *BOOTSTRAP_EXTRA, "variables", "timeout", "internet")
 INTERNET = ("check", "host", "timeout")
 
 # The options of each block, by the block's name.

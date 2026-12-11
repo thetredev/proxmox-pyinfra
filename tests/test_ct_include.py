@@ -396,3 +396,46 @@ def test_the_config_and_its_digest_come_from_one_read_of_every_file(write, monke
     assert config == {"hostname": "x", "ostype": "centos"}
     assert sorted(reads) == ["m.hcl", "t.hcl"]  # each file once
     assert digest == config_digest(main)
+
+
+def test_prepend_and_append_scripts_of_every_file_are_added_up_and_the_lists_are_replaced(write):
+    write(
+        "base.hcl",
+        'bootstrap {\n  chroot_prepend = ["base-first"]\n  chroot = ["base"]\n  boot_append = ["base-last"]\n}\n',
+    )
+    write(
+        "mid.hcl",
+        'includes = ["base.hcl"]\nbootstrap {\n  chroot_prepend = ["mid-first"]\n  chroot_append = ["mid"]\n}\n',
+    )
+    main = write(
+        "main.hcl",
+        'includes = ["mid.hcl"]\nhostname = "x"\nbootstrap {\n  boot = ["own"]\n  boot_append = ["own-last"]\n}\n',
+    )
+
+    merged = load_ct_config(main)["bootstrap"][0]
+
+    assert merged["chroot_prepend"] == ["base-first", "mid-first"]  # added up, the earlier file first
+    assert merged["chroot_append"] == ["mid"]
+    assert merged["chroot"] == ["base"]
+    assert merged["boot"] == ["own"]
+    assert merged["boot_append"] == ["base-last", "own-last"]
+
+
+def test_a_script_list_that_is_not_a_list_is_replaced_not_added_up():
+    merged = merge_configs(
+        {"bootstrap": [{"chroot_append": ["a"]}]},
+        {"bootstrap": [{"chroot_append": "not a list"}]},
+    )
+    assert merged == {"bootstrap": [{"chroot_append": "not a list"}]}
+
+
+def test_the_canonical_form_runs_prepended_then_listed_then_appended_scripts(write):
+    main = write(
+        "m.hcl",
+        'hostname = "x"\nbootstrap {\n  chroot_append = ["3"]\n  chroot = ["2"]\n  chroot_prepend = ["1"]\n'
+        '  boot_append = ["c"]\n}\n',
+    )
+
+    canonical = canonicalize(load_ct_config(main))["bootstrap"]
+
+    assert canonical == {"chroot": ["1", "2", "3"], "boot": ["c"]}

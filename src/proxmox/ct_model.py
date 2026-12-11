@@ -145,7 +145,11 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
         out["lxc"] = _canonical_lxc(config["lxc"][0])
     if "bootstrap" in config:
         body = config["bootstrap"][0]
-        bootstrap: dict[str, Any] = {key: list(body.get(key, [])) for key in ("chroot", "boot")}
+        # the scripts that run: prepended ones, then the list itself, then the appended ones
+        bootstrap: dict[str, Any] = {
+            key: [*body.get(f"{key}_prepend", []), *body.get(key, []), *body.get(f"{key}_append", [])]
+            for key in schema.BOOTSTRAP_SCRIPTS
+        }
         if "variables" in body:
             bootstrap["variables"] = dict(sorted(check_variables(body["variables"]).items()))
         if "timeout" in body:

@@ -1310,6 +1310,12 @@ line by line while it runs.
            the value ends with one; `\-`: none; `+`: all) and an indentation digit 1\-9 (leading spaces
            to remove from every line), e.g. `{{ NAME >\- }}`, `{{ NAME |2+ }}`. An HCL heredoc has no
            line break at its end. For a list as a heredoc: `dnf \-y install {{ PACKAGES > }}`.
+  chroot_prepend, chroot_append, boot_prepend, boot_append
+           more scripts (lists like `chroot` and `boot`). They are added to the list of the same
+           kind: the scripts run as the prepended ones, then `chroot` (or `boot`), then the
+           appended ones. Across `includes` they are ADDED UP, in the order the files are read
+           (unlike `chroot` and `boot`, which the including file replaces), so a template can
+           add scripts without the file that uses it having to copy the template's list.
   timeout  seconds each script may run (1 \- 86400); a script that runs longer stops the apply
            with an error (it may go on running on the node). Default: 1800.
   internet { }  (optional block, for `boot` only) make the CT prove internet access first:
@@ -1341,17 +1347,21 @@ An unprivileged CT's ID range for systemd\-nspawn comes from its lxc.idmap lines
 #     host    = "google.com"
 #     timeout = 300
 #   }
+#   chroot_prepend = ["dnf \-y update"]
 #   chroot = [
 #     <<\-EOT
 #     dnf \-y install epel\-release
 #     EOT
 #   ]
+#   chroot_append = ["dnf \-y install chrony"]
+#   boot_prepend = ["echo booting"]
 #   boot = [
 #     <<\-EOT
 #     echo "server {{ NTP_SERVER }} iburst" >> /etc/chrony.conf
 #     systemctl enable \-\-now chronyd
 #     EOT
 #   ]
+#   boot_append = ["chronyc tracking"]
 # }
 .fi
 .SH "CONFIGURATION FILE vm.hcl"
