@@ -1,9 +1,10 @@
-"""``proxmox ct init``: a starting point for a new CT: its HCL2 file and an infra directory for pyinfra.
+"""``proxmox ct init`` and ``proxmox vm init``: a starting point for a new CT or VM.
 
-Creates ``<dir>/<name>.hcl`` (a minimal CT definition that passes ``proxmox ct validate``; the values
-that depend on your node are marked) and ``<dir>/infra/deploy.py`` (a minimal, idempotent pyinfra
-deploy for ``proxmox ct configure``). Nothing that already exists is overwritten: an existing
-``<name>.hcl`` is an error, an existing ``infra/deploy.py`` is kept.
+``scaffold_ct`` creates ``<dir>/<name>.hcl`` (a minimal CT definition that passes ``proxmox ct validate``; the
+values that depend on your node are marked) and ``<dir>/infra/deploy.py`` (a minimal, idempotent pyinfra deploy
+for ``proxmox ct configure``). ``scaffold_vm`` creates only ``<dir>/<name>.hcl`` (there is no ``vm configure``
+yet). Nothing that already exists is overwritten: an existing ``<name>.hcl`` is an error, an existing
+``infra/deploy.py`` is kept.
 """
 
 import re
@@ -12,7 +13,7 @@ from importlib.metadata import requires
 from pathlib import Path
 
 from proxmox.config import ConfigError
-from proxmox.ct_validation import validate_hostname
+from proxmox.validation_common import validate_hostname
 
 INFRA_DIR = "infra"
 DEPLOY_FILE = "deploy.py"
@@ -53,6 +54,46 @@ network "net0" {{
   # CHANGE: the bridge of your node.
   bridge = "vmbr0"
   ip     = "dhcp"
+}}
+"""
+
+VM_TEMPLATE = """\
+# {name}: a virtual machine managed by `proxmox vm plan|apply`. Every option is documented in configs/vm.hcl
+# of the proxmox-cli repository and in `proxmox doc`.
+#
+#   proxmox vm validate {name}.hcl
+#   proxmox vm plan {name}.hcl
+#   proxmox vm apply {name}.hcl --plan --boot   # create it and start it
+
+name            = "{name}"
+ostype          = "l26"
+scsi_controller = "virtio-scsi-single"
+boot            = true
+
+cpu {{
+  cores = 2
+  type  = "host"
+}}
+
+memory {{
+  dedicated = 2048
+}}
+
+agent {{
+  enabled = true
+}}
+
+disk "scsi0" {{
+  # CHANGE: a storage on your node that holds VM disks, and an image on a storage that holds
+  # `import` content (the node's web interface: Storage > Import, or a download there).
+  storage     = "local-lvm"
+  import_from = "local:import/debian-13-genericcloud-amd64.qcow2"
+  size        = "16G"
+}}
+
+network "net0" {{
+  # CHANGE: the bridge of your node.
+  bridge = "vmbr0"
 }}
 """
 
@@ -99,6 +140,16 @@ def pyinfra_requirement() -> str:
 class Created:
     path: Path
     kept: bool  # True: it existed and was left alone
+
+
+def scaffold_vm(name: str, directory: Path) -> list[Created]:
+    """Write ``<directory>/<name>.hcl``; ConfigError for an invalid name or an existing file."""
+    validate_hostname(name, "name")
+    config = directory / f"{name}.hcl"
+    if config.exists():
+        raise ConfigError(f"{config} already exists; choose another --name or remove the file")
+    config.write_text(VM_TEMPLATE.format(name=name), encoding="utf-8")
+    return [Created(config, False)]
 
 
 def scaffold_ct(name: str, directory: Path) -> list[Created]:

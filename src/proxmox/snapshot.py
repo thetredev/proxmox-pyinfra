@@ -16,14 +16,16 @@ ours on top of them; "nested" only describes the snapshots of this tool.
 """
 
 import argparse
+import logging
 import re
 import time
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
-from proxmox.ct_state import KIND_CT, GuestKind, guest_path
+from proxmox.ct_state import KIND_CT, KIND_VM, GuestKind, guest_path
+from proxmox.destroy import referenced_disks
 from proxmox.pve import Api
 from proxmox.report import Progress, sanitize
 from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing, api_errors, run_task
@@ -31,6 +33,38 @@ from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing, api_errors, run_ta
 SNAPSHOT_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,39}")  # what Proxmox accepts
 NAME_PREFIX = "proxmox"
 CURRENT = "current"  # the pseudo entry of the snapshot list that is the CT's present state
+
+logger = logging.getLogger(__name__)
+
+# Storage types whose volumes can always be snapshotted, and the ones that never can; a file based storage
+# (directory, NFS, CIFS, ...) can for a VM disk in the qcow2 format only. Any other type is assumed to work:
+# if it does not, the snapshot fails and says why.
+SNAPSHOT_TYPES = frozenset({"zfspool", "lvmthin", "rbd", "btrfs"})
+NO_SNAPSHOT_TYPES = frozenset({"lvm", "iscsi", "iscsidirect", "pbs", "zfs"})
+FILE_TYPES = frozenset({"dir", "nfs", "cifs", "glusterfs", "cephfs"})
+
+
+def unsnapshottable(api: Api, node: str, kind: str, vmid: int) -> list[str]:
+    """What keeps the guest from being snapshotted: ``key: volume (reason)`` for each disk on a storage that cannot.
+
+    Empty if every disk can be, or if that cannot be told (the config or the storages cannot be read, a storage
+    of a type this does not know): then the snapshot is simply tried.
+    """
+    try:
+        config = api(guest_path(node, kind, vmid, "config")).get() or {}
+        storages = {item.get("storage"): item.get("type") for item in api(f"nodes/{node}/storage").get() or []}
+    except api_errors():
+        return []
+    found = []
+    for key, volume in referenced_disks(config, kind):
+        storage, _, name = volume.partition(":")
+        type_ = storages.get(storage)
+        if type_ in NO_SNAPSHOT_TYPES:
+            found.append(f"{key}: {volume} (a {type_} storage has no snapshots)")
+        elif type_ in FILE_TYPES and not (kind == KIND_VM and name.endswith(".qcow2")):
+            reason = "only qcow2 disks" if kind == KIND_VM else "no volumes of a CT"
+            found.append(f"{key}: {volume} (a {type_} storage can snapshot {reason})")
+    return found
 
 
 def oldest_first(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -100,6 +134,7 @@ class Snapshots:
         self.node: str | None = None
         self.vmid: int | None = None
         self.kept: list[str] = []  # snapshots this run made and has not removed (oldest first)
+        self._checked = False  # whether the guest's storages were asked about snapshots
         self._stamp: str | None = None
         self._count = 0
 
@@ -108,6 +143,7 @@ class Snapshots:
     def bind(self, node: str | None, vmid: int) -> None:
         """Say which CT the snapshots are of (a new CT only has an ID once the apply has chosen it)."""
         self.node, self.vmid = node, vmid
+        self._checked = False
 
     def _path(self, *more: str) -> str:
         if self.node is None or self.vmid is None:
@@ -169,9 +205,30 @@ class Snapshots:
 
     def around(self, what: str) -> AbstractContextManager[Attempt]:
         """Take a snapshot, then (on success, unless nested) remove it again. See the module text."""
-        if not self.options.enabled:
+        if not self.active():
             return nullcontext(Attempt(None))
         return self._around(what)
+
+    def active(self) -> bool:
+        """Whether changes are snapshotted: on unless ``--snapshots off`` or a disk's storage cannot snapshot."""
+        if self.options.enabled and not self._checked:
+            self._turn_off_if_unsupported()
+        return self.options.enabled
+
+    def _turn_off_if_unsupported(self) -> None:
+        """Continue without snapshots (as with ``--snapshots off``) if a disk of the guest is on a storage without."""
+        if self.node is None or self.vmid is None:
+            return
+        self._checked = True
+        found = unsnapshottable(self.api, self.node, self.kind, self.vmid)
+        if found:
+            self.options = replace(self.options, enabled=False)
+            logger.warning(
+                "%s %s cannot be snapshotted, so this continues without snapshots, as if --snapshots off was given: %s",
+                self.noun,
+                self.vmid,
+                "; ".join(found),
+            )
 
     @contextmanager
     def _around(self, what: str) -> Generator[Attempt]:

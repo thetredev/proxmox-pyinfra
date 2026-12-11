@@ -32,7 +32,7 @@ from proxmox.cli.prompts import (
 from proxmox.config import ConfigError, Settings
 from proxmox.configure import VIA_PCT, NodeLogin, check_infra_dir, find_ct
 from proxmox.ct import load_ct_config
-from proxmox.ct_hcl import Rendered, render_ct
+from proxmox.ct_hcl import Rendered
 from proxmox.ct_model import canonicalize
 from proxmox.ct_state import KIND_CT, Guest, GuestKind, GuestStatus, PveReader
 from proxmox.destroy import destroy_ct, referenced_disks
@@ -53,10 +53,10 @@ from proxmox.plan_model import CHECK_FAILED, Check
 from proxmox.plan_render import headline, render_checks, render_plan, summary
 from proxmox.planfile import dumps, load_key, load_or_create_key, read_plan, read_plan_stream, write_plan
 from proxmox.power import SHUTDOWN, START, STOP, power_ct, stop_ct
-from proxmox.pve import Api, create_client, get_version
+from proxmox.pve import create_client, get_version
 from proxmox.remote import run_in_ct
 from proxmox.report import Reporter, hide_secrets, sanitize, use_color
-from proxmox.scaffold import scaffold_ct
+from proxmox.scaffold import scaffold_ct, scaffold_vm
 from proxmox.selection import Selection
 from proxmox.selfcheck import check_setup, lab_facts, openssh_probe, sshd_journal
 from proxmox.snapshot import SnapshotOptions, Snapshots, describe
@@ -201,23 +201,22 @@ def _require_file(path: Path) -> None:
 
 
 def run_init(args: argparse.Namespace, reporter: Reporter) -> int:
-    """``proxmox ct init``: write ``NAME.hcl`` and ``infra/deploy.py`` into the directory."""
-    if args.type != "ct":
-        raise ConfigError("only containers (--type ct) are managed so far; --type vm is not implemented yet")
+    """``proxmox ct init`` / ``vm init``: write ``NAME.hcl`` (and a CT's ``infra/deploy.py``) into the directory."""
+    command = GuestKind(args.kind).command
     args.dir.mkdir(parents=True, exist_ok=True)
-    for created in scaffold_ct(args.name, args.dir):
+    for created in (scaffold_ct if args.kind == KIND_CT else scaffold_vm)(args.name, args.dir):
         reporter(f"{'Kept (exists)' if created.kept else 'Created'} {created.path}")
     reporter(
         f"Next: edit the CHANGE lines of {args.dir / (args.name + '.hcl')}, then "
-        f"`proxmox ct validate`, `proxmox ct plan` and `proxmox ct apply --plan`."
+        f"`proxmox {command} validate`, `proxmox {command} plan` and `proxmox {command} apply --plan`."
     )
     return 0
 
 
 def run_list(args: argparse.Namespace, reporter: Reporter) -> int:
-    """``proxmox ct list``: the containers of the node (not the virtual machines), by ID."""
+    """``proxmox ct list`` / ``vm list``: the guests of that kind on the node, by ID."""
     client = connect(Settings.from_env(), with_shell=False).client
-    guests = sorted((guest for guest in PveReader(client).guests() if guest.is_ct), key=lambda guest: guest.vmid)
+    guests = sorted((g for g in PveReader(client).guests() if g.kind == args.kind), key=lambda guest: guest.vmid)
     if args.json:
         rows = [{"id": g.vmid, "name": g.name, "status": g.status, "node": g.node} for g in guests]
         print(json.dumps(rows, indent=2))
@@ -229,7 +228,7 @@ def run_list(args: argparse.Namespace, reporter: Reporter) -> int:
         for row in table:
             print("  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip())
     else:
-        reporter("No containers.")
+        reporter("No containers." if args.kind == KIND_CT else "No virtual machines.")
     return 0
 
 
@@ -249,37 +248,37 @@ def _options_note(args: argparse.Namespace) -> list[str]:
 
 
 def _live_definition(args: argparse.Namespace, reporter: Reporter) -> tuple[Guest, Rendered]:
-    """The CT of ``args.ct`` as HCL2 text; what could not be read or written is reported as a warning."""
-    node = connect(Settings.from_env(), with_shell=True)
+    """The CT or VM of ``args.guest`` as HCL2 text; what could not be read or written is reported as a warning."""
+    kind = _kind(args)
+    node = connect(Settings.from_env(), with_shell=kind.kind == KIND_CT)  # only a CT's raw lxc options need SSH
     reader = PveReader(node.client, node.shell)
-    reference = args.ct
-    guest = find_ct(
-        reader,
-        vmid=reference if isinstance(reference, int) else None,
-        hostname=None if isinstance(reference, int) else reference,
-        node=None,
-    )
+    guest = _the_guest(args, reader)
     with_lxc = node.shell is not None
     try:
-        current = reader.read_ct(guest, with_firewall=True, with_lxc=with_lxc)
+        current = kind.read_current(reader, guest, with_firewall=True, with_lxc=with_lxc)
     except ResourceException as exc:  # a token without the right to see the firewall
         reporter(
             f"warning: the firewall could not be read ({exc.status_code} {exc.status_message}; does the token have "
             "VM.Audit?): it is not in the definition"
         )
-        current = reader.read_ct(guest, with_firewall=False, with_lxc=with_lxc)
-    if not with_lxc:
+        current = kind.read_current(reader, guest, with_firewall=False, with_lxc=with_lxc)
+    if kind.kind == KIND_CT and not with_lxc:
         reporter("warning: raw lxc options are not in the definition: they are read over SSH (set PROXMOX_SSH_PUBKEY)")
-    rendered = render_ct(
+    command = GuestKind(guest.kind).command
+    missing = (
+        "ostemplate, password, ssh_public_keys (a new CT from this file needs them)."
+        if kind.kind == KIND_CT
+        else "the image a disk was imported from (a new VM from this file needs a disk source)."
+    )
+    rendered = kind.render_hcl(
         current.canonical,
         vmid=guest.vmid,
         unique=args.unique,
         with_defaults=args.with_defaults,
         header=[
-            f"{guest.label} on node {guest.node}, as `proxmox ct show` / `ct import` found it.",
+            f"{guest.label} on node {guest.node}, as `proxmox {command} show` / `{command} import` found it.",
             "",
-            "Review it before use. Not here, because the node does not report it: ostemplate, password,",
-            "ssh_public_keys (a new CT from this file needs them).",
+            f"Review it before use. Not here, because the node does not report it: {missing}",
             *_options_note(args),
         ],
     )
@@ -289,7 +288,7 @@ def _live_definition(args: argparse.Namespace, reporter: Reporter) -> tuple[Gues
 
 
 def run_show(args: argparse.Namespace, reporter: Reporter) -> int:
-    """``proxmox ct show``: the live CT as an HCL2 definition on standard output."""
+    """``proxmox ct show`` / ``vm show``: the live CT or VM as an HCL2 definition on standard output."""
     print(_live_definition(args, reporter)[1].text, end="")
     return 0
 
@@ -298,14 +297,17 @@ _FILE_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 
 
 def run_import(args: argparse.Namespace, reporter: Reporter) -> int:
-    """``proxmox ct import``: the live CT as an HCL2 file (never over an existing one)."""
+    """``proxmox ct import`` / ``vm import``: the live CT or VM as an HCL2 file (never over an existing one)."""
     guest, rendered = _live_definition(args, reporter)
-    name = guest.name if guest.name and _FILE_SAFE_NAME.fullmatch(guest.name) else f"ct-{guest.vmid}"
+    command = GuestKind(guest.kind).command
+    name = guest.name if guest.name and _FILE_SAFE_NAME.fullmatch(guest.name) else f"{command}-{guest.vmid}"
     path = args.output if args.output is not None else Path(f"{name}.hcl")
     if path.exists():
         raise ConfigError(f"{path} already exists and is not overwritten; choose another file with --output")
     path.write_text(rendered.text, encoding="utf-8")
-    reporter(f"Wrote {path} from {guest.label}. Check it with `proxmox ct validate` and `proxmox ct plan`.")
+    reporter(
+        f"Wrote {path} from {guest.label}. Check it with `proxmox {command} validate` and `proxmox {command} plan`."
+    )
     return 0
 
 
@@ -564,60 +566,63 @@ def run_destroy(args: argparse.Namespace, reporter: Reporter) -> int:
 
 
 def run_power(args: argparse.Namespace, reporter: Reporter) -> int:
-    """``proxmox ct start|shutdown|stop|restart <id>``."""
+    """``proxmox ct|vm start|shutdown|stop|restart <id>``."""
     options = snapshot_options(args)
     client = connect(Settings.from_env(), with_shell=False).client
     reader = PveReader(client)
-    guest = reader.with_current_status(find_ct(reader, vmid=args.id, hostname=None, node=None))
-    snapshots = Snapshots(client, options=options, progress=reporter)
+    guest = reader.with_current_status(find_ct(reader, vmid=args.id, hostname=None, node=None, kind=args.kind))
+    snapshots = Snapshots(client, options=options, progress=reporter, kind=guest.kind)
     snapshots.bind(guest.node, guest.vmid)
 
     shutdown_timeout = getattr(args, "timeout", None)  # ct shutdown / restart only
 
     def power() -> int:
         if _power_changes_nothing(guest, args.action):
-            power_ct(client, guest, args.action, progress=reporter)  # says that there is nothing to do
+            power_ct(client, guest, args.action, progress=reporter, kind=guest.kind)  # says nothing is to do
             return 0
-        with snapshots.around(f"{args.action} of the CT"):
-            power_ct(client, guest, args.action, progress=reporter, shutdown_timeout=shutdown_timeout)
+        with snapshots.around(f"{args.action} of the {guest.noun}"):
+            power_ct(client, guest, args.action, progress=reporter, shutdown_timeout=shutdown_timeout, kind=guest.kind)
         return 0
 
     return snapshots.run(power)
 
 
 def _power_changes_nothing(guest: Guest, action: str) -> bool:
-    """A CT that already is as the action wants it is not changed, so it gets no snapshot."""
+    """A guest that already is as the action wants it is not changed, so it gets no snapshot."""
     if action == START:
         return guest.status == GuestStatus.RUNNING
     return action in (SHUTDOWN, STOP) and guest.status == GuestStatus.STOPPED
 
 
-def _the_ct(args: argparse.Namespace, client: Api) -> Guest:
-    reference = args.ct
+def _the_guest(args: argparse.Namespace, reader: PveReader) -> Guest:
+    """The CT or VM (by the command's kind) that ``args.guest`` names by ID or name."""
+    reference = args.guest
     return find_ct(
-        PveReader(client),
+        reader,
         vmid=reference if isinstance(reference, int) else None,
         hostname=None if isinstance(reference, int) else reference,
         node=None,
+        kind=args.kind,
     )
 
 
 def run_snapshot(args: argparse.Namespace, reporter: Reporter) -> int:
-    """``proxmox ct snapshot``: take a snapshot of the CT."""
+    """``proxmox ct snapshot`` / ``vm snapshot``: take a snapshot of the CT or VM."""
     client = connect(Settings.from_env(), with_shell=False).client
-    guest = _the_ct(args, client)
-    snapshots = Snapshots(client, progress=reporter)
+    guest = _the_guest(args, PveReader(client))
+    snapshots = Snapshots(client, progress=reporter, kind=guest.kind)
     snapshots.bind(guest.node, guest.vmid)
     name = snapshots.create(args.description, args.name)
-    reporter(f"Took snapshot {name} of {guest.label}. Go back to it with `proxmox ct rollback {guest.vmid} -s {name}`.")
+    back = f"proxmox {GuestKind(guest.kind).command} rollback {guest.vmid} -s {name}"
+    reporter(f"Took snapshot {name} of {guest.label}. Go back to it with `{back}`.")
     return 0
 
 
 def run_rollback(args: argparse.Namespace, reporter: Reporter) -> int:
-    """``proxmox ct rollback``: put the CT back to a snapshot (the newest unless named), after asking."""
+    """``proxmox ct rollback`` / ``vm rollback``: put the guest back to a snapshot (the newest unless named)."""
     client = connect(Settings.from_env(), with_shell=False).client
-    guest = _the_ct(args, client)
-    snapshots = Snapshots(client, progress=reporter)
+    guest = _the_guest(args, PveReader(client))
+    snapshots = Snapshots(client, progress=reporter, kind=guest.kind)
     snapshots.bind(guest.node, guest.vmid)
     found = snapshots.entries()
     if not found:

@@ -8,8 +8,8 @@ would change, and applies it. Written in Python with [proxmoxer](https://github.
 and [pyinfra](https://github.com/pyinfra-dev/pyinfra).
 
 `proxmox ct ...` manages containers (CTs), `proxmox vm ...` virtual machines (VMs, QEMU). A VM has
-`validate`, `plan`, `diff`, `apply` and `destroy` (see "Virtual machines"); bootstrap, configuring the
-inside, power and snapshot commands, `list`, `show` and `import` exist for CTs only so far.
+`init`, `list`, `show`, `import`, `snapshot`, `rollback`, `validate`, `plan`, `diff`, `apply`, `destroy` and the power
+commands (see "Virtual machines"); bootstrap, `exec` and configuring the inside exist for CTs only so far.
 
 ```
 $ proxmox ct init -n alma                  # alma.hcl and infra/deploy.py to start from
@@ -812,6 +812,13 @@ are never checked: they run on the node, not in the CT's network.
 ## Virtual machines
 
 ```
+proxmox vm init --name NAME [DIR]                    # NAME.hcl to start from (offline)
+proxmox vm list [-j]                                 # the VMs of the node
+proxmox vm show ID|NAME [-u] [-d]                    # the live VM as an HCL2 definition
+proxmox vm import ID|NAME [-o FILE] [-u] [-d]        # the same, written to NAME.hcl
+proxmox vm start|shutdown|stop|restart ID [--timeout SECONDS] [--snapshots off|atomic|nested]
+proxmox vm snapshot ID|NAME [-n NAME] [-m TEXT]      # a snapshot of your own
+proxmox vm rollback ID|NAME [-s NAME]                # back to a snapshot (the newest; asks)
 proxmox vm validate <config file> [--json]           # offline
 proxmox vm plan <config file> [-i ID] [-o DIFF_FILE] # dry run, or store the diff file
 proxmox vm diff <diff file> [--live] [--trust-plan]  # show a stored diff file again
@@ -831,10 +838,18 @@ firmware (`bios`, `efi_disk`, `tpm`), the QEMU guest agent, disks (`disk "scsi0"
   created; a plan that tries it fails its check.
 - A removed `disk` is detached by Proxmox and stays as an unused disk of the VM (the plan warns about it).
 - `vmid`, `node`, `pool` and `import_from` only matter when the VM is created.
-- Snapshots are on by default (`atomic`); use `--snapshots off` for a storage that cannot snapshot.
-- Not yet for VMs: `bootstrap`, `ct configure`-style configuring, `--hcl`, power commands, snapshot commands,
-  `list`, `show`, `import`, `init`, cloud-init, CD-ROM drives and PCI/USB devices
-  (see the end of [configs/vm.hcl](configs/vm.hcl)).
+- Snapshots are on by default (`atomic`). If a disk of the VM (or CT) is on a storage that cannot snapshot (an LVM
+  or iSCSI storage, a raw disk on a directory, NFS or CIFS storage, a CT volume on those), the command warns and
+  goes on without snapshots, as if `--snapshots off` was given.
+- `vm show` / `vm import` work like the CT ones (`-u` leaves out MAC addresses and writes `storage` + `size`
+  instead of the volume that exists; `-d` also writes options at their default). What the node does not
+  report, the image a disk was imported from, is not in the file, so a new VM made from it needs a disk source.
+  Planning what `vm show` printed finds no changes.
+- `vm shutdown` and `vm restart` are clean: Proxmox uses the guest agent if the VM has it, else ACPI. A guest
+  that ignores it is never killed: the command fails after `--timeout` (use `vm stop` to pull the plug).
+- `vm init` writes only `NAME.hcl` (a Debian cloud image to import, the agent enabled).
+- Not yet for VMs: `bootstrap`, `exec`, `configure`, `--hcl`, cloud-init, CD-ROM drives and PCI/USB devices
+  (see the end of [configs/vm.hcl](configs/vm.hcl)). `ct init` has no `--type` any more (use `vm init`).
 
 ## What the configuration removes
 

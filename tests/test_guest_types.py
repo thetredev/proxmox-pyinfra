@@ -10,6 +10,7 @@ from proxmox import (
     ct_validation,
     vm,
     vm_checks,
+    vm_hcl,
     vm_model,
     vm_params,
     vm_planning,
@@ -57,7 +58,7 @@ def test_the_vm_type_is_made_of_the_vm_modules():
     assert VM_TYPE.update_steps is vm_params.update_steps
     assert VM_TYPE.step_problem is vm_params.step_problem
     assert VM_TYPE.run_checks is vm_checks.run_checks
-    assert VM_TYPE.render_hcl is None  # `vm show` / `vm import` do not exist yet
+    assert VM_TYPE.render_hcl is vm_hcl.render_vm
     assert VM_TYPE.read_current is PveReader.read_vm
     assert VM_TYPE.reboot_note is vm_model.reboot_note
     assert VM_TYPE.create_problems is vm_planning.create_problems

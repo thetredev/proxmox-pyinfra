@@ -377,5 +377,4 @@ network "net0" {
 ## These are rejected as unknown options for now, and a VM's own settings for them are neither
 ## compared nor changed: cloud-init (`cloud_init`, `ciuser`, `sshkeys`, ...), `clone`, CD-ROM and
 ## ISO drives, serial ports, a `bootstrap` block and running scripts in the guest, `proxmox vm
-## configure`, power and snapshot commands, `vm list|show|import|init`, `hostpci`, `usb`, `audio`,
-## `args`, `hookscript`, `virtiofs`, and destroying the disk of a removed `disk` block.
+## configure`, `vm exec`, `hostpci`, `usb`, `audio`, `args`, `hookscript`, `virtiofs`, and destroying the disk of a removed `disk` block.

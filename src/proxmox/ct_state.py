@@ -27,6 +27,11 @@ class GuestKind(StrEnum):
         return "CT" if self is GuestKind.CT else "VM"
 
     @property
+    def command(self) -> str:
+        """The command group that manages this kind: ``ct``, ``vm``."""
+        return "ct" if self is GuestKind.CT else "vm"
+
+    @property
     def description(self) -> str:
         """What a guest of this kind is, in a sentence: ``a container``, ``a virtual machine``."""
         return "a container" if self is GuestKind.CT else "a virtual machine"

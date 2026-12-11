@@ -546,3 +546,96 @@ def test_no_snapshot_skips_them(pve):
     )
     assert cli.main(["ct", "shutdown", "100", "--snapshots", "off"]) == 0
     assert api.snapshot_writes == []
+
+
+# --- storage that cannot snapshot --------------------------------------------------------------
+
+
+def storages(**types):
+    return [{"storage": name, "type": kind, "content": "images,rootdir"} for name, kind in types.items()]
+
+
+def ct_on(storage_type, volume="ct:subvol-100-disk-0", **others):
+    responses = alma_responses()
+    responses[f"{CT}/config"] = {"rootfs": f"{volume},size=8G", "hostname": "alma"}
+    responses["nodes/pve/storage"] = storages(ct=storage_type, **others)
+    return responses
+
+
+@pytest.mark.parametrize("storage_type", ["zfspool", "lvmthin", "rbd", "btrfs", "somethingnew"])
+def test_a_storage_that_can_snapshot_or_is_unknown_changes_nothing(storage_type, caplog):
+    snapshots, api, _ = make(responses=ct_on(storage_type))
+
+    with snapshots.around("a thing"):
+        pass
+
+    assert [method for method, _, _ in api.snapshot_writes] == ["POST", "DELETE"]
+    assert caplog.records == []
+
+
+@pytest.mark.parametrize("storage_type", ["lvm", "dir", "nfs"])
+def test_a_ct_on_a_storage_without_snapshots_goes_on_without_them(storage_type, caplog):
+    snapshots, api, _ = make(responses=ct_on(storage_type))
+
+    with snapshots.around("a thing"):
+        pass
+    with snapshots.around("another"):
+        pass
+
+    assert api.snapshot_writes == []
+    assert snapshots.options.enabled is False and snapshots.active() is False
+    (record,) = caplog.records  # said once
+    assert "continues without snapshots, as if --snapshots off was given" in record.getMessage()
+    assert f"rootfs: ct:subvol-100-disk-0 (a {storage_type} storage" in record.getMessage()
+    assert [path for _, path, _ in api.requests].count(f"{CT}/config") == 1
+
+
+def test_only_qcow2_disks_of_a_vm_on_a_file_storage_can_be_snapshotted(caplog):
+    responses = {
+        "nodes/pve/qemu/200/config": {
+            "scsi0": "files:200/vm-200-disk-0.qcow2,size=1G",
+            "ide2": "files:iso/a.iso,media=cdrom",
+        },
+        "nodes/pve/storage": storages(files="dir"),
+    }
+    api = FakeApi(responses)
+    assert snapshot.unsnapshottable(api, "pve", "qemu", 200) == []
+
+    responses["nodes/pve/qemu/200/config"]["scsi1"] = "files:200/vm-200-disk-1.raw,size=1G"
+    found = snapshot.unsnapshottable(api, "pve", "qemu", 200)
+
+    assert found == ["scsi1: files:200/vm-200-disk-1.raw (a dir storage can snapshot only qcow2 disks)"]
+
+
+def test_what_cannot_be_read_is_not_a_reason_to_skip_snapshots():
+    assert snapshot.unsnapshottable(FakeApi({}), "pve", "lxc", 100) == []
+
+
+def test_nothing_is_asked_before_the_guest_is_known_or_when_snapshots_are_off():
+    api = FakeApi(ct_on("lvm"))
+    unbound = Snapshots(api, progress=lambda text: None)
+    off = Snapshots(api, options=SnapshotOptions(enabled=False), progress=lambda text: None)
+    off.bind("pve", 100)
+
+    assert unbound.active() is True
+    assert off.active() is False
+    assert api.requests == []
+
+
+def test_a_ct_power_command_on_such_a_storage_warns_and_goes_on(monkeypatch, pve_env, capsys):
+    responses = ct_on("lvm")
+    api = FakeApi(responses)
+    monkeypatch.setattr(commands, "create_client", lambda config: api)
+
+    assert cli.main(["ct", "start", "100"]) == 0  # it already runs: nothing to snapshot, nothing to warn about
+    assert "without snapshots" not in capsys.readouterr().err
+    responses["cluster/resources"][0]["status"] = "stopped"
+    responses[f"{CT}/status/current"] = {"status": "stopped"}
+    responses[f"POST {CT}/status/start"] = None
+
+    assert cli.main(["ct", "start", "100"]) == 0
+
+    err = capsys.readouterr().err
+    assert "continues without snapshots, as if --snapshots off was given" in err
+    assert api.snapshot_writes == []
+    assert ("POST", f"{CT}/status/start", {}) in api.writes

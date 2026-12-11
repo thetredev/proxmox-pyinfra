@@ -23,7 +23,7 @@ lazy from proxmoxer import ResourceException
 from proxmox.config import ConfigError
 from proxmox.ct import load_ct_config
 from proxmox.ct_model import canonicalize
-from proxmox.ct_state import Guest, GuestStatus, PveReader, does_not_exist
+from proxmox.ct_state import KIND_CT, Guest, GuestKind, GuestStatus, PveReader, does_not_exist
 from proxmox.plan import PlanError
 from proxmox.snapshot import Snapshots, guarded
 from proxmox.ssh import ShellError
@@ -187,31 +187,33 @@ def find_ct(
     hostname: str | None,
     node: str | None,
     hcl_path: Path | None = None,
+    kind: str = KIND_CT,
 ) -> Guest:
-    """The CT with ID ``vmid`` (else the one named ``hostname``); its state is not checked.
+    """The guest of ``kind`` (a CT) with ID ``vmid`` (else the one named ``hostname``); its state is not checked.
 
-    ``node`` (from ``hcl_path``) must match the CT's node if it is given.
+    ``node`` (from ``hcl_path``) must match the guest's node if it is given.
     """
+    noun = GuestKind(kind).noun
     if vmid is not None:
         match = reader.find_guest(vmid)
         if match is None:
-            raise PlanError(f"CT {vmid} does not exist")
-        if not match.is_ct:
-            raise PlanError(f"ID {vmid} belongs to a virtual machine ({match.name}), not a CT")
+            raise PlanError(f"{noun} {vmid} does not exist")
+        if match.kind != kind:
+            raise PlanError(f"ID {vmid} belongs to {GuestKind(match.kind).description} ({match.name}), not a {noun}")
     elif hostname is not None:
-        named = [guest for guest in reader.guests() if guest.is_ct and guest.name == hostname]
+        named = [guest for guest in reader.guests() if guest.kind == kind and guest.name == hostname]
         if not named:
-            raise PlanError(f"no CT is named {hostname!r}")
+            raise PlanError(f"no {noun} is named {hostname!r}")
         if len(named) > 1:
             ids = ", ".join(str(guest.vmid) for guest in named)
-            raise PlanError(f"several CTs are named {hostname!r} (IDs {ids}); use --id")
+            raise PlanError(f"several {noun}s are named {hostname!r} (IDs {ids}); use --id")
         match = named[0]
     else:
         raise ValueError("find_ct needs vmid or hostname")
 
     if node is not None and match.node != node:
         source = hcl_path if hcl_path is not None else CT_FILE
-        raise PlanError(f"CT {match.vmid} is on node {match.node!r}, but {source} says {node!r}")
+        raise PlanError(f"{noun} {match.vmid} is on node {match.node!r}, but {source} says {node!r}")
     return match
 
 

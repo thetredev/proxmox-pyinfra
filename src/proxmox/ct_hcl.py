@@ -26,8 +26,8 @@ from proxmox.schema import MISSING, Kind, Option
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 _DIRECTIVE = "%{"
 
-_BLANK = "\0"  # a blank line of a heredoc: not a separator, so ``_tidy`` keeps it
-_SCALARS = (Kind.TEXT, Kind.BOOL, Kind.INT, Kind.NUMBER, Kind.LIST, Kind.MAP)
+_BLANK = "\0"  # a blank line of a heredoc: not a separator, so ``tidy`` keeps it
+SCALARS = (Kind.TEXT, Kind.BOOL, Kind.INT, Kind.NUMBER, Kind.LIST, Kind.MAP)
 
 
 @dataclass(slots=True)
@@ -38,7 +38,7 @@ class Rendered:
     skipped: list[str] = field(default_factory=list)
 
 
-class _Writer:
+class Writer:
     def __init__(self, *, keep_defaults: bool = False) -> None:
         self.lines: list[str] = []
         self.skipped: list[str] = []
@@ -100,7 +100,7 @@ class _Writer:
 
     def block(self, indent: str, header: str, path: str, body: Mapping[str, Any], options: Sequence[Option]) -> None:
         """``header { key = value ... }``; a block that would be empty is left out (it is the default)."""
-        inner = _Writer(keep_defaults=self.keep_defaults)
+        inner = Writer(keep_defaults=self.keep_defaults)
         if inner.attributes(f"{indent}  ", path, body, options):
             self.lines += [f"{indent}{header} {{", *inner.lines, f"{indent}}}"]
         self.skipped += inner.skipped
@@ -135,7 +135,7 @@ def _key(name: str) -> str:
     return name if _IDENTIFIER.fullmatch(name) else json.dumps(name)
 
 
-def _label(text: str) -> str:
+def quoted_label(text: str) -> str:
     return json.dumps(text, ensure_ascii=False)
 
 
@@ -144,7 +144,7 @@ def _is_default(option: Option, value: Any) -> bool:
     return default is not MISSING and type(default) is type(value) and default == value
 
 
-def _volume(body: Mapping[str, Any], unique: bool) -> dict[str, Any]:
+def volume_body(body: Mapping[str, Any], unique: bool) -> dict[str, Any]:
     """A rootfs or mount point as a file says it.
 
     The volume that exists (``volume`` and ``size``; a file cannot combine ``volume`` with ``storage``), or
@@ -156,7 +156,7 @@ def _volume(body: Mapping[str, Any], unique: bool) -> dict[str, Any]:
     return out
 
 
-def _network(body: Mapping[str, Any], unique: bool) -> dict[str, Any]:
+def network_body(body: Mapping[str, Any], unique: bool) -> dict[str, Any]:
     return {key: value for key, value in body.items() if not (unique and key == "mac_address")}
 
 
@@ -175,14 +175,14 @@ def render_ct(
     default. Raises nothing for a value it cannot write: it is left out and named in
     ``Rendered.skipped`` (and in a comment at the end of the header).
     """
-    writer = _Writer(keep_defaults=with_defaults)
+    writer = Writer(keep_defaults=with_defaults)
     if with_defaults:
         canonical = _with_defaults(canonical)
     _top_level(writer, canonical, vmid)
     _blocks(writer, canonical, unique)
-    _firewall(writer, canonical.get("firewall") or {})
+    write_firewall(writer, canonical.get("firewall") or {})
     _lxc(writer, canonical.get("lxc") or {})
-    body = "\n".join(_tidy(writer.lines))
+    body = "\n".join(tidy(writer.lines))
     top = [f"# {line}" if line else "#" for line in header]
     if writer.skipped:
         top += ["#", "# Left out (set it by hand if you need it):", *[f"#   {item}" for item in writer.skipped]]
@@ -190,30 +190,30 @@ def render_ct(
     return Rendered(f"{prefix}{body}\n", writer.skipped)
 
 
-def _defaults(options: Sequence[Option]) -> dict[str, Any]:
+def option_defaults(options: Sequence[Option]) -> dict[str, Any]:
     return {option.name: copy.deepcopy(option.default) for option in options if option.default is not MISSING}
 
 
 def _with_defaults(canonical: Mapping[str, Any]) -> dict[str, Any]:
     """``canonical`` with every option that Proxmox has a default for (what the live CT leaves unset)."""
     out = copy.deepcopy(dict(canonical))
-    scalars = (o for o in schema.TOP_LEVEL if o.kind in _SCALARS and not o.tool and not o.create_only)
-    for name, value in _defaults(tuple(scalars)).items():
+    scalars = (o for o in schema.TOP_LEVEL if o.kind in SCALARS and not o.tool and not o.create_only)
+    for name, value in option_defaults(tuple(scalars)).items():
         out.setdefault(name, value)
     for name in ("features", "cpu", "memory"):
-        out[name] = {**_defaults(schema.BLOCKS[name]), **out.get(name, {})}
+        out[name] = {**option_defaults(schema.BLOCKS[name]), **out.get(name, {})}
     if "rootfs" in out:
-        out["rootfs"] = {**_defaults(schema.ROOTFS), **out["rootfs"]}
+        out["rootfs"] = {**option_defaults(schema.ROOTFS), **out["rootfs"]}
     items = (("mount_points", schema.MOUNT_POINT), ("devices", schema.DEVICE), ("networks", schema.NETWORK))
     for key, options in items:
         if key in out:
-            out[key] = {label: {**_defaults(options), **body} for label, body in out[key].items()}
+            out[key] = {label: {**option_defaults(options), **body} for label, body in out[key].items()}
     if "firewall" in out:
-        out["firewall"]["options"] = {**_defaults(schema.FIREWALL_OPTIONS), **out["firewall"].get("options", {})}
+        out["firewall"]["options"] = {**option_defaults(schema.FIREWALL_OPTIONS), **out["firewall"].get("options", {})}
     return out
 
 
-def _tidy(lines: Sequence[str]) -> list[str]:
+def tidy(lines: Sequence[str]) -> list[str]:
     """The lines without repeated or trailing separator lines; a blank line inside a heredoc stays."""
     out: list[str] = []
     for line in lines:
@@ -224,11 +224,11 @@ def _tidy(lines: Sequence[str]) -> list[str]:
     return [line.replace(_BLANK, "") for line in out]
 
 
-def _top_level(writer: _Writer, canonical: Mapping[str, Any], vmid: int | None) -> None:
+def _top_level(writer: Writer, canonical: Mapping[str, Any], vmid: int | None) -> None:
     scalars = [
         option
         for option in schema.TOP_LEVEL
-        if option.kind in _SCALARS and not option.tool and (not option.create_only or option.name == "vmid")
+        if option.kind in SCALARS and not option.tool and (not option.create_only or option.name == "vmid")
     ]
     values: dict[str, Any] = {**canonical, **({"vmid": vmid} if vmid is not None else {})}
     present = [option for option in scalars if option.name in values and not writer.omit(option, values[option.name])]
@@ -243,17 +243,17 @@ def _top_level(writer: _Writer, canonical: Mapping[str, Any], vmid: int | None) 
     writer.lines.append("")
 
 
-def _blocks(writer: _Writer, canonical: Mapping[str, Any], unique: bool) -> None:
+def _blocks(writer: Writer, canonical: Mapping[str, Any], unique: bool) -> None:
     for name in ("features", "cpu", "memory", "startup"):
         if name in canonical:
             writer.block("", name, name, canonical[name], schema.BLOCKS[name])
             writer.lines.append("")
     if "rootfs" in canonical:
-        writer.block("", "rootfs", "rootfs", _volume(canonical["rootfs"], unique), schema.ROOTFS)
+        writer.block("", "rootfs", "rootfs", volume_body(canonical["rootfs"], unique), schema.ROOTFS)
         writer.lines.append("")
     for path, body in canonical.get("mount_points", {}).items():
-        label, name = f"mount_point {_label(path)}", f"mount_point[{path}]"
-        writer.block("", label, name, _volume(body, unique), schema.MOUNT_POINT)
+        label, name = f"mount_point {quoted_label(path)}", f"mount_point[{path}]"
+        writer.block("", label, name, volume_body(body, unique), schema.MOUNT_POINT)
         writer.lines.append("")
     plain = [path for path, body in canonical.get("devices", {}).items() if not body]
     if plain:
@@ -261,24 +261,28 @@ def _blocks(writer: _Writer, canonical: Mapping[str, Any], unique: bool) -> None
         writer.lines.append("")
     for path, body in canonical.get("devices", {}).items():
         if body:
-            writer.block("", f"device {_label(path)}", f"device[{path}]", body, schema.DEVICE)
+            writer.block("", f"device {quoted_label(path)}", f"device[{path}]", body, schema.DEVICE)
             writer.lines.append("")
     if "dns" in canonical:
         writer.block("", "dns", "dns", canonical["dns"], schema.DNS)
         writer.lines.append("")
     for label, body in canonical.get("networks", {}).items():
-        writer.block("", f"network {_label(label)}", f"network[{label}]", _network(body, unique), schema.NETWORK)
+        writer.block(
+            "", f"network {quoted_label(label)}", f"network[{label}]", network_body(body, unique), schema.NETWORK
+        )
         writer.lines.append("")
 
 
-def _firewall(writer: _Writer, firewall: Mapping[str, Any]) -> None:
-    body = _Writer(keep_defaults=writer.keep_defaults)
+def write_firewall(writer: Writer, firewall: Mapping[str, Any]) -> None:
+    body = Writer(keep_defaults=writer.keep_defaults)
     body.attributes("  ", "firewall", firewall.get("options", {}), schema.FIREWALL_OPTIONS)
     for rule in firewall.get("rules", []):
         body.block("  ", "rule", "firewall.rule", rule, _RULE_OPTIONS)
     for alias in firewall.get("aliases", {}).values():
         fields = {key: value for key, value in alias.items() if key != "name"}
-        body.block("  ", f"alias {_label(alias['name'])}", f"firewall.alias[{alias['name']}]", fields, _ALIAS_OPTIONS)
+        body.block(
+            "  ", f"alias {quoted_label(alias['name'])}", f"firewall.alias[{alias['name']}]", fields, _ALIAS_OPTIONS
+        )
     for ipset in firewall.get("ipsets", {}).values():
         _ipset(body, ipset)
     writer.skipped += body.skipped
@@ -286,10 +290,10 @@ def _firewall(writer: _Writer, firewall: Mapping[str, Any]) -> None:
         writer.lines += ["firewall {", *body.lines, "}", ""]
 
 
-def _ipset(body: _Writer, ipset: Mapping[str, Any]) -> None:
+def _ipset(body: Writer, ipset: Mapping[str, Any]) -> None:
     name = ipset["name"]
-    header = f"ipset {_label(name)}"
-    inner = _Writer(keep_defaults=body.keep_defaults)
+    header = f"ipset {quoted_label(name)}"
+    inner = Writer(keep_defaults=body.keep_defaults)
     if ipset.get("comment"):
         inner.attribute("    ", "comment", f"firewall.ipset[{name}].comment", ipset["comment"])
     for entry in ipset.get("entries", []):
@@ -298,7 +302,7 @@ def _ipset(body: _Writer, ipset: Mapping[str, Any]) -> None:
     body.lines += [f"  {header} {{", *inner.lines, "  }"]
 
 
-def _lxc(writer: _Writer, lxc: Mapping[str, Any]) -> None:
+def _lxc(writer: Writer, lxc: Mapping[str, Any]) -> None:
     cgroup2 = {key: rules for key, rules in lxc.get("cgroup2", {}).items() if rules}
     if not cgroup2:
         return

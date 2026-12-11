@@ -209,7 +209,7 @@ def _run_chroot(
 ) -> None:
     private_users = _private_users(api, shell, guest)
     total = len(scripts)
-    if snapshots is None or not snapshots.options.enabled:
+    if snapshots is None or not snapshots.active():
         root = _mount(shell, guest.vmid)
         try:
             for position, script in enumerate(scripts, start=1):

@@ -94,7 +94,9 @@ def test_init_writes_a_definition_that_validates_and_never_overwrites(tmp_path):
     assert cli.main(["ct", "init", "-n", "lab-web", str(tmp_path)]) == 0
     assert cli.main(["ct", "validate", str(tmp_path / "lab-web.hcl")]) == 0
     assert cli.main(["ct", "init", "-n", "lab-web", str(tmp_path)]) == 1  # the file exists
-    assert cli.main(["ct", "init", "-n", "lab-vm", "-t", "vm", str(tmp_path)]) == 1  # VMs are not managed yet
+    assert cli.main(["vm", "init", "-n", "lab-vm", str(tmp_path)]) == 0
+    assert cli.main(["vm", "validate", str(tmp_path / "lab-vm.hcl")]) == 0
+    assert cli.main(["vm", "init", "-n", "lab-vm", str(tmp_path)]) == 1  # the file exists
 
 
 # --- the lab: show, import, plans, power, exec, destroy ----------------------------------------

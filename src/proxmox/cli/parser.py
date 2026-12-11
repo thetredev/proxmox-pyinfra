@@ -6,7 +6,8 @@ The shape is ``proxmox [options] COMMAND [SUBCOMMAND] [arguments]``::
     proxmox pve version
     proxmox ct init|list|show|import|exec|snapshot|rollback|validate|plan|diff|apply|configure|destroy ...
     proxmox ct start|shutdown|stop|restart ID
-    proxmox vm validate|plan|diff|apply|destroy ...
+    proxmox vm init|list|show|import|snapshot|rollback|validate|plan|diff|apply|destroy ...
+    proxmox vm start|shutdown|stop|restart ID
 
 The options ``-v``/``--verbose``, ``-q``/``--quiet``, ``--debug``, ``--log-file PATH``,
 ``-f``/``--force`` and ``-y``/``--yes`` work with every command and anywhere before a ``--``
@@ -212,10 +213,10 @@ def bounded_int(minimum: int, maximum: int | None = None) -> Callable[[str], int
 VMID_ARG = bounded_int(MIN_VMID, MAX_VMID)  # an argparse type for a CT ID
 
 POWER_HELP = {
-    "start": "start a stopped CT and wait until it runs",
-    "shutdown": "shut a CT down cleanly and wait until it is stopped",
-    "stop": "stop a CT at once (like pulling the plug) and wait until it is stopped",
-    "restart": "restart (reboot cleanly) a running CT and wait until it runs again",
+    "start": "start a stopped {noun} and wait until it runs",
+    "shutdown": "shut a {noun} down cleanly and wait until it is stopped",
+    "stop": "stop a {noun} at once (like pulling the plug) and wait until it is stopped",
+    "restart": "restart (reboot cleanly) a running {noun} and wait until it runs again",
 }
 
 
@@ -235,7 +236,7 @@ _THING: dict[str, str] = {
 
 def kind_command(kind: str) -> str:
     """The command group of a kind of guest: ``ct`` or ``vm``."""
-    return "ct" if kind == KIND_CT else "vm"
+    return GuestKind(kind).command
 
 
 _WAIT_TIMEOUT_HELP = (
@@ -285,60 +286,66 @@ def _snapshot_options(parser: argparse.ArgumentParser, kind: str = KIND_CT) -> N
     )
 
 
-def _ct_reference_argument(parser: argparse.ArgumentParser) -> None:
+def _guest_reference_argument(parser: argparse.ArgumentParser, kind: str = KIND_CT) -> None:
+    noun = GuestKind(kind).noun
     parser.add_argument(
-        "ct",
+        "guest",
         type=ct_reference,
-        metavar="ID|HOSTNAME",
-        help="the CT: its ID, or its exact name on the cluster (a number from 100 up is taken as an ID)",
+        metavar="ID|HOSTNAME" if kind == KIND_CT else "ID|NAME",
+        help=f"the {noun}: its ID, or its exact name on the cluster (a number from 100 up is taken as an ID)",
     )
 
 
-def _add_snapshot(commands: argparse._SubParsersAction) -> None:
+def _add_snapshot(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
+    noun, command = GuestKind(kind).noun, kind_command(kind)
     parser = _leaf(
         commands,
         "snapshot",
         "snapshot",
-        "Take a snapshot of a CT, with the routine every change of a CT takes its safety snapshot with. "
-        "The snapshot stays until you remove it (in the Proxmox web interface); `ct rollback` goes back to it.",
+        f"Take a snapshot of a {noun}, with the routine every change of a {noun} takes its safety snapshot with. "
+        f"The snapshot stays until you remove it (in the Proxmox web interface); `{command} rollback` goes back to it.",
     )
-    _ct_reference_argument(parser)
+    _guest_reference_argument(parser, kind)
     parser.add_argument(
         "-n", "--name", type=snapshot_name, metavar="NAME", help="the snapshot's name (default: proxmox-DATE-TIME-1)"
     )
-    parser.add_argument("-m", "--description", default="proxmox-cli: ct snapshot", help="the snapshot's description")
+    parser.add_argument(
+        "-m", "--description", default=f"proxmox-cli: {command} snapshot", help="the snapshot's description"
+    )
 
 
-def _add_rollback(commands: argparse._SubParsersAction) -> None:
+def _add_rollback(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
+    noun = GuestKind(kind).noun
     parser = _leaf(
         commands,
         "rollback",
         "rollback",
-        "Put a CT back to the state of a snapshot (the newest one unless --snapshot says which). Everything the "
-        "CT did since is lost, so it asks first (--yes answers yes). Proxmox decides whether a running CT "
-        "may be rolled back, and what happens to newer snapshots.",
+        f"Put a {noun} back to the state of a snapshot (the newest one unless --snapshot says which). Everything "
+        f"the {noun} did since is lost, so it asks first (--yes answers yes). Proxmox decides whether a running "
+        f"{noun} may be rolled back, and what happens to newer snapshots.",
     )
-    _ct_reference_argument(parser)
+    _guest_reference_argument(parser, kind)
     parser.add_argument(
         "-s", "--snapshot", type=snapshot_name, metavar="NAME", help="the snapshot to go back to (default: the newest)"
     )
 
 
-def _add_power(commands: argparse._SubParsersAction) -> None:
+def _add_power(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
+    noun = GuestKind(kind).noun
     for action in POWER_ACTIONS:
-        text = POWER_HELP[str(action)]
+        text = POWER_HELP[str(action)].format(noun=noun)
         parser = _leaf(commands, str(action), "power", f"{text[0].upper()}{text[1:]}.")
-        parser.add_argument("id", type=VMID_ARG, metavar="ID", help="the CT's ID")
+        parser.add_argument("id", type=VMID_ARG, metavar="ID", help=f"the {noun}'s ID")
         parser.set_defaults(action=str(action))
-        _snapshot_options(parser)
+        _snapshot_options(parser, kind)
         if action in CLEAN_SHUTDOWN_ACTIONS:
             parser.add_argument(
                 "--timeout",
                 type=bounded_int(1),
                 metavar="SECONDS",
                 help=(
-                    "the seconds Proxmox gives the CT to shut down cleanly (also before a restart's boot); a CT "
-                    "that has not stopped by then makes the command fail, it is not killed "
+                    f"the seconds Proxmox gives the {noun} to shut down cleanly (also before a restart's boot); "
+                    f"a {noun} that has not stopped by then makes the command fail, it is not killed "
                     "(default: Proxmox's own, 60)"
                 ),
             )
@@ -359,31 +366,29 @@ def ct_reference(text: str) -> int | str:
     return text
 
 
-def _add_list(commands: argparse._SubParsersAction) -> None:
+def _add_list(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
+    things, others = ("containers", "Virtual machines") if kind == KIND_CT else ("virtual machines", "Containers")
     parser = _leaf(
         commands,
         "list",
         "list",
-        "List the containers of the node: ID, name, status and node (to look up an ID for --id). "
-        "Virtual machines are not listed. Only reads.",
+        f"List the {things} of the node: ID, name, status and node (to look up an ID for --id). "
+        f"{others} are not listed. Only reads.",
     )
     parser.add_argument("-j", "--json", action="store_true", help="print the list as JSON")
 
 
-def _ct_argument(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "ct",
-        type=ct_reference,
-        metavar="ID|HOSTNAME",
-        help="the CT: its ID, or its exact name on the cluster (a number from 100 up is taken as an ID)",
-    )
+def _ct_argument(parser: argparse.ArgumentParser, kind: str = KIND_CT) -> None:
+    noun = GuestKind(kind).noun
+    _guest_reference_argument(parser, kind)
     parser.add_argument(
         "-u",
         "--unique",
         action="store_true",
         help=(
-            "leave out what makes the CT unique, like the unique option of a Proxmox restore: no MAC addresses, "
-            "and storage and size (a new volume) instead of the volume that exists. Without it they are written"
+            f"leave out what makes the {noun} unique, like the unique option of a Proxmox restore: no MAC "
+            "addresses, and storage and size (a new volume) instead of the volume that exists. Without it they "
+            "are written"
         ),
     )
     parser.add_argument(
@@ -394,17 +399,23 @@ def _ct_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _add_show(commands: argparse._SubParsersAction) -> None:
+def _add_show(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
+    noun, command = GuestKind(kind).noun, kind_command(kind)
+    rest = (
+        "What the node does not report (ostemplate, password, ssh_public_keys) is not in it, values equal to the "
+        "Proxmox default are left out, and raw lxc options need the SSH login (PROXMOX_SSH_PUBKEY)."
+        if kind == KIND_CT
+        else "What the node does not report (the image a disk was imported from) is not in it, and values equal "
+        "to the Proxmox default are left out."
+    )
     parser = _leaf(
         commands,
         "show",
         "show",
-        "Print the live configuration of a CT as an HCL2 definition (the reverse of `ct plan`: planning that "
-        "text finds nothing to change). Only reads. What the node does not report (ostemplate, password, "
-        "ssh_public_keys) is not in it, values equal to the Proxmox default are left out, and raw lxc options "
-        "need the SSH login (PROXMOX_SSH_PUBKEY).",
+        f"Print the live configuration of a {noun} as an HCL2 definition (the reverse of `{command} plan`: "
+        f"planning that text finds nothing to change). Only reads. {rest}",
     )
-    _ct_argument(parser)
+    _ct_argument(parser, kind)
 
 
 def _add_exec(commands: argparse._SubParsersAction) -> None:
@@ -448,41 +459,46 @@ def _add_exec(commands: argparse._SubParsersAction) -> None:
     )
 
 
-def _add_import(commands: argparse._SubParsersAction) -> None:
+def _add_import(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
+    noun, command = GuestKind(kind).noun, kind_command(kind)
     parser = _leaf(
         commands,
         "import",
         "import",
-        "Write the live configuration of a CT to an HCL2 file, to manage a CT that was made by hand "
-        "(the same text as `ct show`). An existing file is never overwritten. Only reads the node.",
+        f"Write the live configuration of a {noun} to an HCL2 file, to manage a {noun} that was made by hand "
+        f"(the same text as `{command} show`). An existing file is never overwritten. Only reads the node.",
     )
-    _ct_argument(parser)
+    _ct_argument(parser, kind)
     parser.add_argument(
         "-o",
         "--output",
         type=Path,
         metavar="FILE",
-        help="the file to write (default: HOSTNAME.hcl in the current directory)",
+        help=f"the file to write (default: {'HOSTNAME' if kind == KIND_CT else 'NAME'}.hcl in the current directory)",
     )
 
 
-def _add_init(commands: argparse._SubParsersAction) -> None:
-    parser = _leaf(
-        commands,
-        "init",
-        "init",
-        "Create a starting point for a new CT in DIR: NAME.hcl (a minimal definition that validates; the values "
-        "that depend on your node are marked CHANGE) and infra/deploy.py (a minimal pyinfra deploy for "
-        "`ct configure`). Existing files are never overwritten: an existing NAME.hcl is an error, an existing "
-        "infra/deploy.py is kept. Needs no connection to the node.",
-    )
-    parser.add_argument("-n", "--name", required=True, metavar="NAME", help="the CT's hostname, and the file's name")
+def _add_init(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None:
+    if kind == KIND_CT:
+        text = (
+            "Create a starting point for a new CT in DIR: NAME.hcl (a minimal definition that validates; the values "
+            "that depend on your node are marked CHANGE) and infra/deploy.py (a minimal pyinfra deploy for "
+            "`ct configure`). Existing files are never overwritten: an existing NAME.hcl is an error, an existing "
+            "infra/deploy.py is kept. Needs no connection to the node."
+        )
+    else:
+        text = (
+            "Create a starting point for a new VM in DIR: NAME.hcl (a minimal definition that validates; the values "
+            "that depend on your node are marked CHANGE). An existing NAME.hcl is never overwritten. Needs no "
+            "connection to the node."
+        )
+    parser = _leaf(commands, "init", "init", text)
     parser.add_argument(
-        "-t",
-        "--type",
-        choices=("ct", "vm"),
-        default="ct",
-        help="what to create (default: ct); vm is not managed yet and is refused",
+        "-n",
+        "--name",
+        required=True,
+        metavar="NAME",
+        help=("the CT's hostname" if kind == KIND_CT else "the VM's name") + ", and the file's name",
     )
     parser.add_argument(
         "dir", nargs="?", type=Path, default=Path("."), metavar="DIR", help="where to create the files (default: .)"
@@ -896,13 +912,24 @@ def build_parser() -> argparse.ArgumentParser:
     _add_destroy(commands)
     _add_power(commands)
 
-    vm = subparsers.add_parser("vm", help="virtual machines: validate, plan, diff, apply, destroy")
+    vm = subparsers.add_parser(
+        "vm",
+        help="virtual machines: init, list, show, import, snapshot, rollback, validate, plan, diff, apply, destroy, "
+        "power commands",
+    )
     vm.set_defaults(kind=KIND_VM)
     vm_commands = vm.add_subparsers(dest="subcommand", required=True, metavar="SUBCOMMAND")
+    _add_init(vm_commands, KIND_VM)
+    _add_list(vm_commands, KIND_VM)
+    _add_show(vm_commands, KIND_VM)
+    _add_import(vm_commands, KIND_VM)
+    _add_snapshot(vm_commands, KIND_VM)
+    _add_rollback(vm_commands, KIND_VM)
     _add_validate(vm_commands, KIND_VM)
     _add_plan(vm_commands, KIND_VM)
     _add_diff(vm_commands, KIND_VM)
     _add_apply(vm_commands, KIND_VM)
     _add_destroy(vm_commands, KIND_VM)
+    _add_power(vm_commands, KIND_VM)
     add_global_options(parser)
     return parser

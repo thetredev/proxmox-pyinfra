@@ -204,7 +204,8 @@ def _restart(
     api: Api, guest: Guest, progress: Progress, timing: Timing, timeout: float, shutdown_timeout: int | None
 ) -> None:
     if guest.status != GuestStatus.RUNNING:
-        raise ApplyError(f"{guest.label} is {guest.status}, not running; start it with: proxmox ct start {guest.vmid}")
+        start = f"proxmox {GuestKind(guest.kind).command} start {guest.vmid}"
+        raise ApplyError(f"{guest.label} is {guest.status}, not running; start it with: {start}")
     progress(f"Restarting {guest.label} ...")
     params = _timeout_params(shutdown_timeout)
     failure = f"restart of {guest.noun} {guest.vmid} failed"

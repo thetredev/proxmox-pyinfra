@@ -20,6 +20,7 @@ from proxmox import (
     ct_validation,
     vm,
     vm_checks,
+    vm_hcl,
     vm_model,
     vm_params,
     vm_planning,
@@ -44,7 +45,7 @@ class GuestType:
     update_steps: Callable[..., list[Step]]
     step_problem: Callable[[Step, str, int], str | None]  # why a step of a diff file is not allowed (None: it is)
     run_checks: Callable[..., list[Check]]  # (desired, current, changes, probe, *, create)
-    render_hcl: Callable[..., Any] | None  # canonical form -> HCL2 text (``show`` / ``import``); None: not written yet
+    render_hcl: Callable[..., Any]  # canonical form -> HCL2 text (`show` / `import`)
     read_current: Callable[..., CurrentCt]  # (reader, guest, *, with_firewall, ...) -> the live guest
     reboot_note: Callable[[str], str | None]  # what a change to an option needs of a running guest
     # what planning needs of this kind: the texts of the PlanError for a plan that cannot be made ...
@@ -96,7 +97,7 @@ VM_TYPE = GuestType(
     update_steps=vm_params.update_steps,
     step_problem=vm_params.step_problem,
     run_checks=vm_checks.run_checks,
-    render_hcl=None,
+    render_hcl=vm_hcl.render_vm,
     read_current=PveReader.read_vm,
     reboot_note=vm_model.reboot_note,
     create_problems=vm_planning.create_problems,

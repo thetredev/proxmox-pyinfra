@@ -391,7 +391,8 @@ modules, logs in to the node with pyinfra's SSH connector as root.
    and validators. No user-visible change apart from the plan version.
 2. **`vm validate` / `plan` / `apply` / `destroy` / `diff`: DONE.** `vm_schema` (identity, hardware, disks
    with `import_from`, network, firewall), `configs/vm.hcl`, README "Virtual machines" section.
-3. **Power, snapshots, `vm list/show/import/init`.**
+3. **Power, snapshots, `vm list/show/import/init`: DONE** (`vm_hcl.py`; `vm init` writes only `NAME.hcl` since there is
+   no `cloud_init` and no `vm configure` yet; `--type` is removed from `ct init`; a guest on a storage that cannot snapshot continues without snapshots and warns).
 4. **Reaching the guest:** `guest_agent.py`, VM `_poll`, `vm exec`/`vm console` (`ssh`, `agent`, `serial`),
    `proxmox check` privileges.
 5. **`cloud_init` block** incl. snippets and `install_agent`; `clone`.

@@ -54,9 +54,9 @@ def test_an_option_like_name_is_refused(text):
 
 
 def test_the_commands_take_the_ct_and_the_file():
-    assert parse_arguments(["ct", "show", "alma"]).ct == "alma"
+    assert parse_arguments(["ct", "show", "alma"]).guest == "alma"
     args = parse_arguments(["ct", "import", "-o", "x.hcl", "100"])
-    assert (args.ct, args.output, args.run) == (100, Path("x.hcl"), "import")
+    assert (args.guest, args.output, args.run) == (100, Path("x.hcl"), "import")
 
 
 # --- list --------------------------------------------------------------------------------------

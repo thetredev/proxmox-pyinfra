@@ -7,7 +7,8 @@ from proxmox import cli
 from proxmox.cli.parser import parse_arguments
 from proxmox.config import ConfigError
 from proxmox.ct import load_ct_config
-from proxmox.scaffold import pyinfra_requirement, scaffold_ct
+from proxmox.scaffold import pyinfra_requirement, scaffold_ct, scaffold_vm
+from proxmox.vm import load_vm_config
 
 
 def test_the_new_definition_passes_validation(tmp_path):
@@ -65,8 +66,8 @@ def test_an_invalid_name_creates_nothing(tmp_path, name):
 
 def test_the_arguments():
     args = parse_arguments(["ct", "init", "--name", "web"])
-    assert (args.run, args.name, args.type, args.dir) == ("init", "web", "ct", Path("."))
-    args = parse_arguments(["ct", "init", "-t", "ct", "out", "-n", "web"])
+    assert (args.run, args.name, args.kind, args.dir) == ("init", "web", "lxc", Path("."))
+    args = parse_arguments(["ct", "init", "out", "-n", "web"])
     assert (args.dir, args.name) == (Path("out"), "web")
 
 
@@ -98,10 +99,29 @@ def test_init_reports_a_kept_deploy(tmp_path, capsys):
     assert "Kept (exists)" in capsys.readouterr().err
 
 
-def test_a_vm_is_refused(tmp_path, capsys):
-    assert cli.main(["ct", "init", "-n", "web", "--type", "vm", str(tmp_path)]) == 1
-    assert "not implemented" in capsys.readouterr().err
+def test_ct_init_has_no_type_option(tmp_path):
+    with pytest.raises(SystemExit):
+        cli.main(["ct", "init", "-n", "web", "--type", "vm", str(tmp_path)])
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_new_vm_definition_passes_validation(tmp_path, capsys):
+    assert cli.main(["vm", "init", "-n", "web-01", str(tmp_path / "out")]) == 0
+
+    err = capsys.readouterr().err
+    assert "Created" in err and "proxmox vm validate" in err
+    assert sorted(item.name for item in (tmp_path / "out").iterdir()) == ["web-01.hcl"]  # no infra/deploy.py yet
+    assert cli.main(["vm", "validate", str(tmp_path / "out" / "web-01.hcl")]) == 0
+    assert load_vm_config(tmp_path / "out" / "web-01.hcl")["name"] == "web-01"
+
+
+def test_a_vm_definition_is_never_overwritten_and_needs_a_valid_name(tmp_path):
+    scaffold_vm("web", tmp_path)
+
+    with pytest.raises(ConfigError, match="already exists"):
+        scaffold_vm("web", tmp_path)
+    with pytest.raises(ConfigError, match="name"):
+        scaffold_vm("-bad-", tmp_path)
 
 
 def test_the_deploy_names_the_pyinfra_version_of_pyproject(tmp_path):
