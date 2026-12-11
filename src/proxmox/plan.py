@@ -26,6 +26,7 @@ from proxmox.plan_model import (
     Plan,
     state_digest,
 )
+from proxmox.selection import Selection, restore
 
 Confirm = Callable[[Guest], bool]
 
@@ -52,8 +53,12 @@ def build_plan(
     destroy_volumes: bool = False,
     vmid: int | None = None,
     guest_type: GuestType = CT_TYPE,
+    select: Selection | None = None,
 ) -> Plan:
     """Plan what it takes to make the CT (a guest of ``guest_type``) described by ``config`` exist and match it.
+
+    ``select`` (``--hcl``): plan only the selected parts of the configuration; the other changes are left out
+    (``Plan.deselected``). Only for a CT that exists: a new CT can only be created as a whole.
 
     ``vmid`` names the CT explicitly and wins over the ``vmid`` and ``hostname`` of the file.
 
@@ -75,6 +80,7 @@ def build_plan(
         destroy_volumes=destroy_volumes,
         config=copy.deepcopy(dict(config)),
         guest_type=guest_type,
+        select=select,
     )
 
 
@@ -89,6 +95,7 @@ def plan_desired(
     destroy_volumes: bool = False,
     config: dict[str, Any] | None = None,
     guest_type: GuestType = CT_TYPE,
+    select: Selection | None = None,
 ) -> Plan:
     """Like ``build_plan`` for a configuration that is already in canonical form.
 
@@ -112,8 +119,13 @@ def plan_desired(
     }
 
     if target is None:
+        if select is not None:
+            raise PlanError(
+                f"the {guest_type.noun} does not exist yet, and a new {guest_type.noun} can only be created "
+                f"fully: --hcl ({select}) works on an existing {guest_type.noun} only"
+            )
         return _plan_create(desired, reader, guests, common, guest_type)
-    return _plan_update(desired, reader, target, common, destroy_volumes, guest_type)
+    return _plan_update(desired, reader, target, common, destroy_volumes, guest_type, select)
 
 
 def find_target(
@@ -196,6 +208,7 @@ def _plan_update(
     common: dict[str, Any],
     destroy_volumes: bool,
     guest_type: GuestType,
+    select: Selection | None = None,
 ) -> Plan:
     if desired.get("node") not in (None, target.node):
         raise PlanError(
@@ -210,6 +223,11 @@ def _plan_update(
         comparable.pop("lxc", None)
     wanted = guest_type.complete_with_defaults(comparable, current.canonical)  # what is left out is reset
     changes = guest_type.diff_config(wanted, current.canonical, existing=True)
+    deselected: list[Change] = []
+    if select is not None:
+        # the steps are made from what is wanted of the selected parts only: the rest stays as it is
+        changes, deselected = select.split(changes, wanted, current.canonical)
+        wanted = restore(wanted, current.canonical, deselected)
     _require_new_volumes(wanted, changes)
     devices_change = any(change.path.startswith("device[") for change in changes)
     if devices_change and reader.shell is None:
@@ -240,6 +258,7 @@ def _plan_update(
         checks=checks,
         steps=steps,
         warnings=_ignored_warnings(desired) + _volume_warnings(changes, destroy_volumes),
+        deselected=deselected,
         **common,
     )
 

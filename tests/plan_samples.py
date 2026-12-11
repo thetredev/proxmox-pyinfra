@@ -10,6 +10,7 @@ from proxmox.ct import load_ct_config
 from proxmox.ct_state import Guest, PveReader
 from proxmox.plan import build_plan
 from proxmox.plan_model import Plan
+from proxmox.selection import Selection
 from samples import ALMALINUX_SAMPLE
 
 NOW = datetime(2026, 12, 6, 12, 30, 45, tzinfo=UTC)
@@ -27,6 +28,7 @@ def build(
     confirm: Callable[[Guest], bool] | None = None,
     shell: FakeShell | None = None,
     destroy: bool = False,
+    select: Selection | None = None,
 ) -> tuple[Plan, FakeApi]:
     """Plan ``config`` (default: the almalinux sample) against a fake node (and its SSH shell)."""
     api = FakeApi(dict(responses))
@@ -38,6 +40,7 @@ def build(
         confirm=confirm or (lambda guest: True),
         now=NOW,
         destroy_volumes=destroy,
+        select=select,
     )
     return plan, api
 

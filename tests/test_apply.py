@@ -9,9 +9,11 @@ from proxmoxer import ResourceException
 from fake_pve import ALMA_CONF, FakeApi, FakeShell, alma_responses, alma_shell, forbidden
 from hcl_helpers import parse
 from plan_samples import alma_config, build, drifted_responses, new_ct_responses
+from proxmox import apply as apply_module
 from proxmox.apply import ApplyError, ApplyInterrupted, StateChangedError, apply_plan
 from proxmox.plan import PlanError
 from proxmox.plan_model import Check, Step, state_digest
+from proxmox.selection import Selection
 from proxmox.ssh import ShellError
 from proxmox.tasks import Timing
 
@@ -1113,3 +1115,142 @@ def test_a_password_file_that_cannot_be_used_stops_before_anything_is_written(tm
     with pytest.raises(ApplyError, match=f"password: .*{message}.*nothing was applied"):
         run(secret_plan(f'password_file = "{secret}"\n'), api)
     assert api.writes == []
+
+
+# --- applying parts of a plan (--hcl) -----------------------------------------------------------
+
+
+def pick(*values: str) -> Selection:
+    return Selection.parse(values)
+
+
+def swap_applied() -> dict[str, Any]:
+    """The drifted node once the swap is as planned."""
+    responses = drifted_responses()
+    responses["nodes/pve/lxc/100/config"]["swap"] = 128
+    return responses
+
+
+def test_only_the_selected_parts_are_applied_and_the_rest_is_reported():
+    api = converging(drifted_responses(), swap_applied)
+
+    result, messages, _ = run(drifted_plan(), api, select=pick("memory.swap"))
+
+    assert api.writes == [("PUT", "nodes/pve/lxc/100/config", {"swap": 128, "digest": "cfg-digest-1"})]
+    assert (result.executed, result.remaining, result.replanned) == (1, [], False)
+    assert len(result.not_applied) == 10 and any(change.path == "network[net1]" for change in result.not_applied)
+    assert "Applying 1 step(s) to CT 100 on node pve:" in "\n".join(messages)
+    assert "network[net1]" not in messages[0]  # the plan that is shown is the selected one
+
+
+def test_what_the_selection_does_not_pick_is_not_a_failed_apply():
+    api = FakeApi(drifted_responses())  # nothing changes on this node: the selected change stays
+    result, _, _ = run(drifted_plan(), api, select=pick("memory.swap"))
+
+    assert [change.path for change in result.remaining] == ["memory.swap"]
+
+
+def test_a_selector_that_picks_no_change_stops_before_anything_happens():
+    api = FakeApi(drifted_responses())
+
+    with pytest.raises(ApplyError, match=r"^--hcl rootfs.size, tags picks no change of the diff file"):
+        run(drifted_plan(), api, select=pick("memory.swap", "rootfs.size", "tags"))
+
+    assert api.requests == [] and api.writes == []
+
+
+def test_a_new_ct_can_only_be_created_fully():
+    plan = build(new_ct_responses())[0]
+    api = FakeApi(new_ct_responses())
+
+    with pytest.raises(
+        ApplyError, match=r"^CT alma does not exist yet: a new CT can only be created fully \(no --hcl\)"
+    ):
+        run(plan, api, select=pick("memory"))
+
+    assert api.requests == []
+
+
+def test_a_new_ct_cannot_be_applied_in_parts_even_when_force_creates_it_again():
+    responses = new_ct_responses()  # the CT the plan updates is gone
+
+    with pytest.raises(PlanError, match="a new CT can only be created fully"):
+        run(drifted_plan(), FakeApi(responses), force=True, select=pick("memory.swap"))
+
+
+def test_a_changed_node_still_stops_an_apply_of_parts():
+    api = FakeApi(changed_memory())
+
+    with pytest.raises(StateChangedError):
+        run(drifted_plan(), api, select=pick("memory.swap"))
+
+    assert api.writes == []
+
+
+def test_force_plans_the_selected_parts_again():
+    responses = changed_memory()
+    api = converging(responses, lambda: {**swap_applied(), "nodes/pve/lxc/100/config": swapped(responses)})
+
+    result, messages, _ = run(drifted_plan(), api, force=True, select=pick("memory.swap"))
+
+    assert [(method, path) for method, path, _ in api.writes] == [("PUT", "nodes/pve/lxc/100/config")]
+    assert result.replanned and len(result.not_applied) == 10
+    assert "The node changed since the plan was made (--replan):" in messages[0]
+
+
+def swapped(responses: dict[str, Any]) -> dict[str, Any]:
+    return {**responses["nodes/pve/lxc/100/config"], "swap": 128}
+
+
+def test_a_failed_check_of_a_part_that_is_left_out_does_not_stop_the_apply():
+    responses = drifted_responses()
+    responses["nodes/pve/network"] = [{"iface": "vmbr0", "type": "bridge"}]  # vmbr1 of net1 is gone
+    plan, _ = build(responses)
+    assert not plan.ok
+
+    api = converging(responses, swap_applied)
+    result, _, _ = run(plan, api, select=pick("memory.swap"))
+
+    assert result.executed == 1 and result.remaining == []
+
+
+def test_a_failed_check_of_a_selected_part_stops_the_apply():
+    responses = drifted_responses()
+    responses["nodes/pve/network"] = [{"iface": "vmbr0", "type": "bridge"}]
+    plan, _ = build(responses)
+    api = FakeApi(responses)
+
+    with pytest.raises(ApplyError, match=r"^the selected parts cannot be applied: "):
+        run(plan, api, select=pick("network.net1"))
+
+    assert api.writes == []
+
+
+def test_nothing_is_applied_when_the_selected_parts_already_match():
+    responses = drifted_responses()
+    plan = drifted_plan()
+    responses["nodes/pve/lxc/100/config"]["swap"] = 128  # but the prior digest is the plan's: replan finds nothing
+    plan = replace(plan, prior_digest=state_digest(plan.prior))
+    api = FakeApi(responses)
+
+    with pytest.raises(StateChangedError):
+        run(plan, api, select=pick("memory.swap"))
+
+    plan, _ = build(responses)
+    result, _, _ = run(plan, FakeApi(responses), select=pick("memory.dedicated"))
+    assert result.executed == 1
+
+
+def test_a_selection_that_finds_the_node_already_in_place_applies_nothing(monkeypatch):
+    original = apply_module.replan
+
+    def already_in_place(*args, **kwargs):
+        return replace(original(*args, **kwargs), steps=[], changes=[])
+
+    monkeypatch.setattr(apply_module, "replan", already_in_place)
+    api = FakeApi(drifted_responses())
+
+    result, messages, _ = run(drifted_plan(), api, select=pick("memory.swap"))
+
+    assert (result.executed, api.writes) == (0, [])
+    assert "Nothing to apply: the node already matches the configuration (selected parts)." in messages

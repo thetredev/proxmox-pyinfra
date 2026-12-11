@@ -22,6 +22,7 @@ $ proxmox ct apply alma.plan               # create or update the CT
   documented in [configs/ct.hcl](configs/ct.hcl).
 - **Plan before apply**: a dry run shows every change and every failed check. Plans can be stored as signed
   files and applied later, like `git push`: nothing happens if the node changed in the meantime.
+- **Apply in parts**: `ct apply --hcl network.eth0.bridge` applies only the picked options, items or blocks.
 - **The file is the whole truth**: what a file leaves out is reset to the Proxmox default.
 - **Bootstrap**: shell scripts that run once for a new CT, on the node and inside the booted CT.
 - **Configure the inside** of a CT with your own [pyinfra](https://github.com/pyinfra-dev/pyinfra) deploy,
@@ -473,6 +474,23 @@ proxmox ct apply <diff file> --trust-plan
 # is now and that plan is applied (like `git push -f`). Never creates a CT over an ID that is already
 # in use.
 proxmox ct apply <diff file> --replan
+
+# Apply only parts of the diff file (existing CTs only; a new CT can only be created fully). Every layer
+# can be picked: a whole block, an option, an item of a block, an option of an item. Several selectors
+# are separated by commas or given as repeated --hcl.
+proxmox ct apply <diff file> --hcl network                                   # the whole network block
+proxmox ct apply <diff file> --hcl rootfs.size                               # a resize of the root disk
+proxmox ct apply <diff file> --hcl network.eth0.bridge,network.eth0.ip6      # two options of one NIC
+# Selectors name what the plan lists: `memory.swap`, `network[net0].bridge`, `mount_point[/srv].size`,
+# `firewall.rule[2]`. An item of `network`, `mount_point` or `device` is picked by its HCL label (`net0`)
+# or, for a NIC, by its `name` (`eth0`); a name two items share is an error. Labels with dots go in
+# brackets: `network[eth0.100]`. A removed item is picked like any other (`network.net2`). Firewall rules
+# are positional (`firewall.rule[3]` needs the rules before it to be picked too).
+# The check for a changed node still covers the whole diff file. With --hcl, only the checks of the
+# picked parts must pass, no second plan/apply round follows, and the changes left out are listed
+# afterwards ("Not applied (not selected by --hcl ...)"); that is not an error. A selector that picks no
+# change of the diff file is an error, and so is a picked change that is still different afterwards.
+# `ct apply <config file> --plan --hcl ...` works the same.
 
 # Boot the CT afterwards (`-b`), whatever `boot` in the config file says.
 proxmox ct apply <diff file> --boot

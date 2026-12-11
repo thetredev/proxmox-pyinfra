@@ -13,7 +13,7 @@ interrupt (Ctrl-C) stops it as well, and says how far it got.
 
 import logging
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,7 @@ from proxmox.plan_model import (
 from proxmox.plan_render import render_plan, shown
 from proxmox.pve import Api
 from proxmox.report import Progress, redact
+from proxmox.selection import Selection
 from proxmox.snapshot import Snapshots
 from proxmox.ssh import Shell, ShellError
 from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing, api_errors, is_upid, run_task, wait_for_task
@@ -80,6 +81,7 @@ class ApplyResult:
     executed: int  # how many steps ran
     remaining: list[Change]  # what still differs afterwards (empty: the CT matches the config)
     replanned: bool  # True if --replan planned the configuration again
+    not_applied: list[Change] = field(default_factory=list)  # what --hcl left out (changes still to make)
 
 
 @dataclass(slots=True)
@@ -102,15 +104,23 @@ def apply_plan(
     shell: Shell | None = None,
     timing: Timing = DEFAULT_TIMING,
     snapshots: Snapshots | None = None,
+    select: Selection | None = None,
 ) -> ApplyResult:
     """Apply ``plan`` through ``api`` (a proxmoxer API), reporting what happens to ``progress``.
+
+    ``select`` (``--hcl``): apply only the selected parts of the plan. The plan is planned again against the
+    node (which still has to be as it was planned: the drift check is the same) with only those changes, and
+    that plan is applied; what was left out is in ``ApplyResult.not_applied``. A plan that creates a CT cannot
+    be applied in parts.
 
     ``shell`` is the SSH login to the node, which the raw LXC options need. ``snapshots`` guards every step
     except the creation of the CT (and the destruction of a disk, which a snapshot would keep alive): a
     snapshot is taken first, see ``snapshot``. Raises ApplyError
     (ApplyInterrupted after Ctrl-C) when a step fails or is interrupted.
     """
-    if not plan.ok:
+    if select is not None:
+        _check_selection(plan, select)
+    elif not plan.ok:
         raise ApplyError("the plan has failed checks and cannot be applied")
     if not plan.steps:
         progress("Nothing to apply: the plan has no steps.")
@@ -121,10 +131,14 @@ def apply_plan(
         raise ApplyError(f"the plan cannot be applied: {exc}") from exc
 
     reader = PveReader(api, shell)
-    final, replanned = _verified_plan(plan, reader, kind, force=force, confirm=confirm, progress=progress)
+    final, replanned = _verified_plan(
+        plan, reader, kind, force=force, confirm=confirm, progress=progress, select=select
+    )
     if not final.steps:
-        progress("Nothing to apply: the node already matches the configuration.")
-        return ApplyResult(final.vmid, 0, [], replanned)
+        progress(
+            "Nothing to apply: the node already matches the configuration" + (" (selected parts)." if select else ".")
+        )
+        return ApplyResult(final.vmid, 0, [], replanned, final.deselected)
 
     progress(render_plan(final, color=color))
     nodes = reader.nodes()
@@ -156,36 +170,70 @@ def apply_plan(
             ) from exc
         log.debug("%s %s %s (%.2f s)", step.method, step.path, redact(step.params), time.monotonic() - started)
 
-    remaining = _remaining_changes(final, vmid, reader, kind)
-    return ApplyResult(vmid, len(steps), remaining, replanned)
+    remaining, not_applied = _remaining_changes(final, vmid, reader, kind, select)
+    return ApplyResult(vmid, len(steps), remaining, replanned, not_applied)
 
 
 # --- is the node still as planned? -----------------------------------------------------
 
 
+def _check_selection(plan: Plan, select: Selection) -> None:
+    """``--hcl`` needs a CT that exists, and every selector has to pick a change of the plan."""
+    if plan.action == ACTION_CREATE:
+        noun = GuestKind(plan.kind).noun
+        raise ApplyError(
+            f"{noun} {plan.hostname} does not exist yet: a new {noun} can only be created fully (no --hcl)"
+        )
+    unmatched = select.unmatched(plan.changes, plan.desired, plan.prior or {})
+    if unmatched:
+        have = ", ".join(change.path for change in plan.changes) or "none"
+        raise ApplyError(f"--hcl {', '.join(unmatched)} picks no change of the diff file (changes: {have})")
+
+
 def _verified_plan(
-    plan: Plan, reader: PveReader, kind: GuestType, *, force: bool, confirm: Confirm, progress: Progress
+    plan: Plan,
+    reader: PveReader,
+    kind: GuestType,
+    *,
+    force: bool,
+    confirm: Confirm,
+    progress: Progress,
+    select: Selection | None = None,
 ) -> tuple[Plan, bool]:
-    """The plan to apply: the stored one if the node is unchanged, else (with force) a new one."""
+    """The plan to apply: the stored one if the node is unchanged, else (with force) a new one.
+
+    With ``select`` it is always a new plan, of the selected parts: made from the stored desired state against
+    the node, which is the stored plan itself as long as the node is unchanged.
+    """
     drift = _find_drift(plan, reader, kind)
     if drift.blocked:
         raise ApplyError(drift.blocked)
     if not drift.lines:
-        return _with_current_digest(plan, drift.api_digest), False
+        if select is None:
+            return _with_current_digest(plan, drift.api_digest), False
+        return _selected_plan(plan, reader, confirm, select), False
     if not force:
         raise StateChangedError(drift.lines)
 
     progress("The node changed since the plan was made (--replan):")
     progress("\n".join(f"  {line}" for line in drift.lines))
     progress("Planning the stored configuration again against the node as it is now.\n")
-    fresh = replan(plan, reader, confirm=confirm)
+    fresh = replan(plan, reader, confirm=confirm, select=select)
     if not fresh.ok:
         failed = "; ".join(check.detail for check in fresh.failed_checks)
         raise ApplyError(f"the configuration cannot be applied to the node as it is now: {failed}")
     return fresh, True
 
 
-def replan(plan: Plan, reader: PveReader, *, confirm: Confirm) -> Plan:
+def _selected_plan(plan: Plan, reader: PveReader, confirm: Confirm, select: Selection) -> Plan:
+    selected = replan(plan, reader, confirm=confirm, select=select)
+    if not selected.ok:
+        failed = "; ".join(check.detail for check in selected.failed_checks)
+        raise ApplyError(f"the selected parts cannot be applied: {failed}")
+    return selected
+
+
+def replan(plan: Plan, reader: PveReader, *, confirm: Confirm, select: Selection | None = None) -> Plan:
     """The configuration a plan was made from, planned again against the node as it is now.
 
     The plan's kind of guest must be one this tool manages (a loaded plan's is, see ``planfile.check_plan``).
@@ -201,6 +249,7 @@ def replan(plan: Plan, reader: PveReader, *, confirm: Confirm) -> Plan:
         confirm=confirm,
         destroy_volumes=any(step.method == METHOD_DESTROY for step in plan.steps),
         guest_type=guest_type(plan.kind),
+        select=select,
     )
 
 
@@ -454,8 +503,12 @@ def _run(
         run_task(api, step.method, step.path, step.params, timing=timing)
 
 
-def _remaining_changes(plan: Plan, vmid: int, reader: PveReader, kind: GuestType) -> list[Change]:
-    """Plan the configuration again: what is left to do after applying (should be nothing)."""
+def _remaining_changes(
+    plan: Plan, vmid: int, reader: PveReader, kind: GuestType, select: Selection | None = None
+) -> tuple[list[Change], list[Change]]:
+    """Plan the configuration again: what is left to do after applying (should be nothing).
+
+    Also what ``select`` leaves out (those changes are still to make, by design)."""
     check = plan_desired(
         {**plan.desired, "vmid": vmid},
         reader,
@@ -463,5 +516,6 @@ def _remaining_changes(plan: Plan, vmid: int, reader: PveReader, kind: GuestType
         config_sha256=plan.config_sha256,
         confirm=lambda guest: True,
         guest_type=kind,
+        select=select,
     )
-    return check.changes
+    return check.changes, check.deselected

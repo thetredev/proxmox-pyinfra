@@ -643,6 +643,19 @@ def _add_apply(commands: argparse._SubParsersAction) -> None:
         help=f"with --configure: {_WAIT_TIMEOUT_HELP}",
     )
     parser.add_argument(
+        "--hcl",
+        action="append",
+        metavar="PATHS",
+        help=(
+            "apply only these parts of the diff file, by their HCL path, comma separated (or repeat the option): "
+            "a block (network, rootfs, firewall), one item (network.net0 or network.eth0, mount_point[/srv]) or one "
+            "option (rootfs.size, network.net0.bridge, firewall.rule[2], firewall.alias.lan). The rest of the "
+            "diff file is not applied (and listed afterwards); the node still has to be as planned. Only for a CT "
+            "that exists: a new CT can only be created fully. A label with a dot goes in brackets, "
+            "network[eth0.100]"
+        ),
+    )
+    parser.add_argument(
         "--replan",
         action="store_true",
         help="apply even if the node has changed since the plan was made: plan the configuration again",

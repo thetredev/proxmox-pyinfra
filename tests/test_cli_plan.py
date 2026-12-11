@@ -157,6 +157,7 @@ def test_show_sensitive_belongs_to_json(capsys):
         ["ct", "apply", "plan.bin", "-I", "-N"],
         ["ct", "apply", "plan.bin", "--bootstrap-internet", "--no-bootstrap-internet"],
         ["ct", "plan", CONFIG, "--configure", "."],
+        ["ct", "plan", CONFIG, "--hcl", "memory"],
     ],
 )
 def test_options_of_other_commands_are_refused(capsys, arguments):
@@ -317,6 +318,116 @@ def test_apply_runs_the_stored_plan(pve, tmp_path, capsys):
     assert "[6/6] add rule #5" in out
     assert "Applied 6 step(s). CT 100 now matches the configuration." in out
     assert [method for method, _, _ in api.writes] == ["PUT"] * 4 + ["POST"] * 2
+
+
+def test_apply_hcl_applies_only_the_selected_parts(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, lambda: {**drifted_responses(), **swap_fixed()}))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(path), "--hcl", "memory.swap"]) == 0
+
+    err = capsys.readouterr().err
+    assert "Applied 1 step(s). The selected parts (memory.swap) of CT 100 now match." in err
+    assert "Not applied (not selected by --hcl memory.swap), CT 100 still differs here:" in err
+    assert "network[net1]" in err
+    assert [(method, target) for method, target, _ in api.writes] == [("PUT", "nodes/pve/lxc/100/config")]
+
+
+def test_apply_hcl_of_everything_leaves_nothing_out(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+    pve(responses, **converging(responses, alma_responses))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(path), "--hcl", "memory,dns,mount_point,network,firewall"]) == 0
+
+    err = capsys.readouterr().err
+    assert "now match." in err and "Not applied" not in err
+
+
+def test_finishing_a_selection_that_changed_nothing_only_lists_what_was_left(capsys):
+    from proxmox.apply import ApplyResult
+    from proxmox.plan_model import Change
+    from proxmox.report import Reporter
+    from proxmox.selection import Selection
+    from proxmox.workflow import _finish_selection
+
+    left = Change(path="memory.swap", op="change", before=64, after=128)
+    result = ApplyResult(vmid=100, executed=0, remaining=[], replanned=False, not_applied=[left])
+
+    assert _finish_selection(result, Selection.parse(["memory.dedicated"]), Reporter()) == 0
+
+    err = capsys.readouterr().err
+    assert "Not applied (not selected by --hcl memory.dedicated), CT 100 still differs here:" in err
+    assert "now match" not in err
+
+
+def swap_fixed():
+    config = dict(drifted_responses()["nodes/pve/lxc/100/config"], swap=128)
+    return {"nodes/pve/lxc/100/config": config}
+
+
+def test_apply_hcl_fails_when_a_selected_part_stays_different(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    api = pve(drifted_responses())  # writes change nothing
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(path), "--hcl", "memory.swap"]) == 1
+
+    assert "memory.swap" in capsys.readouterr().err
+    assert api.writes
+
+
+def test_apply_hcl_refuses_a_selector_that_picks_nothing(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    api = pve(drifted_responses())
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(path), "--hcl", "tags"]) == 1
+
+    assert "--hcl tags picks no change of the diff file" in capsys.readouterr().err
+    assert api.writes == []
+
+
+def test_apply_hcl_refuses_a_malformed_selector(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    pve(drifted_responses())
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(path), "--hcl", "network..bridge"]) == 1
+
+    assert capsys.readouterr().err.startswith("error: ")
+
+
+def test_apply_hcl_cannot_create_a_ct(pve, tmp_path, capsys):
+    pve(new_ct_responses())
+    path = tmp_path / "plan.bin"
+    assert cli.main(["ct", "plan", CONFIG, "--yes", "--output", str(path)]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(path), "--hcl", "memory"]) == 1
+
+    assert "can only be created fully" in capsys.readouterr().err
+
+
+def test_apply_plan_takes_hcl_too(pve, capsys):
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, lambda: {**drifted_responses(), **swap_fixed()}))
+
+    assert cli.main(["ct", "apply", CONFIG, "--plan", "--yes", "--hcl", "memory.swap"]) == 0
+
+    assert "The selected parts (memory.swap) of CT 100 now match." in capsys.readouterr().err
+    assert len(api.writes) == 1
+
+
+def test_apply_hcl_on_the_fly_cannot_create_a_ct(pve, capsys):
+    pve(new_ct_responses())
+
+    assert cli.main(["ct", "apply", CONFIG, "--plan", "--yes", "--hcl", "memory"]) == 1
+
+    assert "can only be created fully" in capsys.readouterr().err
 
 
 def test_a_plan_from_another_machine_needs_its_key_or_trust(pve, tmp_path, capsys, monkeypatch):

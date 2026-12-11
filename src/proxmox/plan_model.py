@@ -136,6 +136,9 @@ class Plan:
     # The validated configuration (as ``load_ct_config`` returns it) that ``desired`` was made from;
     # empty for a plan that was made from ``desired`` alone. A diff file is checked against it.
     config: dict[str, Any] = field(default_factory=dict)
+    # The changes ``--hcl`` left out of this plan (``selection``). Never stored in a diff file: a plan made
+    # with a selection only exists while it is applied.
+    deselected: list[Change] = field(default_factory=list)
     version: int = PLAN_VERSION
 
     @property

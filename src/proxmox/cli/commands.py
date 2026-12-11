@@ -56,6 +56,7 @@ from proxmox.pve import Api, create_client, get_version
 from proxmox.remote import run_in_ct
 from proxmox.report import Reporter, hide_secrets, sanitize, use_color
 from proxmox.scaffold import scaffold_ct
+from proxmox.selection import Selection
 from proxmox.selfcheck import check_setup, lab_facts, openssh_probe, sshd_journal
 from proxmox.snapshot import SnapshotOptions, Snapshots, describe
 from proxmox.ssh import create_shell
@@ -470,6 +471,7 @@ def apply_options(args: argparse.Namespace) -> ApplyOptions:
         confirm=confirmer(_assume_yes(args)),
         confirm_offline=offline_confirmer(_assume_yes(args)),
         snapshot=snapshot_options(args),
+        select=Selection.parse(args.hcl) if args.hcl else None,
     )
 
 

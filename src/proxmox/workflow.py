@@ -23,6 +23,7 @@ from proxmox.plan_render import bootstrap_lines, describe_change, render_plan
 from proxmox.power import start_ct
 from proxmox.pve import Api
 from proxmox.report import Reporter
+from proxmox.selection import Selection
 from proxmox.snapshot import SnapshotOptions, Snapshots, guarded
 from proxmox.ssh import Shell
 from proxmox.tasks import ApplyError
@@ -43,6 +44,7 @@ class ApplyOptions:
     confirm_offline: ConfirmOffline | None = None  # run boot scripts without internet?
     # --snapshots off|atomic|nested
     snapshot: SnapshotOptions = field(default_factory=SnapshotOptions)
+    select: Selection | None = None  # --hcl: apply only these parts of the diff file (an existing CT only)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +148,9 @@ def apply_rounds(
     plan: Plan, node: Connection, options: ApplyOptions, reporter: Reporter, snapshots: Snapshots | None = None
 ) -> tuple[int, int | None]:
     """Apply the plan, then plan again and apply what is left; (exit status, CT ID)."""
-    result = _apply(plan, node, options.replan, options.confirm, reporter, snapshots)
+    result = _apply(plan, node, options.replan, options.confirm, reporter, snapshots, options.select)
+    if options.select is not None:
+        return _finish_selection(result, options.select, reporter), result.vmid
     if result.executed == 0:
         return 0, result.vmid
     if result.remaining:
@@ -156,8 +160,30 @@ def apply_rounds(
     return 0, result.vmid
 
 
+def _finish_selection(result: ApplyResult, select: Selection, reporter: Reporter) -> int:
+    """The end of an apply of selected parts (``--hcl``): no second round, what was left out is listed.
+
+    The parts that were selected have to match now; the rest of the diff file is deliberately not applied.
+    """
+    if result.remaining:
+        _report_remaining(result, reporter, "")
+        return 1
+    if result.executed:
+        reporter(f"\nApplied {result.executed} step(s). The selected parts ({select}) of CT {result.vmid} now match.")
+    if result.not_applied:
+        reporter(f"\nNot applied (not selected by --hcl {select}), CT {result.vmid} still differs here:")
+        reporter("\n".join(f"  {describe_change(change)}" for change in result.not_applied))
+    return 0
+
+
 def _apply(
-    plan: Plan, node: Connection, force: bool, confirm: Confirm, reporter: Reporter, snapshots: Snapshots | None
+    plan: Plan,
+    node: Connection,
+    force: bool,
+    confirm: Confirm,
+    reporter: Reporter,
+    snapshots: Snapshots | None,
+    select: Selection | None = None,
 ) -> ApplyResult:
     return apply_plan(
         plan,
@@ -168,6 +194,7 @@ def _apply(
         progress=reporter,
         color=reporter.color,
         snapshots=snapshots,
+        select=select,
     )
 
 
