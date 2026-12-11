@@ -5,22 +5,16 @@ import pytest
 from fake_pve import ALMA_CONFIG, ALMA_RULES
 from hcl_helpers import canon
 from proxmox.ct_model import (
-    canonical_address_spec,
-    canonical_cidr,
     canonical_domains,
-    canonical_rule,
     complete_with_defaults,
     config_from_api,
     diff_config,
-    firewall_from_api,
-    format_size,
-    gib,
     manages_lxc,
-    parse_property_string,
-    parse_size,
     reboot_note,
     touched_options,
 )
+from proxmox.firewall import canonical_address_spec, canonical_cidr, canonical_rule, firewall_from_api
+from proxmox.model_common import format_size, gib, parse_property_string, parse_size
 from proxmox.plan_model import OP_ADD, OP_CHANGE, OP_REMOVE, Change
 
 # --- sizes -----------------------------------------------------------------------------
@@ -1258,6 +1252,7 @@ def test_every_scalar_option_is_either_compared_with_a_default_or_says_which_ct_
 def test_the_block_tables_know_exactly_the_options_of_each_block():
     from proxmox import ct_model as model
     from proxmox import ct_validation as validation
+    from proxmox import firewall
 
     assert set(model.BLOCK_OPTIONS["features"]) == set(validation._FEATURES_KEYS)
     assert set(model.BLOCK_OPTIONS["cpu"]) == set(validation._CPU_KEYS)
@@ -1270,17 +1265,18 @@ def test_the_block_tables_know_exactly_the_options_of_each_block():
     assert set(model.ITEM_OPTIONS["device"]) == set(validation._DEVICE_KEYS)
     network = {"name", "bridge", "mac_address"}  # which interface it is: never reset
     assert set(model.ITEM_OPTIONS["network"]) | network == set(validation._NETWORK_KEYS)
-    assert set(model.FIREWALL_OPTIONS) == set(model.FIREWALL_OPTION_KEYS)
-    assert set(model.FIREWALL_OPTION_KEYS) <= set(validation._FIREWALL_KEYS)
+    assert set(firewall.FIREWALL_OPTIONS) == set(firewall.FIREWALL_OPTION_KEYS)
+    assert set(firewall.FIREWALL_OPTION_KEYS) <= set(firewall._FIREWALL_KEYS)
 
 
 def test_the_reset_tables_are_derived_from_the_option_tables():
     from proxmox import ct_model as model
+    from proxmox import firewall
 
     assert model._RESET_SCALARS["entrypoint"] is None  # removed, although Proxmox assumes /sbin/init
     assert model._SCALAR_DEFAULTS["entrypoint"] == "/sbin/init"
     assert "architecture" not in model._RESET_SCALARS and model._SCALAR_DEFAULTS["architecture"] == "amd64"
     assert "hookscript" not in model._SCALAR_DEFAULTS and model._RESET_SCALARS["hookscript"] is None
     assert model._RESET_MOUNT_POINT == {**model._RESET_VOLUME, "backup": False, "keepattrs": False}
-    assert model._RESET_FIREWALL == {**model._FIREWALL_DEFAULTS, "policy_in": None, "policy_out": None}
+    assert firewall._RESET_FIREWALL == {**firewall._FIREWALL_DEFAULTS, "policy_in": None, "policy_out": None}
     assert "type" not in model._RESET_NETWORK and model._ITEM_DEFAULTS["network"]["type"] == "veth"

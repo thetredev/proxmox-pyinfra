@@ -2,7 +2,7 @@
 
 import pytest
 
-from proxmox import ct_model, ct_params, ct_validation, schema
+from proxmox import ct_model, ct_params, ct_validation, firewall, schema
 from proxmox.schema import MISSING, Kind, Option
 
 TABLES: dict[str, tuple[Option, ...]] = {"top level": schema.TOP_LEVEL, **schema.BLOCKS}
@@ -58,7 +58,7 @@ def test_the_validation_key_lists_are_the_schema():
         ("mount_point", ct_validation._MOUNT_POINT_KEYS),
         ("device", ct_validation._DEVICE_KEYS),
         ("network", ct_validation._NETWORK_KEYS),
-        ("firewall", ct_validation._FIREWALL_KEYS),
+        ("firewall", firewall._FIREWALL_KEYS),
     ):
         assert keys == schema.names(schema.BLOCKS[name]), name
 
@@ -92,7 +92,7 @@ def test_every_scalar_is_read_back_from_the_api_by_its_api_name_and_kind():
 
 
 def test_firewall_options_are_read_by_kind():
-    options = ct_model.firewall_from_api({"enable": "1", "macfilter": 0, "policy_in": "DROP"}, [], [], {})["options"]
+    options = firewall.firewall_from_api({"enable": "1", "macfilter": 0, "policy_in": "DROP"}, [], [], {})["options"]
     assert options == {"enable": True, "macfilter": False, "policy_in": "DROP"}
 
 

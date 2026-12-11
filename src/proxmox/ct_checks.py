@@ -12,7 +12,7 @@ lazy from proxmoxer import ResourceException
 
 from proxmox.ct_model import touched_options
 from proxmox.ct_state import PveReader
-from proxmox.ct_validation import ALIAS_REFERENCE
+from proxmox.firewall import ALIAS_REFERENCE
 from proxmox.plan_model import (
     CHECK_FAILED,
     CHECK_OK,

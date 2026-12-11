@@ -3,6 +3,7 @@
 from typing import Any
 
 from proxmox import ct_validation as validation
+from proxmox import firewall as firewall_rules
 
 
 def _union(bodies: Any) -> set[str]:
@@ -25,7 +26,7 @@ def assert_uses_every_schema_option(data: dict[str, Any]) -> None:
         "memory": validation._MEMORY_KEYS,
         "startup": validation._STARTUP_KEYS,
         "dns": validation._DNS_KEYS,
-        "firewall": validation._FIREWALL_KEYS,
+        "firewall": firewall_rules._FIREWALL_KEYS,
     }
     for name, keys in single_blocks.items():
         assert set(data[name][0]) == set(keys), name
@@ -46,8 +47,8 @@ def assert_uses_every_schema_option(data: dict[str, Any]) -> None:
     assert set(lxc["cgroup2"][0]) == set(validation._CGROUP2_KEYS)
 
     firewall = data["firewall"][0]
-    assert _union(firewall["rule"]) == set(validation._RULE_KEYS)
-    assert _union(body for item in firewall["alias"] for body in item.values()) == set(validation._ALIAS_KEYS)
+    assert _union(firewall["rule"]) == set(firewall_rules._RULE_KEYS)
+    assert _union(body for item in firewall["alias"] for body in item.values()) == set(firewall_rules._ALIAS_KEYS)
     ipsets = [body for item in firewall["ipset"] for body in item.values()]
-    assert _union(ipsets) == set(validation._IPSET_KEYS)
-    assert _union(entry for ipset in ipsets for entry in ipset["entry"]) == set(validation._IPSET_ENTRY_KEYS)
+    assert _union(ipsets) == set(firewall_rules._IPSET_KEYS)
+    assert _union(entry for ipset in ipsets for entry in ipset["entry"]) == set(firewall_rules._IPSET_ENTRY_KEYS)

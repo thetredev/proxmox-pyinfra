@@ -7,7 +7,7 @@ from fake_pve import FakeApi, alma_responses, forbidden
 from proxmox import cli
 from proxmox.apply import ApplyError
 from proxmox.cli import commands
-from proxmox.ct_state import Guest
+from proxmox.ct_state import KIND_VM, Guest
 from proxmox.power import power_ct, start_ct
 from proxmox.tasks import Timing
 
@@ -139,6 +139,53 @@ def test_a_vm_is_never_touched():
     with pytest.raises(ApplyError, match="virtual machine"):
         run(api, "stop", guest(kind="qemu"))
     assert api.writes == []
+
+
+def test_a_command_for_vms_never_touches_a_ct():
+    _, api = node()
+    with pytest.raises(ApplyError, match=r"^ID 100 is a container \(alma\), not a VM$"):
+        run(api, "stop", guest(), kind=KIND_VM)
+    with pytest.raises(ApplyError, match=r"^cannot boot VM 100: it does not exist$"):
+        start_ct(api, "pve", 100, progress=print, timing=NO_SLEEP, kind=KIND_VM)
+    assert api.writes == []
+
+
+def vm_node(status: str) -> FakeApi:
+    """VM 200 on node pve: every power task ends at once and the VM reports the new state at once."""
+    resources = [{"type": "qemu", "vmid": 200, "name": "db", "node": "pve", "status": status}]
+    state = {"now": status}
+    responses: dict[str, Any] = {
+        "cluster/resources": resources,
+        "nodes/pve/qemu/200/status/current": lambda **_: {"status": state["now"]},
+        f"nodes/pve/tasks/{UPID}/status": {"status": "stopped", "exitstatus": "OK"},
+    }
+    for action in ("start", "shutdown", "stop", "reboot"):
+        responses[f"POST nodes/pve/qemu/200/status/{action}"] = UPID
+
+    def written(method, path, params):
+        state["now"] = "stopped" if path.endswith(("/shutdown", "/stop")) else "running"
+        resources[0]["status"] = state["now"]
+
+    return FakeApi(responses, on_write=written)
+
+
+@pytest.mark.parametrize(
+    ("status", "action", "done"),
+    [
+        ("stopped", "start", "is running."),
+        ("running", "stop", "is stopped."),
+        ("running", "restart", "is running again."),
+    ],
+)
+def test_the_power_commands_use_the_path_of_the_guest_s_kind(status, action, done):
+    api = vm_node(status)
+    vm = Guest(vmid=200, name="db", node="pve", kind="qemu", status=status)
+
+    messages = run(api, action, vm, kind=KIND_VM)
+
+    verb = {"start": "start", "stop": "stop", "restart": "reboot"}[action]
+    assert [(method, path) for method, path, _ in api.writes] == [("POST", f"nodes/pve/qemu/200/status/{verb}")]
+    assert messages[-1] == f"VM 200 - db {done}"
 
 
 def test_an_unknown_action():

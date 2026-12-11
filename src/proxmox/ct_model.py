@@ -5,7 +5,9 @@ Both the HCL configuration and Proxmox's API view of a container are converted t
 
 - single blocks (``features``, ``cpu``, ``memory``, ``startup``, ``rootfs``, ``dns``) are dicts;
 - ``network``, ``mount_points`` and ``devices`` are dicts keyed by label, label and path;
-- ``firewall`` holds ``options``, ``rules`` (an ordered list), ``aliases`` and ``ipsets``.
+- ``firewall`` holds ``options``, ``rules`` (an ordered list), ``aliases`` and ``ipsets`` (see ``firewall``).
+
+The parts that are not about CTs (sizes, API values, the diff primitives) are in ``model_common``.
 
 For a CT that exists, the configuration is the whole truth (``complete_with_defaults``): an
 option it leaves out is reset to the Proxmox default, or removed, if the CT has it set to
@@ -17,14 +19,29 @@ volume name, ...) are never reset (see the ``_RESET_*`` tables) and never show u
 import copy
 import ipaddress
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from proxmox import schema
-from proxmox.ct_validation import ALIAS_REFERENCE, check_variables
+from proxmox.ct_validation import check_variables
+from proxmox.firewall import canonical_firewall, complete_firewall, diff_firewall
+from proxmox.model_common import (
+    api_bool,
+    canonical_ip,
+    compare,
+    compare_collection,
+    compare_mapping,
+    defaults_of,
+    format_size,
+    parse_property_string,
+    parse_size,
+    read_options,
+    reset,
+    resets_of,
+    split_list,
+)
 from proxmox.plan_model import OP_ADD, OP_CHANGE, OP_REMOVE, Change
-from proxmox.pve_firewall_data import MACRO_NAMES
 from proxmox.schema import Kind, Option
 
 # The tables of this module are views of the schema (proxmox.schema), which has every option's
@@ -42,7 +59,6 @@ SCALAR_KEYS = schema.names(
     if option.kind in _COMPARED_SCALARS and not option.create_only and not option.tool
 )
 BLOCK_KEYS = schema.names(option for option in schema.TOP_LEVEL if option.kind is Kind.BLOCK)
-FIREWALL_OPTION_KEYS = schema.names(schema.FIREWALL_OPTIONS)
 
 MISSING = schema.MISSING
 NEVER = schema.NEVER
@@ -62,35 +78,20 @@ BLOCK_OPTIONS: dict[str, dict[str, Option]] = {
 ITEM_OPTIONS: dict[str, dict[str, Option]] = {
     name: schema.by_name(schema.BLOCKS[name]) for name in ("mount_point", "device", "network")
 }
-FIREWALL_OPTIONS: dict[str, Option] = schema.by_name(schema.FIREWALL_OPTIONS)
 
-
-def _defaults(options: dict[str, Option]) -> dict[str, Any]:
-    return {key: option.default for key, option in options.items() if option.default is not MISSING}
-
-
-def _resets(options: dict[str, Option]) -> dict[str, Any]:
-    return {key: option.reset_value for key, option in options.items() if option.resettable}
-
-
-_SCALAR_DEFAULTS = _defaults(SCALAR_OPTIONS)
-_BLOCK_DEFAULTS = {name: _defaults(options) for name, options in {**BLOCK_OPTIONS, "rootfs": VOLUME_OPTIONS}.items()}
-_ITEM_DEFAULTS = {name: _defaults(options) for name, options in ITEM_OPTIONS.items()}
-_FIREWALL_DEFAULTS = _defaults(FIREWALL_OPTIONS)
+_SCALAR_DEFAULTS = defaults_of(SCALAR_OPTIONS)
+_BLOCK_DEFAULTS = {name: defaults_of(options) for name, options in {**BLOCK_OPTIONS, "rootfs": VOLUME_OPTIONS}.items()}
+_ITEM_DEFAULTS = {name: defaults_of(options) for name, options in ITEM_OPTIONS.items()}
 # What an option that the configuration leaves out is set back to on an existing CT. Left alone
 # are the NEVER options: the volume itself, a network's name, bridge, type and MAC address, ...
-_RESET_SCALARS = _resets(SCALAR_OPTIONS)
-_RESET_BLOCKS = {name: _resets(options) for name, options in BLOCK_OPTIONS.items()}
-_RESET_VOLUME = _resets(VOLUME_OPTIONS)
-_RESET_MOUNT_POINT = _resets(ITEM_OPTIONS["mount_point"])
-_RESET_NETWORK = _resets(ITEM_OPTIONS["network"])
-_RESET_DEVICE = _resets(ITEM_OPTIONS["device"])
-_RESET_FIREWALL = _resets(FIREWALL_OPTIONS)
+_RESET_SCALARS = resets_of(SCALAR_OPTIONS)
+_RESET_BLOCKS = {name: resets_of(options) for name, options in BLOCK_OPTIONS.items()}
+_RESET_VOLUME = resets_of(VOLUME_OPTIONS)
+_RESET_MOUNT_POINT = resets_of(ITEM_OPTIONS["mount_point"])
+_RESET_NETWORK = resets_of(ITEM_OPTIONS["network"])
+_RESET_DEVICE = resets_of(ITEM_OPTIONS["device"])
 
 _IP_KEYWORDS = frozenset({"dhcp", "manual", "auto"})
-_MACROS_BY_LOWERCASE = {name.lower(): name for name in MACRO_NAMES}
-_SIZE = re.compile(r"([0-9]+(?:\.[0-9]+)?)([KMGT](?:iB)?)?")
-_UNITS = (("T", 1024**4), ("G", 1024**3), ("M", 1024**2), ("K", 1024))
 
 # Options that Proxmox cannot apply to a running CT: a change takes effect after a reboot. Growing
 # a volume (``size``) is the exception and happens live. Networks, CPU, memory and the like are
@@ -99,33 +100,6 @@ _REBOOT_OPTIONS = frozenset(option.name for option in schema.TOP_LEVEL if option
 _VOLUME_OPTIONS = frozenset({"rootfs", "mount_point"})
 REBOOT_NOTE = "requires reboot"
 RECREATE_NOTE = "requires backup and restore, not just a reboot"
-
-
-# --- sizes -----------------------------------------------------------------------------
-
-
-def parse_size(text: str) -> int:
-    """Bytes in a size like ``8G`` or ``512M`` (without a unit, the number is bytes)."""
-    match = _SIZE.fullmatch(text)
-    if not match:
-        raise ValueError(f"not a size: {text!r}")
-    number, unit = match.groups()
-    multiplier = dict(_UNITS)[unit[0]] if unit else 1
-    return int(float(number) * multiplier)
-
-
-def format_size(size: int) -> str:
-    """The shortest exact form of a size in bytes, e.g. ``8G``."""
-    for unit, multiplier in _UNITS:
-        if size and size % multiplier == 0:
-            return f"{size // multiplier}{unit}"
-    return str(size)
-
-
-def gib(size: str) -> str:
-    """A size as a number of GiB for ``storage:SIZE_IN_GiB``, e.g. ``8`` or ``0.5``."""
-    value = parse_size(size) / 1024**3
-    return f"{value:.9f}".rstrip("0").rstrip(".")
 
 
 # --- the configuration (desired state) -------------------------------------------------
@@ -166,7 +140,7 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
     if "network" in config:
         out["networks"] = {label: canonical_network(body) for item in config["network"] for label, body in item.items()}
     if "firewall" in config:
-        out["firewall"] = _canonical_firewall(config["firewall"][0])
+        out["firewall"] = canonical_firewall(config["firewall"][0])
     if "lxc" in config:
         out["lxc"] = _canonical_lxc(config["lxc"][0])
     if "bootstrap" in config:
@@ -222,7 +196,7 @@ def canonical_network(body: Mapping[str, Any]) -> dict[str, Any]:
             out[key] = _canonical_ip_config(out[key])
     for key in ("gateway", "gateway6"):
         if key in out:
-            out[key] = _canonical_ip(out[key])
+            out[key] = canonical_ip(out[key])
     return out
 
 
@@ -233,106 +207,6 @@ def _canonical_ip_config(value: str) -> str:
         return str(ipaddress.ip_interface(value))
     except ValueError:
         return value
-
-
-def _canonical_ip(value: str) -> str:
-    try:
-        return str(ipaddress.ip_address(value))
-    except ValueError:
-        return value
-
-
-def canonical_cidr(value: str) -> str:
-    """An IP address or network as ``address/prefix`` (host bits cleaned); aliases unchanged."""
-    if ALIAS_REFERENCE.fullmatch(value):
-        return value
-    try:
-        return str(ipaddress.ip_network(value, strict=False))
-    except ValueError:
-        return value
-
-
-def canonical_address_spec(spec: str) -> str:
-    """Normalise a rule's ``source``/``dest``: IP sets and aliases stay, addresses are compressed."""
-    if spec.startswith("+") or ALIAS_REFERENCE.fullmatch(spec):
-        return spec
-    parts = []
-    for element in spec.split(","):
-        if "-" in element:
-            parts.append("-".join(_canonical_ip(end) for end in element.split("-")))
-        elif "/" in element:
-            parts.append(canonical_cidr(element))
-        else:
-            parts.append(_canonical_ip(element))
-    return ",".join(parts)
-
-
-def canonical_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
-    """A firewall rule without what Proxmox derives or defaults (position, digest, ipversion)."""
-    out: dict[str, Any] = {}
-    for raw_key, raw_value in rule.items():
-        key = raw_key.replace("-", "_")
-        value = raw_value
-        if key in ("pos", "digest", "ipversion"):
-            continue
-        if key == "enable":
-            if not _api_bool(value):
-                out["enable"] = False
-            continue
-        if key == "log" and value == "nolog":
-            continue
-        if key == "comment" and not value:
-            continue
-        if key in ("dport", "sport", "proto"):
-            value = str(value)
-        elif key == "macro":
-            value = _MACROS_BY_LOWERCASE.get(str(value).lower(), value)
-        elif key in ("source", "dest"):
-            value = canonical_address_spec(value)
-        out[key] = value
-    return out
-
-
-def _canonical_firewall(block: Mapping[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    options = {key: block[key] for key in FIREWALL_OPTION_KEYS if key in block}
-    if options:
-        out["options"] = options
-    if "rule" in block:
-        out["rules"] = [canonical_rule(rule) for rule in block["rule"]]
-    if "alias" in block:
-        out["aliases"] = {
-            name.lower(): _canonical_alias(name, body) for item in block["alias"] for name, body in item.items()
-        }
-    if "ipset" in block:
-        out["ipsets"] = {
-            name.lower(): _canonical_ipset(name, body.get("comment"), body.get("entry", []))
-            for item in block["ipset"]
-            for name, body in item.items()
-        }
-    return out
-
-
-def _canonical_alias(name: str, body: Mapping[str, Any]) -> dict[str, Any]:
-    out = {"name": name, "cidr": canonical_cidr(body["cidr"])}
-    if body.get("comment"):
-        out["comment"] = body["comment"]
-    return out
-
-
-def _canonical_ipset(name: str, comment: str | None, entries: Sequence[Mapping[str, Any]]) -> dict:
-    out: dict[str, Any] = {"name": name, "entries": []}
-    if comment:
-        out["comment"] = comment
-    for entry in entries:
-        item = {"cidr": canonical_cidr(entry["cidr"])}
-        if entry.get("nomatch"):
-            item["nomatch"] = True
-        if entry.get("comment"):
-            item["comment"] = entry["comment"]
-        out["entries"].append(item)
-    out["entries"].sort(key=lambda item: item["cidr"])
-    return out
 
 
 # --- the live CT (current state) -------------------------------------------------------
@@ -346,68 +220,6 @@ class Slots:
     devices: dict[str, str] = field(default_factory=dict)
 
 
-def _api_bool(value: Any) -> bool:
-    """A flag as the API returns it (1, "1", "on", ...); anything else is false.
-
-    Lenient on purpose, unlike ``config._parse_bool`` (which rejects what it does not know): this
-    reads what Proxmox wrote, not what a user typed.
-    """
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _split_list(text: str) -> list[str]:
-    return [item for item in re.split(r"[;,\s]+", text) if item]
-
-
-def parse_property_string(text: str, default_key: str | None = None) -> dict[str, str]:
-    """Parse ``key=value,key=value`` (a bare first value is stored under ``default_key``)."""
-    result: dict[str, str] = {}
-    for raw_part in text.split(","):
-        part = raw_part.strip()
-        if not part:
-            continue
-        key, equals, value = part.partition("=")
-        if equals:
-            result[key] = value
-        elif default_key is not None and default_key not in result:
-            result[default_key] = key
-        else:
-            raise ValueError(f"unexpected value {key!r} in {text!r}")
-    return result
-
-
-def _number(text: Any) -> int | float:
-    value = float(text)
-    return int(value) if value == int(value) else value
-
-
-def _from_api(kind: Kind, value: Any) -> Any:
-    """A value as the API returns it, in canonical form, by the option's kind."""
-    match kind:
-        case Kind.BOOL:
-            return _api_bool(value)
-        case Kind.INT:
-            return int(value)
-        case Kind.NUMBER:
-            return _number(value)
-        case Kind.LIST:
-            return sorted(_split_list(str(value)))  # the order of these lists does not matter
-        case Kind.MAP:
-            return dict(item.split("=", 1) for item in str(value).split("\0") if item)
-        case _:
-            return value  # text as Proxmox wrote it
-
-
-def _read_options(props: Mapping[str, Any], options: Iterable[Option], *, skip: Iterable[str] = ()) -> dict[str, Any]:
-    """The values of ``options`` in ``props`` (keyed by API name), by the schema's API names and kinds."""
-    skipped = set(skip)
-    return {
-        option.name: _from_api(option.kind, props[option.api])
-        for option in options
-        if option.api is not None and option.api in props and option.name not in skipped
-    }
-
-
 def _volume_from_api(props: Mapping[str, str]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     volume = props["volume"]
@@ -417,31 +229,31 @@ def _volume_from_api(props: Mapping[str, str]) -> dict[str, Any]:
         out["storage"] = storage
     if "size" in props:
         out["size"] = format_size(parse_size(props["size"]))
-    out.update(_read_options(props, schema.MOUNT_POINT))  # a rootfs has no backup or keepattrs
+    out.update(read_options(props, schema.MOUNT_POINT))  # a rootfs has no backup or keepattrs
     return out
 
 
 def _network_from_api(text: str) -> dict[str, Any]:
     props = parse_property_string(text)
-    out = _read_options(props, schema.NETWORK, skip=("mac_address", "trunks"))
+    out = read_options(props, schema.NETWORK, skip=("mac_address", "trunks"))
     if "hwaddr" in props:
         out["mac_address"] = props["hwaddr"].upper()
     if "trunks" in props:
-        out["trunks"] = sorted(int(vlan) for vlan in _split_list(props["trunks"]))
+        out["trunks"] = sorted(int(vlan) for vlan in split_list(props["trunks"]))
     return canonical_network(out)
 
 
 def _device_from_api(text: str) -> tuple[str, dict[str, Any]]:
     props = parse_property_string(text, "path")
-    return props["path"], _read_options(props, schema.DEVICE)
+    return props["path"], read_options(props, schema.DEVICE)
 
 
 def _features_from_api(text: str) -> dict[str, Any]:
     """Every flag, also one the schema does not know: a rewrite of ``features`` keeps it."""
     props = parse_property_string(text)
-    out: dict[str, Any] = {key: _api_bool(value) for key, value in props.items() if key not in ("mount",)}
+    out: dict[str, Any] = {key: api_bool(value) for key, value in props.items() if key not in ("mount",)}
     if "mount" in props:
-        out["mount"] = sorted(_split_list(props["mount"]))
+        out["mount"] = sorted(split_list(props["mount"]))
     return out
 
 
@@ -450,24 +262,24 @@ def config_from_api(api: Mapping[str, Any]) -> tuple[dict[str, Any], Slots]:
     out: dict[str, Any] = {}
     slots = Slots()
 
-    out.update(_read_options(api, SCALAR_OPTIONS.values()))
+    out.update(read_options(api, SCALAR_OPTIONS.values()))
     if "description" in out:
         out["description"] = str(out["description"]).rstrip()
     if "features" in api:
         out["features"] = _features_from_api(api["features"])
 
     for name in ("cpu", "memory"):
-        block = _read_options(api, schema.BLOCKS[name])
+        block = read_options(api, schema.BLOCKS[name])
         if block:
             out[name] = block
     if "startup" in api:
-        out["startup"] = _read_options(parse_property_string(api["startup"], "order"), schema.STARTUP)
+        out["startup"] = read_options(parse_property_string(api["startup"], "order"), schema.STARTUP)
 
     dns: dict[str, Any] = {}
     if "searchdomain" in api:
-        dns["domain"] = canonical_domains(_split_list(api["searchdomain"]))
+        dns["domain"] = canonical_domains(split_list(api["searchdomain"]))
     if "nameserver" in api:
-        dns["servers"] = _split_list(api["nameserver"])
+        dns["servers"] = split_list(api["nameserver"])
     if dns:
         out["dns"] = dns
 
@@ -488,85 +300,7 @@ def config_from_api(api: Mapping[str, Any]) -> tuple[dict[str, Any], Slots]:
     return out, slots
 
 
-def firewall_from_api(
-    options: Mapping[str, Any],
-    rules: Sequence[Mapping[str, Any]],
-    aliases: Sequence[Mapping[str, Any]],
-    ipsets: Mapping[str, tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]],
-) -> dict[str, Any]:
-    """Convert a CT's firewall as returned by the API to canonical form.
-
-    ``ipsets`` maps an IP set's name to its API entry and the list of its entries.
-    """
-    return {
-        "options": _read_options(options, schema.FIREWALL_OPTIONS),
-        "rules": [canonical_rule(rule) for rule in rules],
-        "aliases": {alias["name"].lower(): _canonical_alias(alias["name"], alias) for alias in aliases},
-        "ipsets": {
-            name.lower(): _canonical_ipset(name, entry.get("comment"), entries)
-            for name, (entry, entries) in ipsets.items()
-        },
-    }
-
-
 # --- the diff --------------------------------------------------------------------------
-
-
-def _same(desired: Any, current: Any) -> bool:
-    return isinstance(desired, bool) == isinstance(current, bool) and desired == current
-
-
-def _compare(changes: list[Change], path: str, desired: Any, current: Any, note: str = "") -> None:
-    if desired is None:  # explicitly unset
-        if current is not MISSING and current is not None:
-            changes.append(Change(path, OP_REMOVE, current, None))
-    elif current is MISSING:
-        changes.append(Change(path, OP_ADD, None, desired))
-    elif not _same(desired, current):
-        changes.append(Change(path, OP_CHANGE, current, desired, note))
-
-
-def _compare_mapping(
-    changes: list[Change],
-    prefix: str,
-    desired: Mapping[str, Any],
-    current: Mapping[str, Any],
-    defaults: Mapping[str, Any],
-) -> None:
-    for key, value in desired.items():
-        path = f"{prefix}.{key}"
-        note = ""
-        if key == "size" and key in current:
-            note = "grow" if parse_size(value) > parse_size(current[key]) else "shrink"
-        _compare(changes, path, value, current.get(key, defaults.get(key, MISSING)), note)
-
-
-def _compare_collection(
-    changes: list[Change],
-    name: str,
-    desired: Mapping[str, Mapping[str, Any]],
-    current: Mapping[str, Mapping[str, Any]],
-    defaults: Mapping[str, Any],
-) -> None:
-    for label, item in desired.items():
-        if label not in current:
-            changes.append(Change(f"{name}[{label}]", OP_ADD, None, dict(item)))
-        else:
-            _compare_mapping(changes, f"{name}[{label}]", item, current[label], defaults)
-    for label, item in current.items():
-        if label not in desired:
-            changes.append(Change(f"{name}[{label}]", OP_REMOVE, dict(item), None))
-
-
-def _reset(wanted: dict[str, Any], live: Mapping[str, Any], resets: Mapping[str, Any]) -> None:
-    """Add to ``wanted`` the options it leaves out but the live CT has set to something else."""
-    for key, default in resets.items():
-        if key in wanted or key not in live:
-            continue
-        value = live[key]
-        if value is None or (default is not None and _same(default, value)):
-            continue
-        wanted[key] = copy.deepcopy(default)
 
 
 def complete_with_defaults(desired: Mapping[str, Any], current: Mapping[str, Any]) -> dict[str, Any]:
@@ -580,14 +314,14 @@ def complete_with_defaults(desired: Mapping[str, Any], current: Mapping[str, Any
     destroyed. Only what ``current`` contains can be reset, so it must have been read.
     """
     out = copy.deepcopy(dict(desired))
-    _reset(out, current, _RESET_SCALARS)
+    reset(out, current, _RESET_SCALARS)
     for block, resets in _RESET_BLOCKS.items():
         wanted = out.get(block, {})
-        _reset(wanted, current.get(block, {}), resets)
+        reset(wanted, current.get(block, {}), resets)
         if wanted:
             out[block] = wanted
     rootfs = out.get("rootfs", {})
-    _reset(rootfs, current.get("rootfs", {}), _RESET_VOLUME)
+    reset(rootfs, current.get("rootfs", {}), _RESET_VOLUME)
     if rootfs:
         out["rootfs"] = rootfs
 
@@ -599,25 +333,18 @@ def complete_with_defaults(desired: Mapping[str, Any], current: Mapping[str, Any
         if key not in out and current.get(key):
             out[key] = {}  # none are wanted: all are removed
         for label, body in out.get(key, {}).items():
-            _reset(body, current.get(key, {}).get(label, {}), resets)
+            reset(body, current.get(key, {}).get(label, {}), resets)
 
     live_firewall = current.get("firewall")
     if live_firewall is not None:
-        firewall = out.get("firewall", {})
-        options = firewall.get("options", {})
-        _reset(options, live_firewall.get("options", {}), _RESET_FIREWALL)
-        if options:
-            firewall["options"] = options
-        for key, empty in (("rules", []), ("aliases", {}), ("ipsets", {})):
-            if key not in firewall and live_firewall.get(key):
-                firewall[key] = empty
+        firewall = complete_firewall(out.get("firewall"), live_firewall)
         if firewall:
             out["firewall"] = firewall
 
     for controller, live in current.get("lxc", {}).items():
         if live:
             body = out.setdefault("lxc", {}).setdefault(controller, {})
-            _reset(body, live, {name: [] for name in live})
+            reset(body, live, {name: [] for name in live})
     return out
 
 
@@ -631,12 +358,12 @@ def diff_config(desired: Mapping[str, Any], current: Mapping[str, Any], *, exist
     for key in keys:
         if key in desired:
             default = _SCALAR_DEFAULTS.get(key, MISSING) if use_defaults else MISSING
-            _compare(changes, key, desired[key], cur.get(key, default))
+            compare(changes, key, desired[key], cur.get(key, default))
 
     for block in BLOCK_KEYS:
         if block in desired:
             defaults = _BLOCK_DEFAULTS.get(block, {}) if use_defaults else {}
-            _compare_mapping(changes, block, desired[block], cur.get(block, {}), defaults)
+            compare_mapping(changes, block, desired[block], cur.get(block, {}), defaults)
 
     for name, key, item_kind in (
         ("mount_point", "mount_points", "mount_point"),
@@ -645,10 +372,10 @@ def diff_config(desired: Mapping[str, Any], current: Mapping[str, Any], *, exist
     ):
         if key in desired:
             defaults = _ITEM_DEFAULTS[item_kind] if use_defaults else {}
-            _compare_collection(changes, name, desired[key], cur.get(key, {}), defaults)
+            compare_collection(changes, name, desired[key], cur.get(key, {}), defaults)
 
     if "firewall" in desired:
-        _diff_firewall(changes, desired["firewall"], cur.get("firewall", {}), use_defaults)
+        diff_firewall(changes, desired["firewall"], cur.get("firewall", {}), use_defaults)
     if "lxc" in desired:
         _diff_lxc(changes, desired["lxc"], cur.get("lxc", {}))
     return changes
@@ -670,70 +397,6 @@ def _diff_lxc(
                 changes.append(Change(path, OP_REMOVE, list(old), None))
             else:
                 changes.append(Change(path, OP_CHANGE, list(old), list(rules)))
-
-
-def _diff_firewall(
-    changes: list[Change], desired: Mapping[str, Any], current: Mapping[str, Any], use_defaults: bool
-) -> None:
-    if "options" in desired:
-        defaults = _FIREWALL_DEFAULTS if use_defaults else {}
-        _compare_mapping(changes, "firewall", desired["options"], current.get("options", {}), defaults)
-
-    if "rules" in desired:
-        current_rules = current.get("rules", [])
-        for index in range(max(len(desired["rules"]), len(current_rules))):
-            new = desired["rules"][index] if index < len(desired["rules"]) else MISSING
-            old = current_rules[index] if index < len(current_rules) else MISSING
-            path = f"firewall.rule[{index}]"
-            if old is MISSING:
-                changes.append(Change(path, OP_ADD, None, new))
-            elif new is MISSING:
-                changes.append(Change(path, OP_REMOVE, old, None))
-            elif new != old:
-                changes.append(Change(path, OP_CHANGE, old, new))
-
-    if "aliases" in desired:
-        _diff_aliases(changes, desired["aliases"], current.get("aliases", {}))
-    if "ipsets" in desired:
-        _diff_ipsets(changes, desired["ipsets"], current.get("ipsets", {}))
-
-
-def _diff_aliases(changes: list[Change], desired: Mapping[str, Mapping[str, Any]], current: Mapping[str, Any]) -> None:
-    for key, alias in desired.items():
-        old = current.get(key)
-        path = f"firewall.alias[{alias['name']}]"
-        if old is None:
-            changes.append(Change(path, OP_ADD, None, dict(alias)))
-        else:
-            for field_name in ("cidr", "comment"):
-                _compare(changes, f"{path}.{field_name}", alias.get(field_name, ""), old.get(field_name, ""))
-    for key, old in current.items():
-        if key not in desired:
-            changes.append(Change(f"firewall.alias[{old['name']}]", OP_REMOVE, dict(old), None))
-
-
-def _diff_ipsets(changes: list[Change], desired: Mapping[str, Mapping[str, Any]], current: Mapping[str, Any]) -> None:
-    for key, ipset in desired.items():
-        old = current.get(key)
-        path = f"firewall.ipset[{ipset['name']}]"
-        if old is None:
-            changes.append(Change(path, OP_ADD, None, copy.deepcopy(ipset)))
-            continue
-        _compare(changes, f"{path}.comment", ipset.get("comment", ""), old.get("comment", ""))
-        new_entries = {entry["cidr"]: entry for entry in ipset["entries"]}
-        old_entries = {entry["cidr"]: entry for entry in old["entries"]}
-        for cidr, entry in new_entries.items():
-            entry_path = f"{path}.entry[{cidr}]"
-            if cidr not in old_entries:
-                changes.append(Change(entry_path, OP_ADD, None, dict(entry)))
-            elif entry != old_entries[cidr]:
-                changes.append(Change(entry_path, OP_CHANGE, old_entries[cidr], dict(entry)))
-        for cidr, entry in old_entries.items():
-            if cidr not in new_entries:
-                changes.append(Change(f"{path}.entry[{cidr}]", OP_REMOVE, dict(entry), None))
-    for key, old in current.items():
-        if key not in desired:
-            changes.append(Change(f"firewall.ipset[{old['name']}]", OP_REMOVE, copy.deepcopy(old), None))
 
 
 def touched_options(changes: list[Change]) -> set[str]:

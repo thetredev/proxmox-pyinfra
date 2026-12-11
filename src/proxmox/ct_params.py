@@ -9,8 +9,11 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from proxmox import schema
-from proxmox.ct_model import FIREWALL_OPTION_KEYS, SCALAR_KEYS, Slots, gib, manages_lxc, touched_options
+from proxmox.ct_model import SCALAR_KEYS, Slots, manages_lxc, touched_options
 from proxmox.ct_raw import DEVICES_KEY, RAW_KEYS, is_own_volume, raw_params
+from proxmox.ct_state import KIND_CT, guest_path
+from proxmox.firewall import FIREWALL_STEP_SHAPES, firewall_steps
+from proxmox.model_common import api_value, gib
 from proxmox.plan_model import (
     METHOD_DESTROY,
     METHOD_SSH,
@@ -48,8 +51,6 @@ _NETWORK_OPTIONS = _api_pairs(schema.NETWORK, first="name")
 _DEVICE_OPTIONS = _api_pairs(schema.DEVICE)
 _FEATURE_OPTIONS = tuple(sorted(schema.names(schema.FEATURES)))
 _STARTUP_OPTIONS = schema.names(schema.STARTUP)
-# A rule's fields as API parameters: `enable` is always sent (see rule_params), `ipversion` never.
-_RULE_PARAMS = tuple(key for key in schema.RULE if key not in ("enable", "ipversion"))
 
 
 # --- what a step may contain (a diff file is untrusted data, see apply._validate_steps) ----
@@ -63,26 +64,14 @@ _CONFIG_KEYS = frozenset(
     }
 )
 _CREATE_KEYS = _CONFIG_KEYS | {option.api for option in schema.TOP_LEVEL if option.create_only and option.api}
-_RULE_KEYS = frozenset({*(key.replace("_", "-") for key in _RULE_PARAMS), "enable"})
 # (method, path below nodes/<node>/lxc/<vmid>, allowed parameters); "" is the path of a new CT,
 # nodes/<node>/lxc. A parameter "delete" lists options to remove: each must be allowed as well.
+# The firewall's are the same for every kind of guest (``firewall.FIREWALL_STEP_SHAPES``).
 _STEP_SHAPES: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = (
     ("POST", re.compile(""), _CREATE_KEYS),
     ("PUT", re.compile("config"), _CONFIG_KEYS | {"delete", "digest"}),
     ("PUT", re.compile("resize"), frozenset({"disk", "size"})),
-    ("PUT", re.compile("firewall/options"), frozenset({*FIREWALL_OPTION_KEYS, "delete"})),
-    ("POST", re.compile("firewall/rules"), _RULE_KEYS),
-    ("PUT", re.compile("firewall/rules/[0-9]+"), _RULE_KEYS | {"delete"}),
-    ("DELETE", re.compile("firewall/rules/[0-9]+"), frozenset()),
-    ("POST", re.compile("firewall/aliases"), frozenset({"name", "cidr", "comment"})),
-    ("PUT", re.compile("firewall/aliases/[^/]+"), frozenset({"cidr", "comment"})),
-    ("DELETE", re.compile("firewall/aliases/[^/]+"), frozenset()),
-    ("POST", re.compile("firewall/ipset"), frozenset({"name", "comment", "rename"})),
-    ("DELETE", re.compile("firewall/ipset/[^/]+"), frozenset({"force"})),
-    ("POST", re.compile("firewall/ipset/[^/]+"), frozenset({"cidr", "nomatch", "comment"})),
-    # an entry's path ends with its CIDR, which has a slash of its own: ipset/lan/10.0.0.0/24
-    ("PUT", re.compile("firewall/ipset/[^/]+/[^/]+(?:/[0-9]+)?"), frozenset({"nomatch", "comment"})),
-    ("DELETE", re.compile("firewall/ipset/[^/]+/[^/]+(?:/[0-9]+)?"), frozenset()),
+    *FIREWALL_STEP_SHAPES,
 )
 
 
@@ -93,7 +82,7 @@ def step_problem(step: Step, node: str, vmid: int) -> str | None:
     the tool sets there, and their values plain text or numbers; only the root password of a new
     CT may be a reference to a secret that is read when the plan is applied.
     """
-    base = f"nodes/{node}/lxc"
+    base = guest_path(node, KIND_CT)
     if step.path == base:
         below = ""
     elif step.path.startswith(f"{base}/{vmid}/"):
@@ -133,13 +122,6 @@ def _is_secret_reference(value: Any) -> bool:
 
 
 # --- values ----------------------------------------------------------------------------
-
-
-def api_value(value: Any) -> Any:
-    """A canonical value as the API expects it (booleans become 1/0)."""
-    if isinstance(value, bool):
-        return int(value)
-    return value
 
 
 def _text(value: Any) -> str:
@@ -220,12 +202,12 @@ def create_steps(node: str, vmid: int | None, desired: Mapping[str, Any]) -> lis
             params[api] = api_value(desired[key])
     params.update(_config_params(desired))
 
-    steps = [Step("POST", f"nodes/{node}/lxc", params, "create the container")]
+    steps = [Step("POST", guest_path(node, KIND_CT), params, "create the container")]
     steps.extend(device_steps(node, vmid_value, desired, {}, force=bool(desired.get("devices"))))
     if manages_lxc(desired):
         raw = {key: rules for key, rules in raw_params(desired["lxc"]).items() if rules}
         steps.extend(_raw_lxc_steps(node, vmid_value, raw))
-    steps.extend(firewall_steps(f"nodes/{node}/lxc/{vmid_value}/firewall", desired, {}, None))
+    steps.extend(firewall_steps(guest_path(node, KIND_CT, vmid_value, "firewall"), desired, {}, None))
     return steps
 
 
@@ -245,7 +227,7 @@ def destroy_steps(node: str, vmid: int, changes: list[Change]) -> list[Step]:
     return [
         Step(
             METHOD_DESTROY,
-            f"nodes/{node}/lxc/{vmid}/config",
+            guest_path(node, KIND_CT, vmid, "config"),
             {"volume": volume},
             f"destroy the disk {volume} of the removed mount point {label}",
         )
@@ -273,7 +255,9 @@ def device_steps(
         for path, body in desired.get("devices", {}).items()
     ]
     paths = ", ".join(desired.get("devices", {})) or "none"
-    return [Step(METHOD_SSH, f"nodes/{node}/lxc/{vmid}/raw", {DEVICES_KEY: entries}, f"set the devices ({paths})")]
+    return [
+        Step(METHOD_SSH, guest_path(node, KIND_CT, vmid, "raw"), {DEVICES_KEY: entries}, f"set the devices ({paths})")
+    ]
 
 
 def _raw_lxc_steps(node: str, vmid: Any, raw: Mapping[str, list[str]]) -> list[Step]:
@@ -281,7 +265,7 @@ def _raw_lxc_steps(node: str, vmid: Any, raw: Mapping[str, list[str]]) -> list[S
     if not raw:
         return []
     names = ", ".join(sorted(raw))
-    return [Step(METHOD_SSH, f"nodes/{node}/lxc/{vmid}/raw", dict(raw), f"set raw LXC options ({names})")]
+    return [Step(METHOD_SSH, guest_path(node, KIND_CT, vmid, "raw"), dict(raw), f"set raw LXC options ({names})")]
 
 
 def _config_params(desired: Mapping[str, Any]) -> dict[str, Any]:
@@ -344,10 +328,12 @@ def update_steps(
     if params:
         if api_digest:
             params["digest"] = api_digest
-        steps.append(Step("PUT", f"nodes/{node}/lxc/{vmid}/config", params, "update the configuration"))
+        steps.append(Step("PUT", guest_path(node, KIND_CT, vmid, "config"), params, "update the configuration"))
     for disk, size in resizes:
         steps.append(
-            Step("PUT", f"nodes/{node}/lxc/{vmid}/resize", {"disk": disk, "size": size}, f"grow {disk} to {size}")
+            Step(
+                "PUT", guest_path(node, KIND_CT, vmid, "resize"), {"disk": disk, "size": size}, f"grow {disk} to {size}"
+            )
         )
     if destroy_volumes:
         steps.extend(destroy_steps(node, vmid, changes))
@@ -370,7 +356,9 @@ def update_steps(
             for change in changes
             if change.path.startswith("firewall.") and "[" not in change.path
         }
-        steps.extend(firewall_steps(f"nodes/{node}/lxc/{vmid}/firewall", desired, current.get("firewall", {}), options))
+        steps.extend(
+            firewall_steps(guest_path(node, KIND_CT, vmid, "firewall"), desired, current.get("firewall", {}), options)
+        )
     return steps
 
 
@@ -515,125 +503,3 @@ def _update_items(
 
 
 # --- the firewall ----------------------------------------------------------------------
-
-
-def rule_params(rule: Mapping[str, Any]) -> dict[str, Any]:
-    """A canonical firewall rule as API parameters."""
-    params: dict[str, Any] = {key.replace("_", "-"): rule[key] for key in _RULE_PARAMS if key in rule}
-    params["enable"] = int(rule.get("enable", True))
-    return params
-
-
-def firewall_steps(
-    base: str,
-    desired: Mapping[str, Any],
-    current: Mapping[str, Any],
-    options: set[str] | None,
-) -> list[Step]:
-    """The calls that bring a CT's firewall to the configured state.
-
-    ``options`` names the firewall options that differ (None: set all configured options).
-    """
-    wanted = desired.get("firewall", {})
-    if not wanted:
-        return []
-    steps = _option_steps(base, wanted, options)
-
-    rules = wanted.get("rules")
-    rule_updates: list[Step] = []
-    deletions: list[Step] = []
-    additions: list[Step] = []
-    if rules is not None:
-        current_rules = current.get("rules", [])
-        for index, (new, old) in enumerate(zip(rules, current_rules, strict=False)):
-            if new != old:
-                params = rule_params(new)
-                unset = sorted(key.replace("_", "-") for key in old if key in _RULE_PARAMS and key not in new)
-                if unset:
-                    params["delete"] = ",".join(unset)
-                rule_updates.append(Step("PUT", f"{base}/rules/{index}", params, f"update rule #{index}"))
-        for position in reversed(range(len(rules), len(current_rules))):
-            deletions.append(Step("DELETE", f"{base}/rules/{position}", {}, f"delete rule #{position}"))
-        for index in range(len(current_rules), len(rules)):
-            additions.append(Step("POST", f"{base}/rules", rule_params(rules[index]), f"add rule #{index}"))
-
-    removals, updates = _alias_and_ipset_steps(base, wanted, current)
-    return [*steps, *rule_updates, *deletions, *removals, *updates, *additions]
-
-
-def _option_steps(base: str, wanted: Mapping[str, Any], options: set[str] | None) -> list[Step]:
-    configured = wanted.get("options", {})
-    changed = {key: value for key, value in configured.items() if options is None or key in options}
-    if not changed:
-        return []
-    params = {key: api_value(value) for key, value in changed.items() if value is not None}
-    unset = [key for key, value in changed.items() if value is None]
-    if unset:  # reset to the default: remove the option
-        params["delete"] = ",".join(unset)
-    return [Step("PUT", f"{base}/options", params, "set the firewall options")]
-
-
-def _alias_and_ipset_steps(
-    base: str, wanted: Mapping[str, Any], current: Mapping[str, Any]
-) -> tuple[list[Step], list[Step]]:
-    removals: list[Step] = []
-    updates: list[Step] = []
-
-    if "aliases" in wanted:
-        have = current.get("aliases", {})
-        for key, old in have.items():
-            if key not in wanted["aliases"]:
-                removals.append(Step("DELETE", f"{base}/aliases/{old['name']}", {}, f"delete alias {old['name']}"))
-        for key, alias in wanted["aliases"].items():
-            params = {"cidr": alias["cidr"], "comment": alias.get("comment", "")}
-            if key not in have:
-                updates.append(
-                    Step("POST", f"{base}/aliases", {"name": alias["name"], **params}, f"add alias {alias['name']}")
-                )
-            elif (alias["cidr"], alias.get("comment", "")) != (have[key]["cidr"], have[key].get("comment", "")):
-                updates.append(
-                    Step("PUT", f"{base}/aliases/{have[key]['name']}", params, f"update alias {alias['name']}")
-                )
-
-    if "ipsets" in wanted:
-        have = current.get("ipsets", {})
-        for key, old in have.items():
-            if key not in wanted["ipsets"]:
-                removals.append(
-                    Step("DELETE", f"{base}/ipset/{old['name']}", {"force": 1}, f"delete IP set {old['name']}")
-                )
-        for key, ipset in wanted["ipsets"].items():
-            updates.extend(_ipset_steps(base, ipset, have.get(key)))
-    return removals, updates
-
-
-def _ipset_steps(base: str, ipset: Mapping[str, Any], old: Mapping[str, Any] | None) -> list[Step]:
-    name = ipset["name"]
-    steps: list[Step] = []
-    if old is None:
-        steps.append(
-            Step("POST", f"{base}/ipset", {"name": name, "comment": ipset.get("comment", "")}, f"add IP set {name}")
-        )
-        old = {"entries": []}
-    elif ipset.get("comment", "") != old.get("comment", ""):
-        steps.append(
-            Step(
-                "POST",
-                f"{base}/ipset",
-                {"name": name, "rename": name, "comment": ipset.get("comment", "")},
-                f"update IP set {name}",
-            )
-        )
-    old_entries = {entry["cidr"]: entry for entry in old["entries"]}
-    new_entries = {entry["cidr"]: entry for entry in ipset["entries"]}
-    set_path = f"{base}/ipset/{name}"
-    for cidr in old_entries:
-        if cidr not in new_entries:
-            steps.append(Step("DELETE", f"{set_path}/{cidr}", {}, f"remove {cidr} from IP set {name}"))
-    for cidr, entry in new_entries.items():
-        params = {"nomatch": int(entry.get("nomatch", False)), "comment": entry.get("comment", "")}
-        if cidr not in old_entries:
-            steps.append(Step("POST", set_path, {"cidr": cidr, **params}, f"add {cidr} to IP set {name}"))
-        elif entry != old_entries[cidr]:
-            steps.append(Step("PUT", f"{set_path}/{cidr}", params, f"update {cidr} in IP set {name}"))
-    return steps

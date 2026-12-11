@@ -10,16 +10,11 @@ from typing import Any
 
 lazy from proxmoxer import ResourceException
 
-from proxmox.ct_checks import Probe, run_checks
-from proxmox.ct_model import (
-    CREATE_ONLY_KEYS,
-    canonicalize,
-    complete_with_defaults,
-    diff_config,
-    manages_lxc,
-)
-from proxmox.ct_params import create_steps, removed_volumes, update_steps
-from proxmox.ct_state import CurrentCt, Guest, PveReader
+from proxmox.ct_checks import Probe
+from proxmox.ct_model import CREATE_ONLY_KEYS, manages_lxc
+from proxmox.ct_params import removed_volumes
+from proxmox.ct_state import CurrentCt, Guest, GuestKind, PveReader
+from proxmox.guest_types import CT_TYPE, GuestType
 from proxmox.plan_model import (
     ACTION_CREATE,
     ACTION_NONE,
@@ -56,8 +51,9 @@ def build_plan(
     now: datetime | None = None,
     destroy_volumes: bool = False,
     vmid: int | None = None,
+    guest_type: GuestType = CT_TYPE,
 ) -> Plan:
-    """Plan what it takes to make the CT described by ``config`` exist and match it.
+    """Plan what it takes to make the CT (a guest of ``guest_type``) described by ``config`` exist and match it.
 
     ``vmid`` names the CT explicitly and wins over the ``vmid`` and ``hostname`` of the file.
 
@@ -70,7 +66,7 @@ def build_plan(
     if vmid is not None:
         config = {**config, "vmid": vmid}
     return plan_desired(
-        canonicalize(config),
+        guest_type.canonicalize(config),
         reader,
         config_path=config_path,
         config_sha256=config_sha256,
@@ -78,6 +74,7 @@ def build_plan(
         now=now,
         destroy_volumes=destroy_volumes,
         config=copy.deepcopy(dict(config)),
+        guest_type=guest_type,
     )
 
 
@@ -91,6 +88,7 @@ def plan_desired(
     now: datetime | None = None,
     destroy_volumes: bool = False,
     config: dict[str, Any] | None = None,
+    guest_type: GuestType = CT_TYPE,
 ) -> Plan:
     """Like ``build_plan`` for a configuration that is already in canonical form.
 
@@ -101,9 +99,10 @@ def plan_desired(
     configuration, so it can be planned again against the node as it is now.
     """
     guests = reader.guests()
-    target = find_target(desired, guests, confirm)
+    target = find_target(desired, guests, confirm, kind=guest_type.kind)
     created = (now or datetime.now(UTC)).strftime("%Y-%m-%dT%H:%M:%SZ")
     common: dict[str, Any] = {
+        "kind": guest_type.kind.value,
         "hostname": desired.get("hostname") or (target.name if target else None) or "",
         "config_file": config_path,
         "config_sha256": config_sha256,
@@ -113,23 +112,26 @@ def plan_desired(
     }
 
     if target is None:
-        return _plan_create(desired, reader, guests, common)
-    return _plan_update(desired, reader, target, common, destroy_volumes)
+        return _plan_create(desired, reader, guests, common, guest_type)
+    return _plan_update(desired, reader, target, common, destroy_volumes, guest_type)
 
 
-def find_target(desired: Mapping[str, Any], guests: list[Guest], confirm: Confirm) -> Guest | None:
-    """The existing CT the configuration is about, or None if a new one has to be created."""
+def find_target(
+    desired: Mapping[str, Any], guests: list[Guest], confirm: Confirm, *, kind: str = GuestKind.CT
+) -> Guest | None:
+    """The existing guest of ``kind`` (a CT) the configuration is about, or None if a new one has to be created."""
     vmid = desired.get("vmid")
     if vmid is not None:
         match = next((guest for guest in guests if guest.vmid == vmid), None)
-        if match is not None and match.kind != "lxc":
-            raise PlanError(f"ID {vmid} belongs to a virtual machine ({match.name}), not a CT")
+        if match is not None and match.kind != kind:
+            what = GuestKind(match.kind).description
+            raise PlanError(f"ID {vmid} belongs to {what} ({match.name}), not a {GuestKind(kind).noun}")
         return match
 
     hostname = desired.get("hostname")
     if hostname is None:
         raise PlanError("nothing says which CT is meant: set vmid or hostname in the configuration")
-    named = [guest for guest in guests if guest.kind == "lxc" and guest.name == hostname]
+    named = [guest for guest in guests if guest.kind == kind and guest.name == hostname]
     if len(named) > 1:
         ids = ", ".join(str(guest.vmid) for guest in named)
         raise PlanError(f"several CTs are named {hostname!r} (IDs {ids}); set vmid to choose one")
@@ -152,7 +154,9 @@ def _choose_node(desired: Mapping[str, Any], nodes: list[str]) -> str:
     raise PlanError(f"the cluster has several nodes ({', '.join(nodes)}); set node in the configuration")
 
 
-def _plan_create(desired: dict[str, Any], reader: PveReader, guests: list[Guest], common: dict[str, Any]) -> Plan:
+def _plan_create(
+    desired: dict[str, Any], reader: PveReader, guests: list[Guest], common: dict[str, Any], guest_type: GuestType
+) -> Plan:
     _require_creatable(desired)
     if reader.shell is None and desired.get("devices"):
         raise PlanError(_DEVICES_NEED_SSH)
@@ -165,10 +169,10 @@ def _plan_create(desired: dict[str, Any], reader: PveReader, guests: list[Guest]
     warnings = [
         f"a CT named {desired['hostname']!r} already exists (ID {guest.vmid}); the new one has ID {desired['vmid']}"
         for guest in guests
-        if guest.kind == "lxc" and guest.name == desired["hostname"]
+        if guest.kind == guest_type.kind and guest.name == desired["hostname"]
     ]
-    changes = diff_config(desired, {}, existing=False)
-    checks = run_checks(desired, {}, changes, Probe(reader, node), create=True)
+    changes = guest_type.diff_config(desired, {}, existing=False)
+    checks = guest_type.run_checks(desired, {}, changes, Probe(reader, node), create=True)
     checks += _ssh_checks(desired, reader, devices=bool(desired.get("devices")))
     return Plan(
         action=ACTION_CREATE,
@@ -179,7 +183,7 @@ def _plan_create(desired: dict[str, Any], reader: PveReader, guests: list[Guest]
         api_digest=None,
         changes=changes,
         checks=checks,
-        steps=create_steps(node, desired.get("vmid"), desired),
+        steps=guest_type.create_steps(node, desired.get("vmid"), desired),
         warnings=warnings,
         **common,
     )
@@ -191,6 +195,7 @@ def _plan_update(
     target: Guest,
     common: dict[str, Any],
     destroy_volumes: bool,
+    guest_type: GuestType,
 ) -> Plan:
     if desired.get("node") not in (None, target.node):
         raise PlanError(
@@ -199,21 +204,22 @@ def _plan_update(
         )
     # Raw LXC options can only be compared over SSH; without a login they are left out.
     compare_lxc = reader.shell is not None
-    current, read_checks = _read_current(reader, target, desired, compare_lxc)
+    current, read_checks = _read_current(reader, target, desired, compare_lxc, guest_type)
     comparable = dict(desired)
     if not compare_lxc:
         comparable.pop("lxc", None)
-    wanted = complete_with_defaults(comparable, current.canonical)  # what is left out is reset
-    changes = diff_config(wanted, current.canonical, existing=True)
+    wanted = guest_type.complete_with_defaults(comparable, current.canonical)  # what is left out is reset
+    changes = guest_type.diff_config(wanted, current.canonical, existing=True)
     _require_new_volumes(wanted, changes)
     devices_change = any(change.path.startswith("device[") for change in changes)
     if devices_change and reader.shell is None:
         raise PlanError(_DEVICES_NEED_SSH)
-    checks = read_checks + run_checks(wanted, current.canonical, changes, Probe(reader, target.node), create=False)
+    probe = Probe(reader, target.node)
+    checks = read_checks + guest_type.run_checks(wanted, current.canonical, changes, probe, create=False)
     lxc_change = any(change.path.startswith("lxc.") for change in changes)
     checks += _ssh_checks(desired, reader, devices=devices_change or lxc_change)
 
-    steps = update_steps(
+    steps = guest_type.update_steps(
         target.node,
         target.vmid,
         wanted,
@@ -253,7 +259,7 @@ def _volume_warnings(changes: list[Change], destroy_volumes: bool) -> list[str]:
 
 
 def _read_current(
-    reader: PveReader, target: Guest, desired: Mapping[str, Any], with_lxc: bool
+    reader: PveReader, target: Guest, desired: Mapping[str, Any], with_lxc: bool, guest_type: GuestType
 ) -> tuple[CurrentCt, list[Check]]:
     """The live CT with its firewall; what the configuration leaves out is compared too.
 
@@ -263,7 +269,7 @@ def _read_current(
     (``requests.RequestException``) is not a missing right: it propagates.
     """
     try:
-        return reader.read_ct(target, with_firewall=True, with_lxc=with_lxc), []
+        return guest_type.read_current(reader, target, with_firewall=True, with_lxc=with_lxc), []
     except ResourceException as exc:
         if "firewall" in desired:
             raise
@@ -271,7 +277,7 @@ def _read_current(
             f"could not be read: {exc.status_code} {exc.status_message} (does the token have VM.Audit?); "
             f"rules, aliases and IP sets on the node are left as they are"
         )
-        current = reader.read_ct(target, with_firewall=False, with_lxc=with_lxc)
+        current = guest_type.read_current(reader, target, with_firewall=False, with_lxc=with_lxc)
         return current, [Check("firewall", CHECK_UNCHECKED, detail)]
 
 

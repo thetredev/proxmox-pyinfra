@@ -236,6 +236,15 @@ def test_an_id_that_now_belongs_to_a_virtual_machine_is_never_forced():
             run(drifted_plan(), FakeApi(dict(responses)), force=force)
 
 
+def test_a_plan_about_a_kind_of_guest_that_is_not_managed_is_not_applied():
+    api = FakeApi(drifted_responses())
+
+    with pytest.raises(ApplyError, match=r"^the plan cannot be applied: VMs are not managed by this tool$"):
+        run(replace(drifted_plan(), kind="qemu"), api)
+
+    assert api.writes == []
+
+
 def test_a_ct_that_moved_to_another_node_is_a_change():
     responses = drifted_responses()
     responses["cluster/resources"][0]["node"] = "pve2"

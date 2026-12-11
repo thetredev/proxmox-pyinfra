@@ -86,7 +86,7 @@ def run_in_ct(
     login to the node.
     """
     if via == VIA_PCT:
-        status = reader.ct_status(guest)
+        status = reader.status(guest)
         if status != GuestStatus.RUNNING:
             raise PlanError(
                 f"{guest.label} is {status or 'not running'}; start it with `proxmox ct start {guest.vmid}`"

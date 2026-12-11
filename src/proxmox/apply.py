@@ -18,8 +18,6 @@ from pathlib import Path
 from typing import Any
 
 from proxmox.config import load_environment
-from proxmox.ct_model import diff_config
-from proxmox.ct_params import step_problem
 from proxmox.ct_raw import (
     DEVICES_KEY,
     DISK_KEY,
@@ -29,8 +27,9 @@ from proxmox.ct_raw import (
     replace_devices,
     replace_raw_options,
 )
-from proxmox.ct_state import Guest, PveReader
+from proxmox.ct_state import KIND_CT, Guest, GuestKind, PveReader, guest_path
 from proxmox.ct_validation import is_cgroup_device_rule
+from proxmox.guest_types import GuestType, UnmanagedKindError, guest_type
 from proxmox.plan import Confirm, plan_desired
 from proxmox.plan_model import (
     ACTION_CREATE,
@@ -116,9 +115,13 @@ def apply_plan(
     if not plan.steps:
         progress("Nothing to apply: the plan has no steps.")
         return ApplyResult(plan.vmid, 0, [], False)
+    try:
+        kind = guest_type(plan.kind)
+    except UnmanagedKindError as exc:
+        raise ApplyError(f"the plan cannot be applied: {exc}") from exc
 
     reader = PveReader(api, shell)
-    final, replanned = _verified_plan(plan, reader, force=force, confirm=confirm, progress=progress)
+    final, replanned = _verified_plan(plan, reader, kind, force=force, confirm=confirm, progress=progress)
     if not final.steps:
         progress("Nothing to apply: the node already matches the configuration.")
         return ApplyResult(final.vmid, 0, [], replanned)
@@ -129,21 +132,22 @@ def apply_plan(
         raise ApplyError(
             f"the plan is for node {final.node!r}, which is not a node of this cluster ({', '.join(nodes)})"
         )
-    vmid = final.vmid if final.vmid is not None else _next_vmid(api)
+    vmid = final.vmid if final.vmid is not None else _next_vmid(api, kind.noun)
     steps = [_substitute(step, vmid) for step in final.steps]
-    _validate_steps(steps, final.node, vmid)
+    _validate_steps(steps, final.node, vmid, kind)
     steps = _resolve_secrets(steps)
 
     if snapshots is not None:
         snapshots.bind(final.node, vmid)
-    progress(f"\nApplying {len(steps)} step(s) to CT {vmid} on node {final.node}:")
+    progress(f"\nApplying {len(steps)} step(s) to {kind.noun} {vmid} on node {final.node}:")
     for index, step in enumerate(steps, start=1):
         progress(f"[{index}/{len(steps)}] {step.description}")
         where = f"step {index}/{len(steps)} ({step.description})"
         applied = f"{index - 1} earlier step(s) were applied and are not rolled back"
         started = time.monotonic()
         try:
-            _run_guarded(api, step, shell, final.node, vmid, timing, snapshots, f"step {index}: {step.description}")
+            what = f"step {index}: {step.description}"
+            _run_guarded(api, step, shell, final.node, vmid, timing, snapshots, what, kind=final.kind)
         except ApplyError as exc:
             raise ApplyError(f"{where} failed: {exc}; {applied}") from exc
         except KeyboardInterrupt as exc:
@@ -152,7 +156,7 @@ def apply_plan(
             ) from exc
         log.debug("%s %s %s (%.2f s)", step.method, step.path, redact(step.params), time.monotonic() - started)
 
-    remaining = _remaining_changes(final, vmid, reader)
+    remaining = _remaining_changes(final, vmid, reader, kind)
     return ApplyResult(vmid, len(steps), remaining, replanned)
 
 
@@ -160,10 +164,10 @@ def apply_plan(
 
 
 def _verified_plan(
-    plan: Plan, reader: PveReader, *, force: bool, confirm: Confirm, progress: Progress
+    plan: Plan, reader: PveReader, kind: GuestType, *, force: bool, confirm: Confirm, progress: Progress
 ) -> tuple[Plan, bool]:
     """The plan to apply: the stored one if the node is unchanged, else (with force) a new one."""
-    drift = _find_drift(plan, reader)
+    drift = _find_drift(plan, reader, kind)
     if drift.blocked:
         raise ApplyError(drift.blocked)
     if not drift.lines:
@@ -182,7 +186,10 @@ def _verified_plan(
 
 
 def replan(plan: Plan, reader: PveReader, *, confirm: Confirm) -> Plan:
-    """The configuration a plan was made from, planned again against the node as it is now."""
+    """The configuration a plan was made from, planned again against the node as it is now.
+
+    The plan's kind of guest must be one this tool manages (a loaded plan's is, see ``planfile.check_plan``).
+    """
     desired = dict(plan.desired)
     if plan.vmid is not None:
         desired["vmid"] = plan.vmid
@@ -193,48 +200,52 @@ def replan(plan: Plan, reader: PveReader, *, confirm: Confirm) -> Plan:
         config_sha256=plan.config_sha256,
         confirm=confirm,
         destroy_volumes=any(step.method == METHOD_DESTROY for step in plan.steps),
+        guest_type=guest_type(plan.kind),
     )
 
 
-def _find_drift(plan: Plan, reader: PveReader) -> Drift:
+def _find_drift(plan: Plan, reader: PveReader, kind: GuestType) -> Drift:
     if plan.action == ACTION_CREATE:
-        return _creation_drift(plan, reader.guests())
+        return _creation_drift(plan, reader.guests(), kind)
 
+    noun = kind.noun
     guest = reader.find_guest(plan.vmid) if plan.vmid is not None else None
     if guest is None:
-        return Drift([f"CT {plan.vmid} no longer exists"], None, None)
-    if not guest.is_ct:
-        return Drift([], f"ID {plan.vmid} now belongs to a virtual machine ({guest.name})", None)
+        return Drift([f"{noun} {plan.vmid} no longer exists"], None, None)
+    if guest.kind != plan.kind:
+        what = GuestKind(guest.kind).description
+        return Drift([], f"ID {plan.vmid} now belongs to {what} ({guest.name})", None)
     if guest.node != plan.node:
-        return Drift([f"CT {plan.vmid} moved from node {plan.node} to {guest.node}"], None, None)
+        return Drift([f"{noun} {plan.vmid} moved from node {plan.node} to {guest.node}"], None, None)
 
     prior = plan.prior or {}  # what the plan compared is what is read again
-    current = reader.read_ct(guest, with_firewall="firewall" in prior, with_lxc="lxc" in prior)
+    current = kind.read_current(reader, guest, with_firewall="firewall" in prior, with_lxc="lxc" in prior)
     if state_digest(current.canonical) == plan.prior_digest:
         return Drift([], None, current.api_digest)
-    lines = _drift_lines(plan.prior or {}, current.canonical)
-    return Drift(lines or ["the state of the CT changed"], None, current.api_digest)
+    lines = _drift_lines(plan.prior or {}, current.canonical, kind)
+    return Drift(lines or [f"the state of the {noun} changed"], None, current.api_digest)
 
 
-def _creation_drift(plan: Plan, guests: list[Guest]) -> Drift:
-    """A CT to create: its ID must still be free (or, without one, its hostname unused)."""
+def _creation_drift(plan: Plan, guests: list[Guest], kind: GuestType) -> Drift:
+    """A guest to create: its ID must still be free (or, without one, its hostname unused)."""
+    noun = kind.noun
     if plan.vmid is not None:
         used = next((g for g in guests if g.vmid == plan.vmid), None)
         if used is not None:
-            reason = f"ID {plan.vmid} is now used by {used.kind} {used.name!r}; cannot create a CT over it"
+            reason = f"ID {plan.vmid} is now used by {used.kind} {used.name!r}; cannot create a {noun} over it"
             return Drift([], reason, None)
         return Drift([], None, None)
     lines = [
-        f"CT {g.vmid} - {g.name} now exists (the plan assumed no CT is named {plan.hostname!r})"
+        f"{g.label} now exists (the plan assumed no {noun} is named {plan.hostname!r})"
         for g in guests
-        if g.is_ct and g.name == plan.hostname
+        if g.kind == plan.kind and g.name == plan.hostname
     ]
     return Drift(lines, None, None)
 
 
-def _drift_lines(prior: dict[str, Any], current: dict[str, Any]) -> list[str]:
+def _drift_lines(prior: dict[str, Any], current: dict[str, Any], kind: GuestType) -> list[str]:
     lines = []
-    for change in diff_config(prior, current, existing=True):
+    for change in kind.diff_config(prior, current, existing=True):
         was = "(unset)" if change.op == OP_REMOVE else shown(change.path, change.after)
         now = "(unset)" if change.op == OP_ADD else shown(change.path, change.before)
         lines.append(f"{change.path}: was {was} when planned, now {now}")
@@ -257,11 +268,11 @@ def _with_current_digest(plan: Plan, api_digest: str | None) -> Plan:
 # --- running the steps -----------------------------------------------------------------
 
 
-def _next_vmid(api: Api) -> int:
+def _next_vmid(api: Api, noun: str) -> int:
     try:
         return int(api("cluster/nextid").get())
     except api_errors() as exc:
-        raise ApplyError(f"cannot get a free CT ID: {exc}") from exc
+        raise ApplyError(f"cannot get a free {noun} ID: {exc}") from exc
 
 
 def _substitute(step: Step, vmid: int) -> Step:
@@ -279,9 +290,10 @@ def _substitute(step: Step, vmid: int) -> Step:
     return Step(step.method, step.path.replace(VMID_PLACEHOLDER, str(vmid)), params, step.description)
 
 
-def _validate_steps(steps: list[Step], node: str | None, vmid: int) -> None:
-    """A diff file is executable data: only calls on this CT (or its creation) are allowed."""
-    base = f"nodes/{node}/lxc"
+def _validate_steps(steps: list[Step], node: str | None, vmid: int, kind: GuestType) -> None:
+    """A diff file is executable data: only calls on this guest (or its creation) are allowed, and only
+    the ones its kind's ``step_problem`` allows."""
+    base = guest_path(str(node), kind.kind)
     for step in steps:
         if step.method not in _METHODS:
             raise ApplyError(f"unsupported method {step.method!r} in step {step.description!r}")
@@ -292,8 +304,8 @@ def _validate_steps(steps: list[Step], node: str | None, vmid: int) -> None:
             _validate_destroy_step(step, f"{base}/{vmid}/config", vmid)
             continue
         if step.method == "POST" and step.path == base and step.params.get("vmid") != vmid:
-            raise ApplyError(f"step {step.description!r} would create a different CT ID")
-        problem = step_problem(step, str(node), vmid)
+            raise ApplyError(f"step {step.description!r} would create a different {kind.noun} ID")
+        problem = kind.step_problem(step, str(node), vmid)
         if problem is not None:
             raise ApplyError(f"refusing step {step.description!r}: {problem}")
 
@@ -336,7 +348,7 @@ def _validate_destroy_step(step: Step, path: str, vmid: int) -> None:
         raise ApplyError(f"refusing to destroy {volume!r}: not a disk of CT {vmid}")
 
 
-def _run_destroy(api: Api, step: Step, node: str | None, vmid: int) -> Any:
+def _run_destroy(api: Api, step: Step, node: str | None, vmid: int, kind: str = KIND_CT) -> Any:
     """Destroy the disk of a removed mount point, once it is an unused disk of the CT.
 
     The disk is named, not numbered: Proxmox picks the ``unusedN`` slot when the mount point is
@@ -344,7 +356,7 @@ def _run_destroy(api: Api, step: Step, node: str | None, vmid: int) -> Any:
     (rootfs, a mount point) still uses it. Deleting an unused entry destroys its volume.
     """
     volume = step.params["volume"]
-    path = f"nodes/{node}/lxc/{vmid}/config"
+    path = guest_path(str(node), kind, vmid, "config")
     try:
         config = api(path).get()
         holders = [
@@ -404,32 +416,36 @@ def _run_guarded(
     timing: Timing,
     snapshots: Snapshots | None,
     what: str,
+    *,
+    kind: str = KIND_CT,
 ) -> None:
-    """Run a step after a snapshot of the CT. Not the creation (there is nothing to snapshot yet) and not the
+    """Run a step after a snapshot of the guest. Not the creation (there is nothing to snapshot yet) and not the
     destruction of a disk (the snapshot would hold on to it)."""
-    creates = step.method == "POST" and step.path == f"nodes/{node}/lxc"
+    creates = step.method == "POST" and step.path == guest_path(str(node), kind)
     if snapshots is None or creates or step.method == METHOD_DESTROY:
-        _run(api, step, shell, node, vmid, timing)
+        _run(api, step, shell, node, vmid, timing, kind)
         return
     with snapshots.around(what):
-        _run(api, _with_fresh_digest(api, step, node, vmid), shell, node, vmid, timing)
+        _run(api, _with_fresh_digest(api, step, node, vmid, kind), shell, node, vmid, timing, kind)
 
 
-def _with_fresh_digest(api: Api, step: Step, node: str | None, vmid: int) -> Step:
-    """Taking a snapshot changes the CT's config file, so Proxmox's digest (the lock of a config update) moves."""
+def _with_fresh_digest(api: Api, step: Step, node: str | None, vmid: int, kind: str = KIND_CT) -> Step:
+    """Taking a snapshot changes the guest's config file, so Proxmox's digest (the lock of a config update) moves."""
     if "digest" not in step.params:
         return step
     try:
-        digest = api(f"nodes/{node}/lxc/{vmid}/config").get().get("digest")
+        digest = api(guest_path(str(node), kind, vmid, "config")).get().get("digest")
     except api_errors() as exc:
-        raise ApplyError(f"cannot read the config digest of CT {vmid}: {exc}") from exc
+        raise ApplyError(f"cannot read the config digest of {GuestKind(kind).noun} {vmid}: {exc}") from exc
     return replace(step, params={**step.params, "digest": digest}) if digest else step
 
 
-def _run(api: Api, step: Step, shell: Shell | None, node: str | None, vmid: int, timing: Timing) -> None:
+def _run(
+    api: Api, step: Step, shell: Shell | None, node: str | None, vmid: int, timing: Timing, kind: str = KIND_CT
+) -> None:
     """Run one step; a task it starts is waited for."""
     if step.method == METHOD_DESTROY:
-        result = _run_destroy(api, step, node, vmid)
+        result = _run_destroy(api, step, node, vmid, kind)
         if is_upid(result):
             wait_for_task(api, result, timing)
     elif step.method == METHOD_SSH:
@@ -438,7 +454,7 @@ def _run(api: Api, step: Step, shell: Shell | None, node: str | None, vmid: int,
         run_task(api, step.method, step.path, step.params, timing=timing)
 
 
-def _remaining_changes(plan: Plan, vmid: int, reader: PveReader) -> list[Change]:
+def _remaining_changes(plan: Plan, vmid: int, reader: PveReader, kind: GuestType) -> list[Change]:
     """Plan the configuration again: what is left to do after applying (should be nothing)."""
     check = plan_desired(
         {**plan.desired, "vmid": vmid},
@@ -446,5 +462,6 @@ def _remaining_changes(plan: Plan, vmid: int, reader: PveReader) -> list[Change]
         config_path=plan.config_file,
         config_sha256=plan.config_sha256,
         confirm=lambda guest: True,
+        guest_type=kind,
     )
     return check.changes

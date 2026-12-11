@@ -363,6 +363,27 @@ def test_an_unreadable_digest_is_an_error():
         apply._with_fresh_digest(FakeApi({}), step, "pve", 100)
 
 
+def test_the_snapshots_of_a_guest_are_below_the_path_of_its_kind():
+    api = FakeApi({"POST nodes/pve/qemu/200/snapshot": None})
+    snapshots = Snapshots(api, progress=lambda text: None, timing=NO_SLEEP, clock=lambda: NOON, kind="qemu")
+    snapshots.bind("pve", 200)
+
+    snapshots.create("before", name="first")
+
+    assert [(method, path) for method, path, _ in api.snapshot_writes] == [("POST", "nodes/pve/qemu/200/snapshot")]
+    with pytest.raises(ApplyError, match=r"^cannot list the snapshots of VM 200: "):
+        snapshots.entries()
+
+
+def test_a_digest_is_read_again_from_the_config_of_the_guest_s_kind():
+    step = Step("PUT", "nodes/pve/qemu/200/config", {"digest": "old"}, "x")
+    api = FakeApi({"nodes/pve/qemu/200/config": {"digest": "new"}})
+
+    assert apply._with_fresh_digest(api, step, "pve", 200, "qemu").params == {"digest": "new"}
+    with pytest.raises(ApplyError, match="cannot read the config digest of VM 200"):
+        apply._with_fresh_digest(FakeApi({}), step, "pve", 200, "qemu")
+
+
 # --- the commands -------------------------------------------------------------------------
 
 

@@ -21,11 +21,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from proxmox.configure import DEFAULT_WAIT_TIMEOUT, INTERNET_HOST, VIA_AUTO, VIA_CHOICES
-from proxmox.ct_validation import MAX_VMID, MIN_VMID, PING_HOST
+from proxmox.ct_validation import PING_HOST
 from proxmox.power import ACTIONS as POWER_ACTIONS
 from proxmox.power import CLEAN_SHUTDOWN_ACTIONS
 from proxmox.report import DEBUG, NORMAL, QUIET, VERBOSE
 from proxmox.snapshot import snapshot_name
+from proxmox.validation_common import MAX_VMID, MIN_VMID
 
 STDIO = Path("-")  # as an --output or diff file value: standard output / standard input (binary)
 

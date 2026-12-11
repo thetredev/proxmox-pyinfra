@@ -11,23 +11,21 @@ from proxmox.ct_model import (
     canonicalize,
     config_from_api,
     diff_config,
-    firewall_from_api,
 )
 from proxmox.ct_params import (
-    api_value,
     create_steps,
     device_string,
     environment_string,
     features_string,
-    firewall_steps,
     free_slot,
     network_string,
     property_string,
-    rule_params,
     startup_string,
     update_steps,
     volume_string,
 )
+from proxmox.firewall import firewall_from_api, firewall_steps, rule_params
+from proxmox.model_common import api_value
 from proxmox.plan_model import VMID_PLACEHOLDER, Step
 
 ALMA_BASE = 'hostname = "alma"\nrootfs {\n  storage = "ct"\n  size = "8G"\n}\n'

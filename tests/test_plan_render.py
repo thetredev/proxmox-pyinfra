@@ -385,6 +385,7 @@ def test_values_from_the_node_cannot_send_escape_sequences():
 
 def test_the_rendered_plan_shows_escape_sequences_instead_of_sending_them():
     plan = Plan(
+        kind="lxc",
         action=ACTION_UPDATE,
         hostname="alma\x1b[2J",
         node="pve",

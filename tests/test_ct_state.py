@@ -1,7 +1,7 @@
 import pytest
 
 from fake_pve import FakeApi, alma_responses, alma_shell, forbidden
-from proxmox.ct_state import Guest, PveReader
+from proxmox.ct_state import KIND_CT, KIND_VM, Guest, GuestKind, PveReader, guest_path
 from proxmox.ssh import ShellError
 
 ALMA = Guest(vmid=100, name="alma", node="pve", kind="lxc", status="running")
@@ -176,3 +176,42 @@ def test_a_ct_that_reports_no_status_keeps_the_listed_one():
     listed = reader.find_guest(100)
 
     assert listed is not None and reader.with_current_status(listed) == listed
+
+
+def test_a_vm_is_read_below_its_own_api_path():
+    vm = Guest(vmid=200, name="db", node="pve2", kind="qemu", status=None)
+    reader = PveReader(FakeApi({"nodes/pve2/qemu/200/status/current": {"status": "running", "qmpstatus": "running"}}))
+
+    assert reader.current(vm) == {"status": "running", "qmpstatus": "running"}
+    assert reader.status(vm) == "running"
+    assert reader.with_current_status(vm).status == "running"
+
+
+# --- kinds and paths -------------------------------------------------------------------
+
+
+def test_each_kind_has_its_noun_description_and_api_path_segment():
+    assert (GuestKind.CT.noun, GuestKind.CT.description, GuestKind.CT.api) == ("CT", "a container", "lxc")
+    assert (GuestKind.VM.noun, GuestKind.VM.description, GuestKind.VM.api) == ("VM", "a virtual machine", "qemu")
+
+
+def test_guest_paths():
+    assert guest_path("pve", KIND_CT) == "nodes/pve/lxc"
+    assert guest_path("pve", "qemu") == "nodes/pve/qemu"
+    assert guest_path("pve", KIND_CT, 100) == "nodes/pve/lxc/100"
+    assert guest_path("pve", KIND_VM, 101, "status", "start") == "nodes/pve/qemu/101/status/start"
+    assert guest_path("pve", KIND_CT, "{vmid}", "firewall") == "nodes/pve/lxc/{vmid}/firewall"
+    assert guest_path("pve", KIND_CT, 100, "rules", 3) == "nodes/pve/lxc/100/rules/3"
+
+
+def test_a_guest_path_needs_a_kind_of_guest():
+    with pytest.raises(ValueError, match="storage"):
+        guest_path("pve", "storage", 100)
+
+
+def test_a_guest_knows_its_path_noun_and_label():
+    vm = Guest(vmid=200, name="db", node="pve2", kind="qemu", status=None)
+
+    assert (ALMA.noun, ALMA.label, ALMA.path()) == ("CT", "CT 100 - alma", "nodes/pve/lxc/100")
+    assert (vm.noun, vm.label, vm.path("config")) == ("VM", "VM 200 - db", "nodes/pve2/qemu/200/config")
+    assert ALMA.is_ct and not vm.is_ct

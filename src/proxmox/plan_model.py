@@ -7,7 +7,10 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, NamedTuple
 
-PLAN_VERSION = 3  # 3: bootstrap scripts are `chroot` and `boot` (2: signed, validated configuration in the plan)
+# 4: the plan says which kind of guest it is about (`kind`); 3: bootstrap scripts are `chroot` and `boot`;
+# 2: signed, validated configuration in the plan
+PLAN_VERSION = 4
+GUEST_KINDS = ("lxc", "qemu")  # the values of ct_state.GuestKind (this module imports no other of the tool)
 
 # The kinds are StrEnums: their members are strings, so diff files (MessagePack) and comparisons
 # with plain strings work as before. The ACTION_*/OP_*/CHECK_*/METHOD_* names are the members.
@@ -114,6 +117,7 @@ class Step:
 
 @dataclass(slots=True)
 class Plan:
+    kind: str  # the kind of guest (ct_state.GuestKind): "lxc" for a CT
     action: str  # ACTION_CREATE, ACTION_UPDATE or ACTION_NONE
     hostname: str
     node: str | None
@@ -151,6 +155,7 @@ class Plan:
         """The plan as plain dicts, lists and scalars (for serialisation)."""
         return {
             "version": self.version,
+            "kind": self.kind,
             "action": self.action,
             "hostname": self.hostname,
             "node": self.node,
@@ -177,6 +182,9 @@ class Plan:
         text = (str,)
         optional_text = (str, type(None))
         _expect(payload, "version", (int,))
+        _expect(payload, "kind", text)
+        if payload["kind"] not in GUEST_KINDS:
+            raise ValueError(f"unknown kind of guest {payload['kind']!r}")
         _expect(payload, "action", text)
         if payload["action"] not in (ACTION_CREATE, ACTION_UPDATE, ACTION_NONE):
             raise ValueError(f"unknown action {payload['action']!r}")
@@ -202,6 +210,7 @@ class Plan:
         checks = [Check(str(subject), str(status), str(detail)) for subject, status, detail in payload["checks"]]
         return cls(
             version=payload["version"],
+            kind=payload["kind"],
             action=payload["action"],
             hostname=payload["hostname"],
             node=payload["node"],

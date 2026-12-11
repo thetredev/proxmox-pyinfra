@@ -11,10 +11,10 @@ from typing import Any
 lazy from proxmoxer import ResourceException
 
 from proxmox.ct_raw import DISK_KEY
-from proxmox.ct_state import Guest, GuestStatus, PveReader, does_not_exist
+from proxmox.ct_state import KIND_CT, Guest, GuestStatus, PveReader, does_not_exist
 from proxmox.pve import Api
 from proxmox.report import Progress
-from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing, api_errors, require_ct, run_task, wait_until
+from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing, api_errors, require_kind, run_task, wait_until
 
 DEFAULT_GONE_TIMEOUT = 60.0  # seconds for a destroyed CT to disappear after the task ended
 
@@ -42,18 +42,19 @@ def destroy_ct(
     progress: Progress,
     timing: Timing = DEFAULT_TIMING,
     gone_timeout: float = DEFAULT_GONE_TIMEOUT,
+    kind: str = KIND_CT,
 ) -> None:
-    """Destroy ``guest``, wait for the task and until the CT is gone; any failure is an ApplyError.
+    """Destroy ``guest`` (of ``kind``, a CT), wait for the task and until it is gone; any failure is an ApplyError.
 
     Nothing is retried. The CT counts as gone when its node says it does not exist.
     """
-    require_ct(guest)
+    require_kind(guest, kind)
     if guest.status == GuestStatus.RUNNING:
-        raise ApplyError(f"{guest.label} is running; stop it first (a running CT cannot be destroyed)")
+        raise ApplyError(f"{guest.label} is running; stop it first (a running {guest.noun} cannot be destroyed)")
 
     progress(f"Destroying {guest.label} on node {guest.node} ...")
-    path = f"nodes/{guest.node}/lxc/{guest.vmid}"
-    run_task(api, "DELETE", path, destroy_params(prune), failure=f"destroying CT {guest.vmid} failed", timing=timing)
+    failure = f"destroying {guest.noun} {guest.vmid} failed"
+    run_task(api, "DELETE", guest.path(), destroy_params(prune), failure=failure, timing=timing)
 
     reader = PveReader(api)
     wait_until(
@@ -61,7 +62,7 @@ def destroy_ct(
         timeout=gone_timeout,
         timing=timing,
         timed_out=lambda _seen: (
-            f"CT {guest.vmid} still exists {gone_timeout:g} seconds after the destroy task finished"
+            f"{guest.noun} {guest.vmid} still exists {gone_timeout:g} seconds after the destroy task finished"
         ),
     )
     progress(f"{guest.label} is destroyed.")
@@ -70,11 +71,11 @@ def destroy_ct(
 def _still_there(reader: PveReader, guest: Guest) -> str | None:
     """None once the node says the CT does not exist (404, or 500 "does not exist")."""
     try:
-        reader.ct_status(guest)
+        reader.status(guest)
     except ResourceException as exc:
         if does_not_exist(exc):
             return None
-        raise ApplyError(f"cannot read the state of CT {guest.vmid}: {exc}") from exc
+        raise ApplyError(f"cannot read the state of {guest.noun} {guest.vmid}: {exc}") from exc
     except api_errors() as exc:
-        raise ApplyError(f"cannot read the state of CT {guest.vmid}: {exc}") from exc
+        raise ApplyError(f"cannot read the state of {guest.noun} {guest.vmid}: {exc}") from exc
     return "still there"

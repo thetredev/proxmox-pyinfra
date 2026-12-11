@@ -395,7 +395,7 @@ def _poll(reader: PveReader, guest: Guest) -> Online | str:
     configuration is not read (a static or DHCP address in it says nothing about the CT's state).
     """
     try:
-        state = reader.ct_current(guest)
+        state = reader.current(guest)
     except ResourceException as exc:
         if does_not_exist(exc):
             raise PlanError(f"CT {guest.vmid} no longer exists") from exc
@@ -406,7 +406,7 @@ def _poll(reader: PveReader, guest: Guest) -> Online | str:
     if current.status != GuestStatus.RUNNING:
         return f"CT is {current.status}"
 
-    interfaces = _read_network(reader, current, f"nodes/{current.node}/lxc/{current.vmid}/interfaces")
+    interfaces = _read_network(reader, current, current.path("interfaces"))
     if isinstance(interfaces, ResourceException):
         return str(interfaces)
     if interfaces is None:

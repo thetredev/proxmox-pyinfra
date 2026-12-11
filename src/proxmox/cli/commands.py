@@ -516,7 +516,7 @@ def run_destroy(args: argparse.Namespace, reporter: Reporter) -> int:
         raise PlanError(f"CT {guest.vmid} is on node {guest.node!r}, but the configuration says {desired['node']!r}")
     guest = reader.with_current_status(guest)  # the cluster list lags behind a power change
 
-    disks = referenced_disks(reader.get(f"nodes/{guest.node}/lxc/{guest.vmid}/config"))
+    disks = referenced_disks(reader.get(guest.path("config")))
     reporter(f"{guest.label} on node {guest.node} ({guest.status}) will be DESTROYED.")
     reporter("Its disks are destroyed with it:")
     reporter("\n".join(f"  {key}: {volume}" for key, volume in disks) or "  (none)")

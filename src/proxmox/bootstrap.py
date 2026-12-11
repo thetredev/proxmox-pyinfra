@@ -185,7 +185,7 @@ def _current(api: Api, guest: Guest) -> Guest:
 def _private_users(api: Api, shell: Shell, guest: Guest) -> tuple[int, int] | None:
     """The ID range of an unprivileged CT (None: privileged, no user namespace)."""
     try:
-        config = api(f"nodes/{guest.node}/lxc/{guest.vmid}/config").get() or {}
+        config = api(guest.path("config")).get() or {}
         unprivileged = bool(int(config.get("unprivileged", 0)))
     except (ResourceException, requests.RequestException, ValueError) as exc:
         raise ApplyError(f"cannot read the config of CT {guest.vmid}: {exc}") from exc

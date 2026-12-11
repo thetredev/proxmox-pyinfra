@@ -23,6 +23,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
+from proxmox.ct_state import KIND_CT, GuestKind, guest_path
 from proxmox.pve import Api
 from proxmox.report import Progress, sanitize
 from proxmox.tasks import DEFAULT_TIMING, ApplyError, Timing, api_errors, run_task
@@ -77,7 +78,7 @@ class Attempt:
 
 
 class Snapshots:
-    """The snapshots of one CT, as far as this run is concerned."""
+    """The snapshots of one CT (a guest of ``kind``), as far as this run is concerned."""
 
     def __init__(
         self,
@@ -87,8 +88,11 @@ class Snapshots:
         progress: Progress,
         timing: Timing = DEFAULT_TIMING,
         clock: Callable[[], float] = time.time,
+        kind: str = KIND_CT,
     ) -> None:
         self.api = api
+        self.kind = kind
+        self.noun = GuestKind(kind).noun
         self.options = options
         self.progress = progress
         self.timing = timing
@@ -108,7 +112,7 @@ class Snapshots:
     def _path(self, *more: str) -> str:
         if self.node is None or self.vmid is None:
             raise ValueError("snapshots need to know the CT first")
-        return "/".join(["nodes", self.node, "lxc", str(self.vmid), "snapshot", *more])
+        return guest_path(self.node, self.kind, self.vmid, "snapshot", *more)
 
     # --- the routine -----------------------------------------------------------------
 
@@ -117,7 +121,7 @@ class Snapshots:
         try:
             entries = self.api(self._path()).get() or []
         except api_errors() as exc:
-            raise ApplyError(f"cannot list the snapshots of CT {self.vmid}: {exc}") from exc
+            raise ApplyError(f"cannot list the snapshots of {self.noun} {self.vmid}: {exc}") from exc
         found = [entry for entry in entries if entry.get("name") != CURRENT]
         return oldest_first(found)
 
@@ -130,7 +134,7 @@ class Snapshots:
             "POST",
             self._path(),
             {"snapname": name, "description": description},
-            failure=f"cannot take snapshot {name} of CT {self.vmid}",
+            failure=f"cannot take snapshot {name} of {self.noun} {self.vmid}",
             timing=self.timing,
         )
         self.progress(f"--> snapshot: {name}, {description}")
@@ -141,7 +145,7 @@ class Snapshots:
             self.api,
             "DELETE",
             self._path(name),
-            failure=f"cannot remove snapshot {name} of CT {self.vmid}",
+            failure=f"cannot remove snapshot {name} of {self.noun} {self.vmid}",
             timing=self.timing,
         )
 
@@ -151,7 +155,7 @@ class Snapshots:
             self.api,
             "POST",
             self._path(name, "rollback"),
-            failure=f"cannot roll CT {self.vmid} back to snapshot {name}",
+            failure=f"cannot roll {self.noun} {self.vmid} back to snapshot {name}",
             timing=self.timing,
         )
 
@@ -211,7 +215,7 @@ class Snapshots:
             return
         names = ", ".join(self.kept)
         self.progress(
-            f"Kept snapshot(s) of CT {self.vmid}: {names}. The last one is the state before the change that "
+            f"Kept snapshot(s) of {self.noun} {self.vmid}: {names}. The last one is the state before the change that "
             f"failed: go back with `proxmox ct rollback {self.vmid} --snapshot {self.kept[-1]}`."
         )
 

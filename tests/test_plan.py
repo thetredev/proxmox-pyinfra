@@ -3,7 +3,8 @@ import pytest
 from fake_pve import ALMA_CONF, FakeApi, FakeShell, alma_responses, alma_shell, forbidden
 from hcl_helpers import parse
 from plan_samples import alma_config, build, drifted_responses, new_ct_responses
-from proxmox.plan import PlanError
+from proxmox.ct_state import KIND_VM, Guest
+from proxmox.plan import PlanError, find_target
 from proxmox.plan_model import (
     ACTION_CREATE,
     ACTION_NONE,
@@ -255,6 +256,19 @@ def test_a_vmid_that_belongs_to_a_virtual_machine_is_an_error():
 
     with pytest.raises(PlanError, match="ID 100 belongs to a virtual machine \\(database\\)"):
         build(responses, config)
+
+
+def test_a_plan_says_which_kind_of_guest_it_is_about():
+    assert build(alma_responses(), parse(ALMA_HCL))[0].kind == "lxc"
+    assert build(new_ct_responses(), parse(ALMA_HCL))[0].kind == "lxc"
+
+
+def test_a_target_of_another_kind_is_named_by_its_kind():
+    found = [Guest(100, "alma", "pve", "lxc", "running")]
+
+    with pytest.raises(PlanError, match=r"^ID 100 belongs to a container \(alma\), not a VM$"):
+        find_target({"vmid": 100}, found, lambda guest: True, kind=KIND_VM)
+    assert find_target({"hostname": "alma"}, found, lambda guest: True, kind=KIND_VM) is None
 
 
 def test_an_existing_hostname_is_confirmed_with_the_user():

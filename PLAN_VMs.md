@@ -242,34 +242,43 @@ Every VM command that changes the VM runs the `snapshot.Snapshots` routine, like
 
 ## 4. Code: make the engine kind-aware, then add VM modules
 
-### 4.0 Refactor first, without behaviour change (one MR, tests unchanged)
+### 4.0 Refactor first, without behaviour change (DONE)
 
-Everything below hard-codes `lxc` in API paths today: `ct_state.PveReader` (`ct_current`, `read_ct`),
-`plan.find_target` (`kind != "lxc"`), `apply` (`base = f"nodes/{node}/lxc"`, `_creates`, digest),
-`power`, `snapshot._path`, `destroy`, `bootstrap`, `configure._poll`, `tasks.require_ct`, `Guest.label`
-("CT …"), `ct_params.step_problem`. Plan:
+Done (step 1 of section 8). What exists now, so later steps build on it:
 
-- `GuestKind` gets `noun` (`"CT"`/`"VM"`) and `api` (the path segment, = its value). `Guest.label` uses it.
-  One helper `guest_path(node, kind, vmid, *more)` builds every path.
-- `PveReader.current(guest)` / `status(guest)` by kind (`ct_current` stays as an alias for now).
-- A **`GuestType` registry** (`guest_types.py`): one frozen dataclass per kind with the functions the
-  generic modules call: `load` (HCL with `_BLOCKS`), `validate`, `canonicalize`, `config_from_api`,
+- `ct_state.GuestKind` has `noun` (`"CT"`/`"VM"`), `description` (`"a container"`/`"a virtual machine"`)
+  and `api` (the path segment). `ct_state.guest_path(node, kind, vmid, *more)` and `Guest.path(*more)`
+  build every guest API path; `Guest.noun` / `Guest.label` follow the kind. No `nodes/<node>/lxc`
+  string is built by hand any more (apart from the raw config file path in `ct_raw`).
+- `PveReader.current(guest)` / `status(guest)` by kind (`ct_current` / `ct_status` were renamed, no alias).
+- `guest_types.GuestType` (frozen dataclass) with `load`, `validate`, `canonicalize`, `config_from_api`,
   `complete_with_defaults`, `diff_config`, `create_steps`, `update_steps`, `step_problem`, `run_checks`,
-  `render_hcl`, `read_current`. `plan`, `apply`, `planfile`, `workflow`, `power`, `snapshot`, `destroy`
-  take the type (from `Plan.kind`, from the command, or from `Guest.kind`).
-- `Plan` gets `kind: str` → **`PLAN_VERSION = 4`** (v3 files are refused with the existing "make the plan
-  again"). `planfile.check_plan` re-validates with the type's own validator, and `apply._validate_steps`
-  with its own `step_problem`. A plan whose `kind` doesn't match the command or the target guest is a
-  `PlanFileError`.
-- `tasks.require_ct` → `require_kind(guest, kind)`; the message names the right command (`proxmox vm …`).
-- Move the shared parts out of the CT modules: firewall (`firewall_from_api`, `firewall_steps`, validation
-  of rules/aliases/ipsets) → `firewall.py`; generic validators (names, tags, sizes, MACs, bridges, VLANs,
-  rate, startup, description) → `validation_common.py`; `Option`/`Kind`/`SAME`/`NEVER` stay in `schema.py`,
-  and the CT tables go to `ct_schema.py`, or stay put and `vm_schema.py` imports the primitives (the
-  smaller diff; decide in the MR).
-- `configure`: the generic part (Target, waiting loop, `find_ssh_address`, pyinfra argv, `clean_env`)
-  takes a per-kind `poll` and `connector name`. `Via` grows `AGENT` (VMs) and keeps `PCT` (CTs). The CLI
-  restricts the choices per kind.
+  `render_hcl`, `read_current`; `GUEST_TYPES` holds only `CT_TYPE`; `guest_type(kind)` raises
+  `UnmanagedKindError` for a VM. `plan.build_plan` / `plan_desired`, `apply` and `planfile` take or look
+  up the type (`guest_type=` argument, `Plan.kind`, `loads(..., kind=)`). A VM step adds its
+  `GuestType` to `GUEST_TYPES`.
+- `Plan.kind` (`"lxc"` / `"qemu"`), **`PLAN_VERSION = 4`**. `planfile.loads` refuses a plan whose kind is
+  not the reading command's (`PlanFileError`), and `check_plan` validates with the plan's own type.
+  `plan_model.GUEST_KINDS` must equal `GuestKind` (a test checks it).
+- `tasks.require_ct` became `tasks.require_kind(guest, kind)` ("ID 100 is a container (alma), not a VM").
+  `power_ct`, `start_ct`, `stop_ct`, `destroy_ct` and `Snapshots` take `kind` (default CT); paths and
+  messages follow it. The message does not name `proxmox vm ...` yet: add it with the `vm` commands.
+- Shared code moved out of the CT modules: `firewall.py` (validation, canonical form, `firewall_from_api`,
+  `complete_firewall`, `diff_firewall`, `firewall_steps`, `FIREWALL_STEP_SHAPES`), `validation_common.py`
+  (block helpers, names, tags, description, size, storage/volume IDs, MAC, bridge, IP config, MTU/VLAN/rate,
+  `MIN_VMID`/`MAX_VMID`) and `model_common.py` (sizes, API values, property strings, `read_options`,
+  default/reset tables, diff primitives, `api_value`). `schema.py` keeps `Option`/`Kind`/`SAME`/`NEVER` and
+  the CT tables (decided: no `ct_schema.py`; `vm_schema.py` imports the primitives).
+
+Not done, moved to later steps:
+
+- `configure`'s generic part (per-kind `poll` and connector name, `Via.AGENT`) is step 4 / 7: it needs the
+  VM `_poll` to be testable.
+- `apply._validate_steps` still treats `Method.SSH` (raw `lxc.*` / `devN` lines) and `Method.DESTROY`
+  (unused CT disk) as CT-only, outside `step_problem`. Step 2 must restrict them per kind so a VM diff
+  file cannot carry them (or give the VM its own validated variants).
+- Apply meeting a guest of another kind than the plan's is still an `ApplyError` from the drift check, not
+  a `PlanFileError` (the node changed, not the file).
 
 ### 4.1 New modules
 
@@ -378,7 +387,7 @@ modules, logs in to the node with pyinfra's SSH connector as root.
 
 ## 8. Order of work (each step = one MR with tests, docs, AGENTS.md, `./genman.sh`)
 
-1. **Refactor (4.0):** kind-aware paths, `GuestType`, `Plan.kind` + `PLAN_VERSION = 4`, shared firewall
+1. **Refactor (4.0): DONE.** Kind-aware paths, `GuestType`, `Plan.kind` + `PLAN_VERSION = 4`, shared firewall
    and validators. No user-visible change apart from the plan version.
 2. **`vm validate` / `plan` / `apply` / `destroy` / `diff`:** `vm_schema` (identity, hardware, disks
    with `import_from`, network, firewall), `configs/vm.hcl`, README "Virtual machines" section.

@@ -10,9 +10,10 @@ types a password. A plan is only applied if it was signed with this machine's ke
 another machine (or in CI), copy the key there. ``trust=True`` (``--trust-plan``) skips that check.
 The SHA-256 tells a damaged file from a forged one.
 
-Whatever the signature says, a loaded plan is checked again (``check_plan``): its configuration
-must be valid and must be what its desired state was made from; at apply time the steps are
-checked as well (``apply._validate_steps``).
+Whatever the signature says, a loaded plan is checked again (``check_plan``): it must be about the
+kind of guest of the command that reads it (``kind``: a ``ct`` command reads plans of CTs), and its
+configuration must be valid for that kind and must be what its desired state was made from; at apply
+time the steps are checked as well (``apply._validate_steps``).
 
 The file can contain secrets (a root password in the steps), so it is created readable by the
 owner only.
@@ -31,9 +32,10 @@ from typing import BinaryIO
 lazy import msgpack
 
 from proxmox.config import ConfigError
-from proxmox.ct_model import canonicalize
-from proxmox.ct_validation import DOMAIN_LABEL, validate_ct_config
+from proxmox.ct_state import KIND_CT, GuestKind
+from proxmox.guest_types import UnmanagedKindError, guest_type
 from proxmox.plan_model import PLAN_VERSION, SECRET_FROM_ENV, SECRET_FROM_FILE, Plan
+from proxmox.validation_common import DOMAIN_LABEL
 
 MAGIC = b"PVEPLAN\x00"
 _HEADER = struct.Struct(">H32s32s")
@@ -106,8 +108,9 @@ def dumps(plan: Plan, key: bytes) -> bytes:
     return MAGIC + header + payload
 
 
-def loads(data: bytes, key: bytes | None, *, trust: bool = False) -> Plan:
-    """The plan in ``data``, if it is intact, signed with ``key`` (unless ``trust``) and sound."""
+def loads(data: bytes, key: bytes | None, *, trust: bool = False, kind: str = KIND_CT) -> Plan:
+    """The plan in ``data``, if it is intact, signed with ``key`` (unless ``trust``), about a guest of ``kind``
+    and sound."""
     offset = len(MAGIC) + _HEADER.size
     if len(data) > MAX_PLAN_SIZE:
         raise PlanFileError(f"not a diff file: larger than {MAX_PLAN_SIZE // (1024 * 1024)} MiB")
@@ -130,6 +133,9 @@ def loads(data: bytes, key: bytes | None, *, trust: bool = False) -> Plan:
         plan = Plan.from_payload(msgpack.unpackb(payload, raw=False, strict_map_key=True))
     except (msgpack.UnpackException, KeyError, TypeError, ValueError) as exc:
         raise PlanFileError(f"the diff file is damaged: {exc}") from exc
+    if plan.kind != kind:
+        wanted = GuestKind(kind).noun
+        raise PlanFileError(f"the diff file is about a {GuestKind(plan.kind).noun}, not a {wanted}")
     check_plan(plan)
     return plan
 
@@ -161,10 +167,14 @@ def check_plan(plan: Plan) -> None:
     if plan.node is not None and not DOMAIN_LABEL.fullmatch(plan.node):
         raise PlanFileError(f"the diff file names an invalid node {plan.node!r}")
     try:
-        validate_ct_config(copy.deepcopy(plan.config))
+        guest = guest_type(plan.kind)
+    except UnmanagedKindError as exc:
+        raise PlanFileError(f"the diff file cannot be used: {exc}") from exc
+    try:
+        guest.validate(copy.deepcopy(plan.config))
     except ConfigError as exc:
         raise PlanFileError(f"the configuration in the diff file is not valid: {exc}") from exc
-    if canonicalize(plan.config) != plan.desired:
+    if guest.canonicalize(plan.config) != plan.desired:
         raise PlanFileError("the diff file's desired state is not what its configuration gives")
     allowed = [
         {kind: plan.desired[key]}
@@ -193,14 +203,14 @@ def write_plan(plan: Plan, path: Path, key: bytes) -> None:
         raise PlanFileError(f"cannot write diff file {path}: {exc.strerror or exc}") from exc
 
 
-def read_plan(path: Path, key: bytes | None, *, trust: bool = False) -> Plan:
+def read_plan(path: Path, key: bytes | None, *, trust: bool = False, kind: str = KIND_CT) -> Plan:
     try:
         with path.open("rb") as handle:
-            return read_plan_stream(handle, key, trust=trust)
+            return read_plan_stream(handle, key, trust=trust, kind=kind)
     except OSError as exc:
         raise PlanFileError(f"cannot read diff file {path}: {exc.strerror or exc}") from exc
 
 
-def read_plan_stream(stream: BinaryIO, key: bytes | None, *, trust: bool = False) -> Plan:
+def read_plan_stream(stream: BinaryIO, key: bytes | None, *, trust: bool = False, kind: str = KIND_CT) -> Plan:
     """A plan from a stream (standard input); more than ``MAX_PLAN_SIZE`` bytes is refused."""
-    return loads(stream.read(MAX_PLAN_SIZE + 1), key, trust=trust)
+    return loads(stream.read(MAX_PLAN_SIZE + 1), key, trust=trust, kind=kind)

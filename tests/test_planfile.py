@@ -59,7 +59,7 @@ def test_the_file_starts_with_a_magic_header_and_the_version():
 
     assert data.startswith(MAGIC)
     (version,) = struct.unpack_from(">H", data, len(MAGIC))
-    assert version == PLAN_VERSION == 3
+    assert version == PLAN_VERSION == 4
 
 
 def test_the_file_is_binary_not_text():
@@ -77,6 +77,7 @@ def test_the_payload_is_messagepack_after_the_checksum_and_the_signature():
     decoded = msgpack.unpackb(payload, raw=False)
     assert decoded["hostname"] == "alma"
     assert decoded["version"] == PLAN_VERSION
+    assert decoded["kind"] == "lxc"
 
 
 @pytest.mark.parametrize("data", [b"", b"nonsense", b"PVEPLAN", MAGIC, MAGIC + b"\x00"])
@@ -90,11 +91,27 @@ def test_a_huge_input_is_rejected_before_anything_else():
         loads(MAGIC + b"\0" * MAX_PLAN_SIZE, KEY)
 
 
+def test_a_command_reads_only_plans_about_its_kind_of_guest():
+    data = dumps(replace(sample_plans()[0], kind="qemu"), KEY)
+
+    with pytest.raises(PlanFileError, match=r"^the diff file is about a VM, not a CT$"):
+        loads(data, KEY)
+    with pytest.raises(PlanFileError, match=r"^the diff file cannot be used: VMs are not managed by this tool$"):
+        loads(data, KEY, kind="qemu")
+
+
+def test_a_plan_about_no_kind_of_guest_is_damaged():
+    data = dumps(replace(sample_plans()[0], kind="storage"), KEY)
+
+    with pytest.raises(PlanFileError, match=r"^the diff file is damaged: unknown kind of guest 'storage'$"):
+        loads(data, KEY)
+
+
 def test_an_unsupported_version_is_rejected():
     data = bytearray(dumps(sample_plans()[0], KEY))
     data[len(MAGIC) : len(MAGIC) + 2] = struct.pack(">H", 1)
 
-    with pytest.raises(PlanFileError, match=r"version 1 is not supported \(expected 3\); make the plan again"):
+    with pytest.raises(PlanFileError, match=r"version 1 is not supported \(expected 4\); make the plan again"):
         loads(bytes(data), KEY)
 
 

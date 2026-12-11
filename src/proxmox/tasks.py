@@ -16,7 +16,7 @@ from typing import Any
 lazy import requests
 lazy from proxmoxer import ResourceException
 
-from proxmox.ct_state import KIND_CT, Guest
+from proxmox.ct_state import Guest, GuestKind
 from proxmox.pve import Api
 from proxmox.report import sanitize
 
@@ -67,10 +67,11 @@ def is_upid(result: Any) -> bool:
     return isinstance(result, str) and result.startswith("UPID:")
 
 
-def require_ct(guest: Guest) -> None:
-    """VMs are listed by the API, but never managed."""
-    if guest.kind != KIND_CT:
-        raise ApplyError(f"ID {guest.vmid} is a virtual machine ({guest.name}), not a CT")
+def require_kind(guest: Guest, kind: str) -> None:
+    """A command acts on guests of one kind (``ct ...`` on CTs); the API lists both kinds under one ID space."""
+    if guest.kind != kind:
+        what = GuestKind(guest.kind).description
+        raise ApplyError(f"ID {guest.vmid} is {what} ({guest.name}), not a {GuestKind(kind).noun}")
 
 
 def run_task(

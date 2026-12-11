@@ -82,7 +82,7 @@ def test_run_local_reports_an_error_without_text(monkeypatch):
 
 def run(monkeypatch, *, via=VIA_AUTO, status="running", command=("id",)):
     calls = {}
-    reader: Any = SimpleNamespace(ct_status=lambda guest: status)
+    reader: Any = SimpleNamespace(status=lambda guest: status)
     monkeypatch.setattr(remote, "wait_until_online", lambda *a, **k: calls.setdefault("online", Online(ALMA, [], [])))
 
     def choose(reader, online, **kwargs):
@@ -167,7 +167,7 @@ def test_address_has_no_meaning_with_pct(pve_env, capsys):
 
 def test_the_method_is_reported_before_the_command_runs(monkeypatch):
     messages = []
-    reader: Any = SimpleNamespace(ct_status=lambda guest: "running")
+    reader: Any = SimpleNamespace(status=lambda guest: "running")
     monkeypatch.setattr(remote, "choose_target", lambda *a, **k: Target(ALMA, None, VIA_PCT, LOGIN))
     remote.run_in_ct(
         reader, ALMA, [], via=VIA_PCT, address=None, ssh_user="root", ssh_port=22, wait_timeout=3,

@@ -578,6 +578,9 @@ scripts as root on it. So:
   its desired state was made from (that is what `--replan` plans again from, and where the bootstrap
   scripts come from), and every step must be an API call this tool makes, on this CT, with
   parameters it sets. At apply time the plan's node must be a node of the cluster.
+- A diff file says which kind of guest it is about (a CT); `ct apply` and `ct diff` refuse one about
+  anything else. A diff file stored by an older version of this tool (an older diff file format) is
+  refused with "make the plan again": run `ct plan --output` again.
 - A diff file is at most 64 MiB, and it is written readable by you only. It contains the root
   password if the configuration sets `password`; `password_env` and `password_file` (see
   `configs/ct.hcl`) keep the password out of the plan: it is read when the plan is applied.

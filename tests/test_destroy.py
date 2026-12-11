@@ -9,7 +9,7 @@ from fake_pve import FakeApi, alma_responses, forbidden
 from proxmox import cli
 from proxmox.apply import ApplyError
 from proxmox.cli import commands
-from proxmox.ct_state import Guest
+from proxmox.ct_state import KIND_VM, Guest
 from proxmox.destroy import destroy_ct, destroy_params, referenced_disks
 from proxmox.power import stop_ct
 from proxmox.tasks import Timing
@@ -119,6 +119,31 @@ def test_a_virtual_machine_is_never_destroyed():
         run(api, Guest(100, "vm", "pve", "qemu", "stopped"))
 
     assert api.writes == []
+
+
+def test_a_command_for_vms_never_destroys_a_ct():
+    _, api = stopped_node()
+
+    with pytest.raises(ApplyError, match=r"^ID 100 is a container \(alma\), not a VM$"):
+        destroy_ct(api, STOPPED, prune=False, progress=print, timing=NO_SLEEP, kind=KIND_VM)
+
+    assert api.writes == []
+
+
+def test_a_guest_is_destroyed_through_the_path_of_its_kind():
+    vm = Guest(vmid=200, name="db", node="pve", kind="qemu", status="stopped")
+    responses = {
+        "DELETE nodes/pve/qemu/200": UPID,
+        STATUS: {"status": "stopped", "exitstatus": "OK"},
+        "nodes/pve/qemu/200/status/current": ResourceException(404, "Not Found", "no such VM"),
+    }
+    api = FakeApi(responses)
+    messages: list[str] = []
+
+    destroy_ct(api, vm, prune=True, progress=messages.append, timing=NO_SLEEP, kind=KIND_VM)
+
+    assert [(method, path) for method, path, _ in api.writes] == [("DELETE", "nodes/pve/qemu/200")]
+    assert messages == ["Destroying VM 200 - db on node pve ...", "VM 200 - db is destroyed."]
 
 
 def test_a_refused_destroy_is_an_error():
