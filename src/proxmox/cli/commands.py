@@ -70,7 +70,7 @@ Command = Callable[[argparse.Namespace, Reporter], int]
 
 
 def tool_version() -> str:
-    """The version of the installed ``proxmox-cli`` distribution (``version`` in ``pyproject.toml``)."""
+    """The version of the installed ``proxmox-cli`` distribution (from git, see ``versioning.py``)."""
     return installed_version("proxmox-cli")
 
 

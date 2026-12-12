@@ -19,6 +19,8 @@ uv sync
 
 The repository uses one environment, `.venv`. Do not create other virtual environments in it.
 
+The version comes from git: the last tag (`0.0.6`), or `0.0.6rc1` for commits after it. Tag a release, then run `uv sync` so the installed metadata (`proxmox version`) follows.
+
 To add a dependency, use `uv add <package>` for a runtime dependency and `uv add --dev <package>` for a development tool. Commit `pyproject.toml` and `uv.lock` together.
 
 ## Tests and checks

@@ -1,9 +1,9 @@
 import argparse
 import json
 import logging
+import re
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -18,7 +18,6 @@ from proxmox.config import ConfigError
 from proxmox.pve import LoggedApi
 from samples import MINIMAL_CT
 
-PYPROJECT = Path(__file__).parent.parent / "pyproject.toml"
 CT_COMMANDS = ("validate", "plan", "apply", "configure", "destroy", "start", "shutdown", "stop", "restart")
 
 
@@ -310,7 +309,7 @@ def test_version_prints_the_version_of_the_tool(capsys):
     assert cli.main(["version"]) == 0
 
     assert capsys.readouterr().out == f"{commands.tool_version()}\n"
-    assert commands.tool_version() == tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["project"]["version"]
+    assert re.fullmatch(r"\d+\.\d+\.\d+(rc1)?", commands.tool_version())
 
 
 @pytest.mark.parametrize(

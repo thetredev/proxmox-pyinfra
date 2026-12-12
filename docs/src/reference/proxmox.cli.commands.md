@@ -23,7 +23,7 @@ and creates the API client and the SSH shell, so tests replace `create_client` a
 def tool_version() -> str
 ```
 
-The version of the installed `proxmox-cli` distribution (`version` in `pyproject.toml`).
+The version of the installed `proxmox-cli` distribution (from git, see `versioning.py`).
 
 ### `connect`
 
