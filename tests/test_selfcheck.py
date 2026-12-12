@@ -93,6 +93,7 @@ def settings_from(**extra):
 
 def run(*, settings=None, client=None, node=None, agent=lambda path: None, environ=None, **options):
     node = node or Node()
+    options.setdefault("kvm_usable", lambda path: True)  # never depend on the host's /dev/kvm
     return check_setup(
         settings or settings_from(),
         lambda config: client or Client(),
