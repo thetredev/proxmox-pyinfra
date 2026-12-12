@@ -1098,6 +1098,8 @@ API and SSH clients. The `@pve_lxc` connector (`proxmox.pyinfra_connector`, regi
 
 See DeepWiki: https://deepwiki.com/thetredev/proxmox-cli
 
+Seems like it's being synced every Wednesday/Thursday.
+
 ## About
 
 This code is *fully* written by Claude (Haiku 5.5, Sonnet 5.5, Opus 5.5). If you don't like it, don't use it.
