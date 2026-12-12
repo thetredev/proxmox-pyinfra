@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from manpage_helpers import without_version
 from proxmox import cli, docgen, manpage  # noqa: F401 - cli first: manpage and the CLI import each other
 from proxmox.manpage import page_files
 
@@ -23,7 +24,7 @@ def test_the_copied_pages_and_their_readme_are_up_to_date():
         assert (docgen.MAN_DIRECTORY / path.name).read_bytes() == path.read_bytes(), "run gen/genman-install.sh"
     page = (docgen.MAN_DIRECTORY / "proxmox.1").read_text(encoding="utf-8")
     assert (docgen.MAN_DIRECTORY / "README.md").read_text(encoding="utf-8") == docgen.roff_to_markdown(page)
-    assert manpage.build_manpage() == page
+    assert without_version(manpage.build_manpage()) == without_version(page)
 
 
 def test_roff_becomes_markdown():

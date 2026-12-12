@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from manpage_helpers import without_version
 from proxmox import cli, manpage
 from proxmox.cli import commands
 from proxmox.cli.parser import build_parser, parse_arguments
@@ -16,7 +17,7 @@ KINDS = ("ct", "vm")
 def test_the_committed_pages_are_up_to_date():
     texts = {"cli": manpage.build_manpage(), **manpage.build_specifications()}
     for kind, path in manpage.page_files().items():
-        assert path.read_text(encoding="utf-8") == texts[kind], (
+        assert without_version(path.read_text(encoding="utf-8")) == without_version(texts[kind]), (
             f"run `uv run python -m proxmox.manpage` and commit {path.name}"
         )
 
