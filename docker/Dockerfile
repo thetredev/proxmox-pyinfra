@@ -18,12 +18,20 @@ RUN <<EOF
 set -exu
 
 apk add --no-cache \
+    git \
     qemu-system-x86_64 \
     qemu-img \
-    openssh
+    openssh \
+    rsvg-convert \
+    imagemagick \
+    font-liberation \
+    libwebp-tools
 
 adduser root kvm
 adduser root qemu
+# The repository is mounted from the host (owned by another user): git refuses it without this, and then the version
+# (versioning.py, setuptools-scm) cannot be read and `uv run` fails to build the project.
+git config --system --add safe.directory /src
 EOF
 
 COPY --chmod=0755 ci/e2e-entrypoint.sh /usr/local/bin/e2e-entrypoint
