@@ -191,6 +191,7 @@ unit-tests-and-docs:
 
 .pages:
   stage: deploy
+  image: alpine:3.25
   pages: true
   needs:
     - job: unit-tests-and-docs
