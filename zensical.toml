@@ -6,6 +6,7 @@ repo_name = "thetre.dev/proxmox-cli"
 site_dir = "docs/generated" # dir must exist
 docs_dir = "docs/src" # dir must exist
 extra_css = ["stylesheets/extra.css", "stylesheets/version.css"] # hand-written, in docs/src (`proxmox.docgen` never touches it)
+extra_javascript = ["javascripts/coverage-tab.js"] # hand-written, in docs/src: opens Code Coverage in a new tab
 nav = [
     { "Docs" = [
         { "Usage" = "index.md" },

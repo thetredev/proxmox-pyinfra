@@ -319,6 +319,16 @@ def test_the_site_uses_most_of_the_page_width():
     assert "max-width: 80%" in (docgen.SITE / "stylesheets" / "extra.css").read_text(encoding="utf-8")
 
 
+def test_the_code_coverage_tab_opens_in_a_new_tab():
+    import tomllib
+
+    project = tomllib.loads((docgen.ROOT / "zensical.toml").read_text(encoding="utf-8"))["project"]
+    assert "javascripts/coverage-tab.js" in project["extra_javascript"]
+    script = (docgen.ROOT / "docs" / "src" / "javascripts" / "coverage-tab.js").read_text(encoding="utf-8")
+    assert 'a[href$="coverage/index.html"]' in script
+    assert 'link.target = "_blank"' in script
+
+
 def test_definition_pages_hide_the_table_of_contents(tmp_path):
     (tmp_path / "configs").mkdir()
     (tmp_path / "configs" / "ct.hcl").write_text("x", encoding="utf-8")
