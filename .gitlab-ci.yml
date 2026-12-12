@@ -199,7 +199,6 @@ unit-tests-and-docs:
   variables:
     ARTIFACT_VERSION: ${CI_COMMIT_SHORT_SHA}
   script:
-    - mkdir -p public
     - mv docs/generated public
   artifacts:
     paths:

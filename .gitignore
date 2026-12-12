@@ -19,3 +19,6 @@ dist/
 /docs/generated/*
 !/docs/generated/.gitkeep
 /docs/src/stylesheets/version.css
+
+# GitLab pages
+/public
