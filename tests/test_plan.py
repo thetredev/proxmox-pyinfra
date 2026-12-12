@@ -718,3 +718,106 @@ def test_nothing_is_destroyed_for_a_mount_point_that_stays_or_is_a_bind_mount():
     responses["nodes/pve/lxc/100/config"]["mp1"] = "/srv/media,mp=/mnt/media"
     plan, _ = build(responses, alma_config(), destroy=True)
     assert [s.method for s in plan.steps] == ["PUT"] and not any("DESTROY" in w for w in plan.warnings)
+
+
+# --- previewing a selection of a stored plan (ct diff --hcl): offline ----------------------------
+
+from dataclasses import replace  # noqa: E402
+
+from proxmox.plan import preview_selection  # noqa: E402
+from proxmox.plan_model import Change  # noqa: E402
+from proxmox.selection import Selection, SelectionError  # noqa: E402
+
+
+def stored_drifted_plan():
+    return build(drifted_responses())[0]
+
+
+def picked(plan, *values: str):
+    return preview_selection(plan, Selection.parse(values))
+
+
+def paths(changes) -> list[str]:
+    return [change.path for change in changes]
+
+
+def test_a_selector_splits_the_stored_changes_without_reading_anything():
+    plan = stored_drifted_plan()
+    api = FakeApi(drifted_responses())  # not even handed to the preview: it reads nothing
+
+    preview = picked(plan, "memory")
+
+    assert sorted(paths(preview.selected)) == ["memory.dedicated", "memory.swap"]
+    assert not {"memory.dedicated", "memory.swap"} & set(paths(preview.left_out))
+    assert preview.unmatched == [] and api.requests == []
+    assert preview.desired == plan.desired  # the stored configuration is what it was
+
+
+def test_all_the_changes_are_selected_when_the_selection_names_every_one_of_them():
+    plan = stored_drifted_plan()
+    names = ",".join(sorted({change.path.split(".")[0].split("[")[0] for change in plan.changes}))
+
+    preview = picked(plan, names)
+
+    assert sorted(paths(preview.selected)) == sorted(paths(plan.changes))
+    assert preview.left_out == []
+
+
+def test_a_selector_that_picks_no_change_is_reported_as_unmatched():
+    plan = stored_drifted_plan()
+
+    preview = picked(plan, "memory.dedicated", "tags")
+
+    assert preview.unmatched == ["tags"]
+    assert paths(preview.selected) == ["memory.dedicated"]
+
+
+def test_an_assignment_changes_the_value_the_preview_shows():
+    plan = stored_drifted_plan()
+
+    preview = picked(plan, "memory.dedicated=1024")
+
+    assert preview.desired["memory"]["dedicated"] == 1024
+    assert paths(preview.selected) == ["memory.dedicated"]
+    assert plan.desired["memory"]["dedicated"] == 512  # the stored plan is not changed
+
+
+def test_an_assignment_to_the_value_in_place_selects_nothing():
+    plan = stored_drifted_plan()
+
+    preview = picked(plan, "hostname=alma")
+
+    assert preview.selected == [] and preview.unmatched == []
+
+
+def test_an_assignment_with_a_selector_previews_both_and_leaves_out_the_rest():
+    plan = stored_drifted_plan()
+
+    preview = picked(plan, "memory.swap,network.net1.bridge=vmbr0")
+
+    assert sorted(paths(preview.selected)) == ["memory.swap", "network[net1]"]
+    assert "memory.dedicated" in paths(preview.left_out)
+
+
+def test_an_assignment_that_is_not_valid_is_refused():
+    plan = stored_drifted_plan()
+
+    with pytest.raises(SelectionError, match="is not a whole number"):
+        picked(plan, "memory.dedicated=lots")
+
+
+def test_the_lxc_changes_of_the_plan_are_kept_when_assignments_are_previewed():
+    # a raw LXC change is only known to a plan that read the node over SSH: the preview keeps it as stored
+    lxc = Change(path="lxc.cgroup2.devices_allow", op="add", before=None, after="c 10:200 rwm")
+    plan = replace(stored_drifted_plan(), changes=[*stored_drifted_plan().changes, lxc])
+
+    preview = picked(plan, "hostname=web,lxc")
+
+    assert "lxc.cgroup2.devices_allow" in paths(preview.selected)
+
+
+def test_a_new_guest_can_only_be_created_fully():
+    plan = build(new_ct_responses())[0]
+
+    with pytest.raises(PlanError, match="does not exist yet"):
+        picked(plan, "memory")

@@ -5,6 +5,7 @@ Like ``terraform plan`` this only reads; it never changes anything on the node.
 
 import copy
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
@@ -13,6 +14,7 @@ lazy from proxmoxer import ResourceException
 from proxmox.ct_checks import Probe
 from proxmox.ct_state import CurrentCt, Guest, GuestKind, PveReader
 from proxmox.guest_types import CT_TYPE, GuestType
+from proxmox.guest_types import guest_type as type_for_kind
 from proxmox.plan_model import (
     ACTION_CREATE,
     ACTION_NONE,
@@ -283,3 +285,38 @@ def _ssh_checks(
         detail = "not compared: raw LXC options are read over SSH, but PROXMOX_SSH_PUBKEY is not set"
         return [Check("lxc", CHECK_UNCHECKED, detail)]
     return [reader.shell.check()]
+
+
+@dataclass(frozen=True, slots=True)
+class Preview:
+    """What a selection (``--hcl``) would apply to a stored plan: see ``preview_selection``."""
+
+    desired: dict[str, Any]  # the configuration the changes are of (with the assignments of --hcl set)
+    selected: list[Change]
+    left_out: list[Change]
+    unmatched: list[str] = field(default_factory=list)  # selectors that pick no change
+
+
+def preview_selection(plan: Plan, select: Selection) -> Preview:
+    """The changes ``select`` would apply to ``plan``, without reading the node.
+
+    The plan stores what the node was like when it was made (``prior``), so the changes can be worked out from
+    that. Without assignments these are the plan's own changes. With assignments the configuration is changed
+    as ``apply`` changes it (``Selection.apply_assignments``) and compared with ``prior`` again; the raw LXC
+    changes stay as the plan has them, since only a plan that read them over SSH knows them.
+    """
+    guest_type = type_for_kind(plan.kind)
+    if plan.action == ACTION_CREATE or plan.prior is None:
+        raise PlanError(
+            f"the {guest_type.noun} does not exist yet: a new {guest_type.noun} can only be created fully (no --hcl)"
+        )
+    desired, changes = plan.desired, plan.changes
+    if select.assignments:
+        desired = guest_type.canonicalize(select.apply_assignments(plan.config, vmid=plan.vmid))
+        wanted = guest_type.complete_with_defaults(desired, plan.prior)
+        recomputed = guest_type.diff_config(wanted, plan.prior, existing=True)
+        changes = [c for c in recomputed if not c.path.startswith("lxc")] + [
+            c for c in plan.changes if c.path.startswith("lxc")
+        ]
+    selected, left_out = select.split(changes, desired, plan.prior)
+    return Preview(desired, selected, left_out, select.unmatched(changes, desired, plan.prior))

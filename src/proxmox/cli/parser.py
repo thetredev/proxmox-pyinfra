@@ -592,6 +592,19 @@ def _add_diff(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> None
         action="store_true",
         help="show a diff file that is not signed with this machine's plan key (~/.config/proxmox/plan.key)",
     )
+    if kind == KIND_CT:
+        parser.add_argument(
+            "--hcl",
+            action="append",
+            metavar="PATHS",
+            help=(
+                "preview only these parts of the diff file, as `apply --hcl` would apply them (the same paths and "
+                "PATH=VALUE assignments, comma separated or repeated): the picked changes are printed, the rest is "
+                "listed as not applied. Nothing is applied and the node is not read; not together with --live"
+            ),
+        )
+    else:
+        parser.set_defaults(hcl=None)  # a VM has no parts to pick
 
 
 def _add_ct_apply_options(parser: argparse.ArgumentParser) -> None:

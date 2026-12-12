@@ -1890,3 +1890,93 @@ def test_the_help_of_apply_names_the_assignment_form(capsys):
         parse_arguments(["ct", "apply", "--help"])
 
     assert "PATH=VALUE" in " ".join(capsys.readouterr().out.split())
+
+
+# --- ct diff --hcl: a preview of the parts a stored diff file would apply --------------------
+
+
+def test_diff_hcl_prints_the_picked_changes_and_lists_the_rest_without_reading_the_node(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    before = path.read_bytes()
+    api = pve(drifted_responses())
+    capsys.readouterr()
+
+    assert cli.main(["ct", "diff", str(path), "--hcl", "memory.dedicated"]) == 0
+
+    captured = capsys.readouterr()
+    assert "preview of --hcl memory.dedicated: nothing is applied and the node is not read" in captured.err
+    assert "Not applied (not selected by --hcl memory.dedicated): " in captured.err
+    assert "memory.swap" in captured.err
+    changes = captured.out.split("Changes:")[1].split("Checks:")[0]
+    assert "memory.dedicated" in changes and "memory.swap" not in changes
+    assert "Checks:" not in captured.out  # the checks are apply's business
+    assert api.requests == [] and path.read_bytes() == before
+
+
+def test_diff_hcl_previews_an_assigned_value(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    api = pve(drifted_responses())
+    capsys.readouterr()
+
+    assert cli.main(["ct", "diff", str(path), "--hcl", "memory.dedicated=1024"]) == 0
+
+    assert "1024" in capsys.readouterr().out
+    assert api.requests == []
+
+
+def test_diff_hcl_with_nothing_picked_says_so_and_is_not_an_error(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    pve(drifted_responses())
+    capsys.readouterr()
+
+    assert cli.main(["ct", "diff", str(path), "--hcl", "hostname=alma"]) == 0
+
+    captured = capsys.readouterr()
+    assert "Plan: no changes needed." in captured.out
+    assert "Not applied (not selected by --hcl hostname=alma): " in captured.err
+
+
+def test_diff_hcl_refuses_a_selector_that_picks_no_change(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    pve(drifted_responses())
+    capsys.readouterr()
+
+    assert cli.main(["ct", "diff", str(path), "--hcl", "tags"]) == 1
+
+    assert "--hcl tags picks no change of the diff file" in capsys.readouterr().err
+
+
+def test_diff_hcl_and_live_are_refused_together(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    api = pve(drifted_responses())
+    capsys.readouterr()
+
+    assert cli.main(["ct", "diff", str(path), "--live", "--hcl", "memory"]) == 1
+
+    assert "--hcl previews the diff file as it is" in capsys.readouterr().err
+    assert api.requests == []
+
+
+def test_vm_diff_has_no_hcl_option(capsys):
+    with pytest.raises(SystemExit):
+        parse_arguments(["vm", "diff", "web.bin", "--hcl", "memory"])
+
+    assert "unrecognized arguments: --hcl memory" in capsys.readouterr().err
+
+
+def test_the_help_of_ct_diff_names_the_preview(capsys):
+    with pytest.raises(SystemExit):
+        parse_arguments(["ct", "diff", "--help"])
+
+    assert "preview only these parts of the diff file" in " ".join(capsys.readouterr().out.split())
+
+
+def test_diff_hcl_that_picks_every_change_lists_nothing_as_not_applied(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    pve(drifted_responses())
+    capsys.readouterr()
+
+    assert cli.main(["ct", "diff", str(path), "--hcl", "memory,dns,mount_point,network,firewall"]) == 0
+
+    captured = capsys.readouterr()
+    assert "Not applied" not in captured.err and "Plan: " in captured.out

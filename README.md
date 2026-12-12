@@ -630,6 +630,10 @@ proxmox ct diff plan.bin --trust-plan   # a file that is not signed with this ma
 # Read the CT from the node (like `ct show`) and merge it with the diff file: the stored configuration
 # planned against the CT as it is now. `--online` is the same as `--live`, `-l` the short form.
 proxmox ct diff plan.bin --live
+
+# Preview the parts `ct apply --hcl` would apply (the same selectors and PATH=VALUE assignments): the
+# picked changes are printed, the rest is listed as not applied. Nothing is applied and the node is not read.
+proxmox ct diff plan.bin --hcl memory,network.net0.bridge='testbridge'
 ```
 
 With `--live`, what the diff file would change and the node already has is left out of the plan, and
@@ -639,6 +643,11 @@ error name the paths that were left out and the ones that are new. It only reads
 Without `--live`, `ct diff` checks the signature and the stored plan like `ct apply` does, but it reads
 nothing from the node and changes nothing: you see the state at the time the file was made, and
 `ct apply` checks the node again. The exit status is 1 if a check of the plan failed, as for `ct plan`.
+
+With `--hcl`, `ct diff` shows what `ct apply --hcl` would apply (the picked changes, and what they change in the
+configuration when an assignment is given) and lists the rest as not applied. The checks are left to `ct apply`,
+which runs them on the node. `--hcl` and `--live` are not used together, and a selector that picks no change is
+an error, as for `ct apply`.
 
 ## Running a command in a CT
 

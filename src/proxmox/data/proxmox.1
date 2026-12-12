@@ -221,6 +221,9 @@ the diff file; '\-' reads it from standard input
 .TP
 \fB\-\-trust\-plan\fR
 show a diff file that is not signed with this machine's plan key (~/.config/proxmox/plan.key)
+.TP
+\fB\-\-hcl\fR \fIPATHS\fR
+preview only these parts of the diff file, as `apply \-\-hcl` would apply them (the same paths and PATH=VALUE assignments, comma separated or repeated): the picked changes are printed, the rest is listed as not applied. Nothing is applied and the node is not read; not together with \-\-live
 .SS "proxmox ct apply"
 .nf
 proxmox ct apply [OPTIONS] DIFF_FILE
