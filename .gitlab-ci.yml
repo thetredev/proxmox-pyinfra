@@ -30,8 +30,6 @@ variables:
           - 'zensical.toml'
 
 .ci_artifact_version:
-  variables:
-    ARTIFACT_VERSION: ${CI_COMMIT_SHORT_SHA}
   rules:
     - if: $CI_COMMIT_TAG
       variables:
@@ -68,7 +66,7 @@ unit-tests-and-docs:
     - job: lint
       artifacts: false
   variables:
-    - !reference [.ci_artifact_version, variables]
+    ARTIFACT_VERSION: ${CI_COMMIT_SHORT_SHA}
   before_script:
     - apk add --no-cache rsvg-convert imagemagick font-liberation libwebp-tools
   script:
@@ -185,6 +183,8 @@ unit-tests-and-docs:
   needs:
     - job: unit-tests-and-docs
       artifacts: true
+  variables:
+    ARTIFACT_VERSION: ${CI_COMMIT_SHORT_SHA}
   script:
     - mkdir -p public
     - mv docs/generated public
@@ -197,12 +197,13 @@ unit-tests-and-docs:
       when: always
     - if: $CI_COMMIT_BRANCH
       when: never
+    - !reference [.ci_artifact_version, rules]
 
 # since we had to rename the test jobs....
 pages:public:
   extends: .pages
   needs:
-    - job: test:public
+    - job: unit-tests-and-docs
       artifacts: true
   rules:
     - !reference [.pages, rules]
