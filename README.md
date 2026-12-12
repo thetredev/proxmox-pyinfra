@@ -29,7 +29,7 @@ $ proxmox ct apply alma.plan               # create or update the CT
 - **Bootstrap**: shell scripts that run once for a new CT, on the node and inside the booted CT.
 - **Configure the inside** of a CT with your own [pyinfra](https://github.com/pyinfra-dev/pyinfra) deploy,
   over SSH or `pct exec`.
-- **Setup check and manual**: `proxmox check` tries the API and SSH logins; `proxmox doc` shows the man page.
+- **Setup check and manual**: `proxmox check` tries the API and SSH logins; `proxmox man` shows the manual pages.
 - **Power commands and destroy**: start, shutdown, stop, restart and destroy a CT by ID or file.
 - **Safe by default**: API token login, verified TLS, strict SSH host keys, secrets never printed.
 
@@ -304,9 +304,11 @@ proxmox check --prepare-e2e
 # ... without KVM, emulated and much slower (same as `pytest --software`).
 proxmox check --prepare-e2e --software
 
-# Show the manual page (`man` is the same command).
-proxmox doc
+# Show the manual: the command line, the container or the VM definition, or all three (`doc` is the same command).
 proxmox man
+proxmox man cli
+proxmox man ct
+proxmox man vm
 ```
 
 `proxmox check` reports one line per step and exits with 1 if one failed:
@@ -341,29 +343,35 @@ alone does nothing. If the VM does not power off, the command prints how to kill
 
 ### Manual page
 
-`proxmox doc` (or `proxmox man`) opens the manual page `proxmox(1)` with `man -l`. The page is part
-of the installation and needs no `MANPATH` setup. It lists every command and option, the
-environment variables, the files, the exit status, and the full reference of the CT definition
-(`configs/ct.hcl`).
+`proxmox man` opens the manual with `man -l`. The pages are part of the installation and need no `MANPATH`
+setup. There are three:
 
-To read it with a plain `man proxmox`, install it:
+- `proxmox man cli` (`proxmox(1)`): every command and option, the environment variables, the files and the
+  exit status;
+- `proxmox man ct` (`proxmox.ct(1)`): every option of a container definition (`configs/ct.hcl`);
+- `proxmox man vm` (`proxmox.vm(1)`): every option of a virtual machine definition (`configs/vm.hcl`).
+
+`proxmox man` without a page shows all three in one page. `doc` is the same command as `man`.
+
+To read them with a plain `man proxmox` (or `man proxmox.ct`, `man proxmox.vm`), install them:
 
 ```
 # For you: into ~/.local/share/man (or $XDG_DATA_HOME/man), if `man` searches it.
-proxmox doc install
+proxmox man install          # all three
+proxmox man ct install       # one of them: cli, ct or vm
 
 # For everyone: into /usr/local/share/man.
-sudo proxmox doc install
+sudo proxmox man install
 ```
 
-`proxmox man install` is the same. `manpath` says where `man` looks. If `man` searches no directory
+`manpath` says where `man` looks. If `man` searches no directory
 below your home directory (and making the directory does not change that), the command stops with
 an error that tells you to run it as root.
 
-The page is generated from the command line definition and `configs/*.hcl`, so it always matches
-the tool. When you change either in a checkout, regenerate it with
-`./genman.sh` in the repository root (a bash script that runs `uv run python -m proxmox.manpage` and rewrites
-`src/proxmox/data/proxmox.1`). Commit the result; a test fails if the page is stale.
+The pages are generated from the command line definition and `configs/*.hcl`, so they always match
+the tool. When you change either in a checkout, regenerate them with `./genman.sh` in the repository root
+(a bash script that runs `uv run python -m proxmox.manpage` and rewrites `src/proxmox/data/proxmox.1`,
+`proxmox.ct.1` and `proxmox.vm.1`). Commit the result; a test fails if a page is stale.
 
 ### Containers: init
 

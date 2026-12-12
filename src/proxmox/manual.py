@@ -1,9 +1,9 @@
-"""``proxmox doc install``: put the manual page where ``man`` finds it.
+"""``proxmox man ... install``: put a manual page where ``man`` finds it.
 
 The directories ``man`` searches come from ``manpath``. As a user the page goes into a directory of
 that search path below the home directory (``$XDG_DATA_HOME/man``, usually ``~/.local/share/man``,
 is made if ``man`` then searches it); if ``man`` searches none, root has to install it, into
-``/usr/local/share/man``. Nothing outside ``man1/proxmox.1`` of the chosen directory is written.
+``/usr/local/share/man``. Nothing outside ``man1/<page name>`` of the chosen directory is written.
 """
 
 import os
@@ -15,7 +15,6 @@ from pathlib import Path
 from proxmox.config import ConfigError
 
 SYSTEM_MAN_DIRECTORY = Path("/usr/local/share/man")
-PAGE_NAME = "proxmox.1"
 
 SearchPath = Callable[[], list[Path]]
 
@@ -43,7 +42,7 @@ def install_page(
     home: Path | None = None,
     is_root: bool | None = None,
 ) -> Path:
-    """Copy ``source`` to ``<man directory>/man1/proxmox.1`` and return that path.
+    """Copy ``source`` to ``<man directory>/man1/<its file name>`` (``proxmox.1``, ``proxmox.ct.1``); return the path.
 
     Raises ConfigError if the page cannot go anywhere ``man`` looks: as a user that is when ``man``
     searches no directory of the user's own; the message says to run the command as root.
@@ -52,7 +51,7 @@ def install_page(
     home = Path.home() if home is None else home
     root = os.geteuid() == 0 if is_root is None else is_root
     directory = _system_directory(search_path()) if root else _user_directory(search_path, environ, home)
-    target = directory / "man1" / PAGE_NAME
+    target = directory / "man1" / source.name
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
     target.chmod(0o644)
@@ -75,6 +74,6 @@ def _user_directory(search_path: SearchPath, environ: dict[str, str] | os._Envir
         (wanted / "man1").rmdir()
     raise ConfigError(
         f"`man` does not search {wanted}, so a per-user install would not be found: "
-        "run `proxmox doc install` as root (for example with sudo) to install the page for everyone, "
+        "run `proxmox man install` as root (for example with sudo) to install the page for everyone, "
         f"or add {wanted} to your MANPATH"
     )

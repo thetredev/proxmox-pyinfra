@@ -260,6 +260,43 @@ def _leaf(
     return parser
 
 
+def _add_man(subparsers: argparse._SubParsersAction) -> None:
+    """``man`` (alias ``doc``): the manual pages; without a page all of them, combined."""
+    man = _leaf(
+        subparsers,
+        "man",
+        "man",
+        "Show the manual pages with man: `man cli` (the command line), `man ct` and `man vm` (the definition files of "
+        "a container and of a virtual machine), or without a page all three in one. The pages are part of the "
+        "installation. `doc` is the same command.",
+        aliases=["doc"],
+    )
+    man.set_defaults(page=None)
+    pages = man.add_subparsers(dest="subcommand", metavar="PAGE")
+    for page, summary in (
+        ("cli", "The command line: options, commands, environment, files and exit status."),
+        ("ct", "The definition file of a container (ct.hcl): every option."),
+        ("vm", "The definition file of a virtual machine (vm.hcl): every option."),
+    ):
+        page_parser = _leaf(pages, page, "man", summary)
+        page_parser.set_defaults(page=page)
+        install = _leaf(
+            page_parser.add_subparsers(dest="subcommand", metavar="SUBCOMMAND"),
+            "install",
+            "man_install",
+            f"Install the {page} page where man finds it, so that `man proxmox.{page}` works (a file of its own: "
+            "proxmox.1, proxmox.ct.1 or proxmox.vm.1). Into your own man directory if man searches one (usually "
+            "~/.local/share/man), else, run as root, into /usr/local/share/man.",
+        )
+        install.set_defaults(page=page)
+    _leaf(
+        pages,
+        "install",
+        "man_install",
+        "Install all the manual pages where man finds them (see `man cli install`).",
+    ).set_defaults(page=None)
+
+
 def _add_pve(subparsers: argparse._SubParsersAction) -> None:
     pve = subparsers.add_parser("pve", help="the Proxmox VE node: its version")
     commands = pve.add_subparsers(dest="subcommand", required=True, metavar="SUBCOMMAND")
@@ -884,23 +921,7 @@ def build_parser() -> argparse.ArgumentParser:
         "QEMU quits at the end instead of shutting the guest down (snapshot=on: nothing is lost). Same as "
         "`pytest --software`; alone it does nothing",
     )
-    docs = _leaf(
-        subparsers,
-        "doc",
-        "doc",
-        "Show the manual page (proxmox(1)) with man. The page is part of the installation. "
-        "`proxmox man` does the same.",
-        aliases=["man"],
-    )
-    manual = docs.add_subparsers(dest="subcommand", metavar="SUBCOMMAND")
-    _leaf(
-        manual,
-        "install",
-        "doc_install",
-        "Install the manual page where man finds it, so that `man proxmox` works: into your own man "
-        "directory if man searches one (usually ~/.local/share/man), else, run as root, into "
-        "/usr/local/share/man.",
-    )
+    _add_man(subparsers)
     _add_pve(subparsers)
 
     ct = subparsers.add_parser(

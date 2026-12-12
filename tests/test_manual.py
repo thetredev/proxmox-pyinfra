@@ -86,25 +86,52 @@ def test_man_search_path_without_manpath(monkeypatch):
         man_search_path()
 
 
-@pytest.mark.parametrize("name", ["doc", "man"])
-def test_the_command_installs_the_page(name, monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize("name", ["man", "doc"])
+def test_the_command_installs_every_page(name, monkeypatch, capsys, tmp_path):
     seen = []
-    monkeypatch.setattr(commands, "install_page", lambda source: seen.append(source) or tmp_path / "man1" / "proxmox.1")
+    monkeypatch.setattr(commands, "install_page", lambda source: seen.append(source.name) or tmp_path / source.name)
     assert cli.main([name, "install"]) == 0
-    assert seen == [commands.MANUAL]
-    assert "Installed the manual page as" in capsys.readouterr().err
+    assert seen == ["proxmox.1", "proxmox.ct.1", "proxmox.vm.1"]
+    err = capsys.readouterr().err
+    assert "Installed the manual page as" in err and "`man proxmox.ct` shows it" in err
+
+
+@pytest.mark.parametrize(("kind", "name"), [("cli", "proxmox.1"), ("ct", "proxmox.ct.1"), ("vm", "proxmox.vm.1")])
+def test_the_command_installs_one_page(kind, name, monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(commands, "install_page", lambda source: seen.append(source.name) or tmp_path / source.name)
+    assert cli.main(["man", kind, "install"]) == 0
+    assert seen == [name]
 
 
 def test_the_command_reports_the_root_hint(monkeypatch, capsys):
     def refuse(source):
-        raise ConfigError("run `proxmox doc install` as root")
+        raise ConfigError("run `proxmox man install` as root")
 
     monkeypatch.setattr(commands, "install_page", refuse)
-    assert cli.main(["doc", "install"]) == 1
+    assert cli.main(["man", "install"]) == 1
     assert "as root" in capsys.readouterr().err
 
 
-def test_the_page_lists_the_install_command():
+def test_the_command_line_page_lists_the_install_commands():
     from proxmox.manpage import build_manpage
 
-    assert '.SS "proxmox doc install"' in build_manpage()
+    page = build_manpage()
+    assert '.SS "proxmox man install"' in page and '.SS "proxmox man cli install"' in page
+
+
+def test_a_page_is_installed_under_its_own_file_name(page, tmp_path):
+    ct_page = page.with_name("proxmox.ct.1")
+    ct_page.write_text(".TH PROXMOX.CT 1\n", encoding="utf-8")
+    wanted = tmp_path / "data" / "man"
+    (wanted / "man1").mkdir(parents=True)
+
+    target = install_page(
+        ct_page,
+        search_path=lambda: [wanted],
+        environ={"XDG_DATA_HOME": str(tmp_path / "data")},
+        home=tmp_path,
+        is_root=False,
+    )
+
+    assert target == wanted / "man1" / "proxmox.ct.1"
