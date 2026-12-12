@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <mask id="p-mask">
+      <rect x="0" y="0" width="480" height="400" fill="black"/>
+      <rect x="20" y="40" width="46" height="280" fill="white"/>
+      <rect x="20" y="40" width="150" height="110" rx="55" fill="white"/>
+      <rect x="64" y="70" width="96" height="50" rx="25" fill="black"/>
+    </mask>
+    <mask id="c-mask">
+      <rect x="0" y="0" width="480" height="400" fill="black"/>
+      <circle cx="165" cy="260" r="85" fill="white"/>
+      <circle cx="165" cy="260" r="46" fill="black"/>
+      <path d="M 165,260 L 266.42,232.83 L 200.91,161.33 Z" fill="black"/>
+    </mask>
+  </defs>
+  <g transform="translate(11.64,2.97) scale(0.1508)">
+    <rect width="480" height="400" fill="#000000" mask="url(#p-mask)"/>
+    <rect width="480" height="400" fill="#000000" mask="url(#c-mask)"/>
+  </g>
+</svg>

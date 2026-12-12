@@ -67,6 +67,7 @@ class StateChangedError(ApplyError):
     """The node changed since the plan was made, so nothing was applied."""
 
     def __init__(self, lines: list[str]) -> None:
+        """Keep the lines that describe what changed on the node, for the message."""
         self.lines = lines
         details = "\n".join(f"  {line}" for line in lines)
         super().__init__(
@@ -77,6 +78,8 @@ class StateChangedError(ApplyError):
 
 @dataclass(slots=True)
 class ApplyResult:
+    """What an applied plan did: the guest's ID, how many steps ran and what still differs."""
+
     vmid: int | None
     executed: int  # how many steps ran
     remaining: list[Change]  # what still differs afterwards (empty: the CT matches the config)

@@ -88,6 +88,7 @@ def shown(path: str, value: Any) -> str:
 
 
 def describe_change(change: Change) -> str:
+    """One line describing a change."""
     marker = _MARKERS[change.op]
     path = sanitize(change.path)
     if change.op == OP_ADD:
@@ -100,6 +101,7 @@ def describe_change(change: Change) -> str:
 
 
 def headline(plan: Plan) -> str:
+    """The first line of a rendered plan."""
     return sanitize(_headline(plan))
 
 
@@ -115,6 +117,7 @@ def _headline(plan: Plan) -> str:
 
 
 def summary(plan: Plan) -> str:
+    """The summary line of a rendered plan."""
     if not plan.ok:
         failed = sum(1 for check in plan.checks if check.status == CHECK_FAILED)
         return f"Plan: cannot be applied, {failed} check(s) failed."

@@ -45,6 +45,8 @@ DEFAULT_WAIT_TIMEOUT = 10  # seconds: for the CT to be online, and for an SSH ad
 # through SSH to its node (the `@pve_lxc` connector, see `proxmox.pyinfra_connector`), or SSH
 # if an SSH server answers in the CT and `pct exec` if not.
 class Via(StrEnum):
+    """How ``ct configure`` and ``ct exec`` reach a CT: pick the best way, SSH, or ``pct exec`` through the node."""
+
     AUTO = "auto"
     SSH = "ssh"
     PCT = "pct"

@@ -29,6 +29,8 @@ from proxmox.tasks import (
 
 
 class PowerAction(StrEnum):
+    """A power action: start, shutdown, stop or restart."""
+
     START = "start"
     SHUTDOWN = "shutdown"  # clean
     STOP = "stop"  # at once, like pulling the plug

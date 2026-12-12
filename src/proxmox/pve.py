@@ -22,46 +22,69 @@ log = logging.getLogger(__name__)
 class Resource(Protocol):
     """One API path: ``api("nodes/pve/lxc/100/config")``."""
 
-    def get(self, **params: Any) -> Any: ...
-    def post(self, **params: Any) -> Any: ...
-    def put(self, **params: Any) -> Any: ...
-    def delete(self, **params: Any) -> Any: ...
+    def get(self, **params: Any) -> Any:
+        """GET the resource."""
+        ...
+
+    def post(self, **params: Any) -> Any:
+        """POST to the resource."""
+        ...
+
+    def put(self, **params: Any) -> Any:
+        """PUT to the resource."""
+        ...
+
+    def delete(self, **params: Any) -> Any:
+        """DELETE the resource."""
+        ...
 
 
 class Api(Protocol):
     """The API client: called with a path relative to ``/api2/json``."""
 
-    def __call__(self, path: str) -> Resource: ...
+    def __call__(self, path: str) -> Resource:
+        """The resource at ``path``."""
+        ...
 
 
 class LoggedApi:
     """An API client whose calls are logged (method, path, parameters without secrets, time)."""
 
     def __init__(self, client: Any) -> None:
+        """Wrap the proxmoxer ``client``."""
         self._client = client
 
     def __call__(self, path: str) -> LoggedResource:
+        """The resource at ``path``, with its calls logged."""
         return LoggedResource(self._client(path), path)
 
     def __getattr__(self, name: str) -> Any:  # client.version, ... as proxmoxer has them
+        """Anything else is the wrapped client's."""
         return getattr(self._client, name)
 
 
 class LoggedResource:
+    """A resource whose calls are written to the debug log."""
+
     def __init__(self, resource: Any, path: str) -> None:
+        """Wrap ``resource``, which lives at ``path``."""
         self._resource = resource
         self._path = path
 
     def get(self, **params: Any) -> Any:
+        """GET, logged."""
         return self._call("GET", self._resource.get, params)
 
     def post(self, **params: Any) -> Any:
+        """POST, logged."""
         return self._call("POST", self._resource.post, params)
 
     def put(self, **params: Any) -> Any:
+        """PUT, logged."""
         return self._call("PUT", self._resource.put, params)
 
     def delete(self, **params: Any) -> Any:
+        """DELETE, logged."""
         return self._call("DELETE", self._resource.delete, params)
 
     def _call(self, method: str, call: Callable[..., Any], params: Mapping[str, Any]) -> Any:

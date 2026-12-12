@@ -24,10 +24,12 @@ def ask(question: str) -> str:
 
 
 def say(text: str) -> None:
+    """Write a line to standard error (questions and notes never go to standard output)."""
     print(text, file=sys.stderr, flush=True)
 
 
 def can_ask() -> bool:
+    """Whether a question can be asked: standard input is a terminal."""
     return sys.stdin.isatty()
 
 

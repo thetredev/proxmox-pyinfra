@@ -49,7 +49,7 @@ from proxmox.lab import (
     unclean_shutdown_message,
 )
 from proxmox.manpage import combined_page, page_files
-from proxmox.manual import install_page
+from proxmox.manual import install_pages
 from proxmox.plan import Confirm, Plan, PlanError, build_plan, find_target, preview_selection
 from proxmox.plan_model import ACTION_NONE, ACTION_UPDATE, CHECK_FAILED, Check
 from proxmox.plan_render import headline, render_checks, render_plan, summary
@@ -188,11 +188,10 @@ def run_man(args: argparse.Namespace, _reporter: Reporter) -> int:
 
 
 def run_man_install(args: argparse.Namespace, reporter: Reporter) -> int:
-    """``proxmox man install [cli|ct|vm]``: copy the manual page(s) into a directory that ``man`` searches."""
-    pages = page_files()
-    for kind in [args.page] if args.page else list(pages):
-        target = install_page(pages[kind])
-        reporter(f"Installed the manual page as {target}; `man {target.name.removesuffix('.1')}` shows it.")
+    """``proxmox man install [--path PATH]``: copy all three manual pages where ``man`` searches, or to ``PATH``."""
+    for target in install_pages(list(page_files().values()), args.path):
+        shown = "" if args.path else f"; `man {target.name.removesuffix('.1')}` shows it"
+        reporter(f"Installed the manual page as {target}{shown}.")
     return 0
 
 

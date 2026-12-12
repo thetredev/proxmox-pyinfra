@@ -39,12 +39,16 @@ class Rendered:
 
 
 class Writer:
+    """Collects the lines of a rendered HCL2 definition; knows what to leave out and how to write a value."""
+
     def __init__(self, *, keep_defaults: bool = False) -> None:
+        """Start with no lines; ``keep_defaults`` also writes the options at their default."""
         self.lines: list[str] = []
         self.skipped: list[str] = []
         self.keep_defaults = keep_defaults  # write the options that have their default value too
 
     def omit(self, option: Option, value: Any) -> bool:
+        """Whether ``option`` at ``value`` is left out (it is the default)."""
         return not self.keep_defaults and _is_default(option, value)
 
     # --- values -------------------------------------------------------------------------
@@ -66,6 +70,7 @@ class Writer:
         raise TypeError(f"cannot write {value!r} ({path}) as HCL2")  # pragma: no cover - the canonical form has no more
 
     def attribute(self, indent: str, key: str, path: str, value: Any, width: int = 0) -> None:
+        """Write ``key = value`` (a multi-line text as a heredoc where that reads back unchanged)."""
         lines = heredoc_lines(value) if isinstance(value, str) else None
         if lines is not None:
             delimiter = _delimiter(lines)
@@ -77,6 +82,7 @@ class Writer:
             self.lines.append(f"{indent}{key.ljust(width)} = {text}")
 
     def mapping(self, indent: str, key: str, path: str, value: Mapping[str, Any]) -> None:
+        """Write an attribute whose value is a map, its keys aligned."""
         rows = [(name, self.value(f"{path}.{name}", item)) for name, item in value.items()]
         rows = [(name, text) for name, text in rows if text is not None]
         if not rows:
@@ -136,6 +142,7 @@ def _key(name: str) -> str:
 
 
 def quoted_label(text: str) -> str:
+    """A block label as HCL2 text: always a quoted string."""
     return json.dumps(text, ensure_ascii=False)
 
 
@@ -157,6 +164,7 @@ def volume_body(body: Mapping[str, Any], unique: bool) -> dict[str, Any]:
 
 
 def network_body(body: Mapping[str, Any], unique: bool) -> dict[str, Any]:
+    """The body of a network block, without its MAC address if ``unique``."""
     return {key: value for key, value in body.items() if not (unique and key == "mac_address")}
 
 
@@ -191,6 +199,7 @@ def render_ct(
 
 
 def option_defaults(options: Sequence[Option]) -> dict[str, Any]:
+    """The default value of every option that has one, by option name."""
     return {option.name: copy.deepcopy(option.default) for option in options if option.default is not MISSING}
 
 
@@ -274,6 +283,7 @@ def _blocks(writer: Writer, canonical: Mapping[str, Any], unique: bool) -> None:
 
 
 def write_firewall(writer: Writer, firewall: Mapping[str, Any]) -> None:
+    """Write the ``firewall`` block (options, aliases, IP sets, rules)."""
     body = Writer(keep_defaults=writer.keep_defaults)
     body.attributes("  ", "firewall", firewall.get("options", {}), schema.FIREWALL_OPTIONS)
     for rule in firewall.get("rules", []):

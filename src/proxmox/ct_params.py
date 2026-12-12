@@ -140,10 +140,12 @@ def property_string(first: str | None, pairs: list[tuple[str, Any]]) -> str:
 
 
 def network_string(body: Mapping[str, Any]) -> str:
+    """The ``netN`` property string of a network block."""
     return property_string(None, [(api, body.get(key)) for key, api in _NETWORK_OPTIONS])
 
 
 def device_string(path: str, body: Mapping[str, Any]) -> str:
+    """The ``devN`` property string of a device passthrough block."""
     return property_string(path, [(api, body.get(key)) for key, api in _DEVICE_OPTIONS])
 
 
@@ -166,10 +168,12 @@ def features_string(features: Mapping[str, Any]) -> str:
 
 
 def startup_string(startup: Mapping[str, Any]) -> str:
+    """The ``startup`` property string."""
     return property_string(None, [(key, startup.get(key)) for key in _STARTUP_OPTIONS])
 
 
 def environment_string(environment: Mapping[str, str]) -> str:
+    """The ``environment`` option value: ``NAME=value`` entries separated by NUL."""
     return "\0".join(f"{name}={value}" for name, value in environment.items())
 
 
@@ -224,6 +228,7 @@ def removed_volumes(changes: list[Change]) -> dict[str, str]:
 
 
 def destroy_steps(node: str, vmid: int, changes: list[Change]) -> list[Step]:
+    """The steps that destroy the disks of removed mount points."""
     return [
         Step(
             METHOD_DESTROY,

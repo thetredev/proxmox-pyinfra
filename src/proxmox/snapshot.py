@@ -104,10 +104,12 @@ class Attempt:
     """One guarded change: ``failed()`` marks a change that did not raise but did not succeed (an exit status)."""
 
     def __init__(self, name: str | None) -> None:
+        """Remember the name of the snapshot taken before the change (None if none was)."""
         self.name = name  # the snapshot taken before the change (None: snapshots are off)
         self.ok = True
 
     def failed(self) -> None:
+        """Mark the guarded change as failed."""
         self.ok = False
 
 
@@ -124,6 +126,7 @@ class Snapshots:
         clock: Callable[[], float] = time.time,
         kind: str = KIND_CT,
     ) -> None:
+        """Set up the snapshot routine for one guest."""
         self.api = api
         self.kind = kind
         self.noun = GuestKind(kind).noun
@@ -177,6 +180,7 @@ class Snapshots:
         return name
 
     def delete(self, name: str) -> None:
+        """Delete the snapshot ``name`` and wait for the task."""
         run_task(
             self.api,
             "DELETE",

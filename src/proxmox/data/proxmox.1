@@ -64,42 +64,27 @@ proxmox man cli
 .fi
 .PP
 The command line: options, commands, environment, files and exit status.
-.SS "proxmox man cli install"
-.nf
-proxmox man cli install
-.fi
-.PP
-Install the cli page where man finds it, so that `man proxmox.cli` works (a file of its own: proxmox.1, proxmox.ct.1 or proxmox.vm.1). Into your own man directory if man searches one (usually ~/.local/share/man), else, run as root, into /usr/local/share/man.
 .SS "proxmox man ct"
 .nf
 proxmox man ct
 .fi
 .PP
 The definition file of a container (ct.hcl): every option.
-.SS "proxmox man ct install"
-.nf
-proxmox man ct install
-.fi
-.PP
-Install the ct page where man finds it, so that `man proxmox.ct` works (a file of its own: proxmox.1, proxmox.ct.1 or proxmox.vm.1). Into your own man directory if man searches one (usually ~/.local/share/man), else, run as root, into /usr/local/share/man.
 .SS "proxmox man vm"
 .nf
 proxmox man vm
 .fi
 .PP
 The definition file of a virtual machine (vm.hcl): every option.
-.SS "proxmox man vm install"
-.nf
-proxmox man vm install
-.fi
-.PP
-Install the vm page where man finds it, so that `man proxmox.vm` works (a file of its own: proxmox.1, proxmox.ct.1 or proxmox.vm.1). Into your own man directory if man searches one (usually ~/.local/share/man), else, run as root, into /usr/local/share/man.
 .SS "proxmox man install"
 .nf
-proxmox man install
+proxmox man install [OPTIONS]
 .fi
 .PP
-Install all the manual pages where man finds them (see `man cli install`).
+Install all three manual pages (proxmox.1, proxmox.ct.1 and proxmox.vm.1) where man finds them, so that `man proxmox`, `man proxmox.ct` and `man proxmox.vm` work: into your own man directory if man searches one (usually ~/.local/share/man), else, run as root, into /usr/local/share/man. With \-\-path they go there instead.
+.TP
+\fB\-\-path\fR \fIPATH\fR
+install into this directory (made if missing) under the names proxmox.1, proxmox.ct.1 and proxmox.vm.1; or, if PATH ends in a section like .1, under that name: ~/test/proxmox\-test.1 gives proxmox\-test.1, proxmox\-test.ct.1 and proxmox\-test.vm.1. A section other than 1 or a name other than proxmox is used as given, with a warning
 .SS "proxmox pve version"
 .nf
 proxmox pve version

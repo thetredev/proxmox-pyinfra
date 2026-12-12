@@ -37,6 +37,7 @@ class Probe:
     """Cached, read-only lookups on one node; failures surface as ``Unavailable``."""
 
     def __init__(self, reader: PveReader, node: str) -> None:
+        """Remember the reader and the node the lookups go to."""
         self._reader = reader
         self._node = node
         self._cache: dict[tuple[str, tuple[tuple[str, Any], ...]], Any] = {}
@@ -54,42 +55,53 @@ class Probe:
         return result
 
     def storages(self) -> dict[str, Mapping[str, Any]]:
+        """The storages of the node by ID."""
         return {item["storage"]: item for item in self._fetch(f"nodes/{self._node}/storage")}
 
     def volumes(self, storage: str, content: str | None = None) -> set[str]:
+        """The volume IDs on ``storage`` (of one content type, if given)."""
         params = {"content": content} if content else {}
         items = self._fetch(f"nodes/{self._node}/storage/{storage}/content", **params)
         return {item["volid"] for item in items}
 
     def bridges(self) -> set[str]:
+        """The bridges and bridge-like devices of the node."""
         items = self._fetch(f"nodes/{self._node}/network")
         return {item["iface"] for item in items if item.get("type") in _BRIDGE_TYPES}
 
     def vnets(self) -> set[str]:
+        """The SDN vnets of the cluster."""
         return {item["vnet"] for item in self._fetch("cluster/sdn/vnets")}
 
     def pools(self) -> set[str]:
+        """The resource pools of the cluster."""
         return {item["poolid"] for item in self._fetch("pools")}
 
     def groups(self) -> set[str]:
+        """The firewall security groups of the cluster."""
         return {item["group"] for item in self._fetch("cluster/firewall/groups")}
 
     def cluster_aliases(self) -> set[str]:
+        """The names of the cluster firewall aliases (lower case)."""
         return {item["name"].lower() for item in self._fetch("cluster/firewall/aliases")}
 
     def cluster_ipsets(self) -> set[str]:
+        """The names of the cluster firewall IP sets (lower case)."""
         return {item["name"].lower() for item in self._fetch("cluster/firewall/ipset")}
 
 
 def ok(subject: str, detail: str) -> Check:
+    """A passed check."""
     return Check(subject, CHECK_OK, detail)
 
 
 def failed(subject: str, detail: str) -> Check:
+    """A failed check; it blocks an apply."""
     return Check(subject, CHECK_FAILED, detail)
 
 
 def guarded(subject: str, lookup: Callable[[], list[Check]]) -> list[Check]:
+    """Run ``lookup``; if the node cannot be read, return an ``unchecked`` check instead of failing."""
     try:
         return lookup()
     except Unavailable as exc:
@@ -162,10 +174,12 @@ def _check_ostemplate(template: str, probe: Probe) -> list[Check]:
 
 
 def missing_storage(storage: str) -> str:
+    """The message for a storage that is not on the node."""
     return f"storage {storage!r} does not exist on the node (or the token cannot see it)"
 
 
 def check_pool(pool: str, probe: Probe) -> list[Check]:
+    """Check that the resource pool exists."""
     if pool in probe.pools():
         return [ok("pool", f"pool {pool!r} exists")]
     return [failed("pool", f"pool {pool!r} does not exist")]
@@ -195,6 +209,7 @@ def _check_volume(subject: str, body: Mapping[str, Any], probe: Probe) -> list[C
 
 
 def check_bridge(label: str, bridge: str, probe: Probe) -> list[Check]:
+    """Check that the bridge exists on the node (or is an SDN vnet)."""
     subject = f"network[{label}].bridge"
 
     def lookup() -> list[Check]:
@@ -237,6 +252,7 @@ def new_items(changes: list[Change], name: str, items: Mapping[str, Any], create
 
 
 def bridge_changes(changes: list[Change], networks: Mapping[str, Any], create: bool) -> list[str]:
+    """The bridges a plan adds or changes, which need checking (all of them for a new guest)."""
     if create:
         return [label for label, body in networks.items() if "bridge" in body]
     labels = []
@@ -284,6 +300,7 @@ def _reference(spec: str) -> tuple[str, str | None, str] | None:
 def check_firewall_references(
     desired: Mapping[str, Any], current: Mapping[str, Any], probe: Probe, noun: str = "CT"
 ) -> list[Check]:
+    """Check that the aliases, IP sets and groups the firewall rules name exist."""
     wanted = desired.get("firewall", {})
     have = current.get("firewall", {})
     local = {

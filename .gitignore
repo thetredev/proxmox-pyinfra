@@ -14,3 +14,8 @@ dist/
 # Don't touch my personal stuff
 /testing
 /OUTLINE.md
+
+# Generated website (docs/generated keeps only its placeholder)
+/docs/generated/*
+!/docs/generated/.gitkeep
+/docs/src/stylesheets/version.css

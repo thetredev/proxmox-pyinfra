@@ -61,6 +61,8 @@ class SelectionError(ConfigError):
 
 @dataclass(frozen=True, slots=True)
 class Token:
+    """A piece of a ``--hcl`` selector: its text, and whether it was written in brackets (a label)."""
+
     text: str
     literal: bool  # written in brackets: a label, never a name or a keyword
 
@@ -134,6 +136,8 @@ def _tokens(selector: str) -> tuple[Token, ...]:
 
 @dataclass(frozen=True, slots=True)
 class Selector:
+    """One selector of ``--hcl``: a path to an option, an item or a block."""
+
     text: str
     tokens: tuple[Token, ...]
 
@@ -177,6 +181,7 @@ class Selection:
         return cls(tuple(selectors), tuple(assignments))
 
     def __str__(self) -> str:
+        """The selection as it was given (selectors and assignments joined by commas)."""
         return ",".join([*(selector.text for selector in self.selectors), *(item.text for item in self.assignments)])
 
     def apply_assignments(self, config: Mapping[str, Any], *, vmid: int | None = None) -> dict[str, Any]:

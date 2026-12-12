@@ -99,6 +99,7 @@ def canonicalize(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def canonical_disk(body: Mapping[str, Any]) -> dict[str, Any]:
+    """The canonical form of a VM disk block."""
     out = dict(body)
     if "size" in out:
         out["size"] = format_size(parse_size(out["size"]))

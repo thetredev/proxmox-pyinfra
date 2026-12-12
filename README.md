@@ -357,21 +357,54 @@ To read them with a plain `man proxmox` (or `man proxmox.ct`, `man proxmox.vm`),
 
 ```
 # For you: into ~/.local/share/man (or $XDG_DATA_HOME/man), if `man` searches it.
-proxmox man install          # all three
-proxmox man ct install       # one of them: cli, ct or vm
+proxmox man install          # always all three: proxmox.1, proxmox.ct.1 and proxmox.vm.1
 
 # For everyone: into /usr/local/share/man.
 sudo proxmox man install
 ```
+
+`proxmox man install --path PATH` installs the three pages there instead. A directory gets them under
+their own names (it is made if missing); a path that ends in a section, like `~/test/proxmox-test.1`, gives
+the first page that name and the others follow it (`proxmox-test.ct.1`, `proxmox-test.vm.1`). A section other
+than `1` or a name other than `proxmox` is used as you gave it, with a warning.
 
 `manpath` says where `man` looks. If `man` searches no directory
 below your home directory (and making the directory does not change that), the command stops with
 an error that tells you to run it as root.
 
 The pages are generated from the command line definition and `configs/*.hcl`, so they always match
-the tool. When you change either in a checkout, regenerate them with `./genman.sh` in the repository root
+the tool. When you change either in a checkout, regenerate them with `gen/genman.sh` in the repository root
 (a bash script that runs `uv run python -m proxmox.manpage` and rewrites `src/proxmox/data/proxmox.1`,
 `proxmox.ct.1` and `proxmox.vm.1`). Commit the result; a test fails if a page is stale.
+
+### Documentation website
+
+The website (a static site made with [zensical](https://zensical.org)) is built from `docs/src`, which is
+generated from `docs/reference` (one page per module of `src/proxmox`), this README and the manual page.
+Generate the site (`gen/gendocs.sh` also regenerates the sources; a build is always a clean build):
+
+```
+$ uv run --group docs zensical build --clean
+```
+
+The site has a `Docs` tab (home, manual, API reference), a `Definitions` tab (a page for each of
+`configs/ct.hcl` and `configs/vm.hcl` and for the examples `tests/*/*.hcl`: the file as it is in a code block,
+with a link to download it) and a `Code Coverage` tab with the HTML report of the last `uv run pytest` (copied by
+`gen/gendocs.sh`; without a report the tab is empty and the build warns).
+The header links to the repository and shows the version of the checkout (`git describe --tags`; `gen/gendocs.sh`
+fetches the tags first).
+
+and serve it:
+
+```
+$ uv run --group docs zensical serve
+```
+
+After a change of the code, the command line or `configs/*.hcl`, run `gen/genall.sh` in the repository root:
+it runs `gen/genman.sh` (the pages), `gen/genman-install.sh` (copies them to `docs/man/man1` with
+`proxmox man install --path docs/man/man1`), `gen/genman-readme.sh` (`docs/man/man1/README.md`, the command
+line page as markdown) and `gen/gendocs.sh` (`docs/reference`, then `docs/src`). Commit the result; tests fail
+if something is stale.
 
 ### Containers: init
 
@@ -1063,7 +1096,7 @@ API and SSH clients. The `@pve_lxc` connector (`proxmox.pyinfra_connector`, regi
 
 ## Wiki and Code Architecture
 
-See DeepWiki: https://deepwiki.com/thetredev/proxmox-pyinfra
+See DeepWiki: https://deepwiki.com/thetredev/proxmox-cli
 
 ## About
 

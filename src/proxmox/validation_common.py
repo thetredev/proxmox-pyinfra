@@ -34,6 +34,7 @@ _TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_+.-]*")
 
 
 def check_keys(where: str, mapping: Mapping[str, Any], allowed: tuple[str, ...]) -> None:
+    """Reject keys of ``mapping`` that are not in ``allowed``."""
     unknown = sorted(set(mapping) - set(allowed))
     if unknown:
         raise ConfigError(f"{where}: unknown option(s): {', '.join(unknown)} (allowed: {', '.join(allowed)})")
@@ -82,38 +83,45 @@ def labeled_blocks(data: Mapping[str, Any], name: str) -> dict[str, dict[str, An
 
 
 def is_int(value: Any) -> bool:
+    """Whether ``value`` is an int (a bool is not)."""
     return isinstance(value, int) and not isinstance(value, bool)
 
 
 def check_bool(where: str, key: str, value: Any) -> None:
+    """Require a bool."""
     if not isinstance(value, bool):
         raise ConfigError(f"{where}: {key} must be true or false, got {value!r}")
 
 
 def check_flags(where: str, block: Mapping[str, Any], keys: tuple[str, ...]) -> None:
+    """Require every flag among ``keys`` that is present to be a bool."""
     for key in keys:
         if key in block:
             check_bool(where, key, block[key])
 
 
 def check_int(where: str, key: str, value: Any, *, minimum: int, maximum: int | None = None) -> None:
+    """Require an int in the range."""
     if not is_int(value) or value < minimum or (maximum is not None and value > maximum):
         bounds = f"at least {minimum}" if maximum is None else f"between {minimum} and {maximum}"
         raise ConfigError(f"{where}: {key} must be an integer {bounds}, got {value!r}")
 
 
 def check_number(where: str, key: str, value: Any, *, minimum: float, maximum: float) -> None:
+    """Require a number in the range."""
     if isinstance(value, bool) or not isinstance(value, int | float) or not minimum <= value <= maximum:
         raise ConfigError(f"{where}: {key} must be a number between {minimum:g} and {maximum:g}, got {value!r}")
 
 
 def check_str(where: str, key: str, value: Any) -> str:
+    """Require a string and return it."""
     if not isinstance(value, str):
         raise ConfigError(f"{where}: {key} must be a string, got {value!r}")
     return value
 
 
 def check_pattern(where: str, key: str, value: Any, pattern: re.Pattern[str], hint: str) -> str:
+    """Require a string that matches ``pattern`` and return it."""
     text = check_str(where, key, value)
     if not pattern.fullmatch(text):
         raise ConfigError(f"{where}: {key} must be {hint}, got {text!r}")
@@ -121,12 +129,14 @@ def check_pattern(where: str, key: str, value: Any, pattern: re.Pattern[str], hi
 
 
 def check_choice(where: str, key: str, value: Any, choices: Any) -> None:
+    """Require one of ``choices``."""
     if not isinstance(value, str) or value not in choices:
         allowed = ", ".join(sorted(choices))
         raise ConfigError(f"{where}: {key} must be one of {allowed}, got {value!r}")
 
 
 def check_str_list(where: str, key: str, value: Any, *, unique: bool = True) -> list[str]:
+    """Require a list of strings (unique unless ``unique`` is False) and return it."""
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ConfigError(f"{where}: {key} must be a list of strings, got {value!r}")
     if unique and len(set(value)) != len(value):
@@ -135,12 +145,14 @@ def check_str_list(where: str, key: str, value: Any, *, unique: bool = True) -> 
 
 
 def check_comment(where: str, value: Any) -> None:
+    """Require a valid comment (no line breaks)."""
     comment = check_str(where, "comment", value)
     if "\n" in comment or "\r" in comment:
         raise ConfigError(f"{where}: comment must not contain a line break, got {comment!r}")
 
 
 def require(where: str, block: Mapping[str, Any], *keys: str) -> None:
+    """Require the keys in ``block``."""
     for key in keys:
         if key not in block:
             raise ConfigError(f"{where}: {key} is required")
@@ -168,10 +180,12 @@ def validate_hostname(value: Any, key: str = "hostname") -> None:
 
 
 def check_volume_id(where: str, key: str, value: Any) -> str:
+    """Require a volume ID like ``local:vztmpl/x``."""
     return check_pattern(where, key, value, VOLUME_ID, "a volume ID like local:snippets/hook.pl")
 
 
 def check_interface_name(where: str, key: str, value: Any, description: str) -> str:
+    """Require a valid interface name; ``description`` says what it names in the error."""
     name = check_str(where, key, value)
     if not _INTERFACE_NAME.fullmatch(name) or name in (".", ".."):
         raise ConfigError(f"{where}: {key} must be {description} (1-15 letters, digits, '_', '.' or '-'), got {name!r}")
@@ -179,6 +193,7 @@ def check_interface_name(where: str, key: str, value: Any, description: str) -> 
 
 
 def check_mac_address(where: str, value: Any) -> str:
+    """Require a valid MAC address and return it."""
     mac = check_str(where, "mac_address", value)
     if not _MAC_ADDRESS.fullmatch(mac):
         raise ConfigError(f"{where}: mac_address must look like BC:24:11:BB:F1:46, got {mac!r}")
@@ -230,6 +245,7 @@ def _check_ip_config(where: str, key: str, value: Any, *, version: int, keywords
 
 
 def check_network_limits(where: str, block: Mapping[str, Any]) -> None:
+    """Validate ``mtu``, ``vlan`` and ``rate`` of a network block."""
     if "mtu" in block:
         check_int(where, "mtu", block["mtu"], minimum=_MIN_MTU, maximum=_MAX_MTU)
     if "vlan_tag" in block:
@@ -247,6 +263,7 @@ def check_network_limits(where: str, block: Mapping[str, Any]) -> None:
 
 
 def check_description(where: str, value: Any) -> str:
+    """Require a valid description and return it."""
     description = check_str(where, "description", value)
     if len(description) > MAX_DESCRIPTION_LENGTH:
         raise ConfigError(
@@ -256,6 +273,7 @@ def check_description(where: str, value: Any) -> str:
 
 
 def check_tags(where: str, value: Any) -> list[str]:
+    """Require valid tags and return them."""
     tags = check_str_list(where, "tags", value)
     for tag in tags:
         check_pattern(where, "tags entry", tag, _TAG, "letters, digits, '_', '+', '.' or '-'")
@@ -263,6 +281,7 @@ def check_tags(where: str, value: Any) -> list[str]:
 
 
 def check_storage_id(where: str, value: Any) -> str:
+    """Require a valid storage ID and return it."""
     storage = check_str(where, "storage", value)
     if not STORAGE_ID.fullmatch(storage):
         raise ConfigError(f"{where}: storage must be a storage ID like local-lvm, got {storage!r}")

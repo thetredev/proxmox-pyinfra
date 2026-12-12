@@ -6,7 +6,7 @@ import pytest
 from proxmox import cli, manual
 from proxmox.cli import commands
 from proxmox.config import ConfigError
-from proxmox.manual import install_page, man_search_path, user_man_directory
+from proxmox.manual import explicit_targets, install_page, install_pages, man_search_path, user_man_directory
 
 
 @pytest.fixture
@@ -89,26 +89,36 @@ def test_man_search_path_without_manpath(monkeypatch):
 @pytest.mark.parametrize("name", ["man", "doc"])
 def test_the_command_installs_every_page(name, monkeypatch, capsys, tmp_path):
     seen = []
-    monkeypatch.setattr(commands, "install_page", lambda source: seen.append(source.name) or tmp_path / source.name)
+    monkeypatch.setattr(
+        commands,
+        "install_pages",
+        lambda sources, path: seen.append((path, [s.name for s in sources])) or [tmp_path / "proxmox.ct.1"],
+    )
     assert cli.main([name, "install"]) == 0
-    assert seen == ["proxmox.1", "proxmox.ct.1", "proxmox.vm.1"]
+    assert seen == [(None, ["proxmox.1", "proxmox.ct.1", "proxmox.vm.1"])]
     err = capsys.readouterr().err
     assert "Installed the manual page as" in err and "`man proxmox.ct` shows it" in err
 
 
-@pytest.mark.parametrize(("kind", "name"), [("cli", "proxmox.1"), ("ct", "proxmox.ct.1"), ("vm", "proxmox.vm.1")])
-def test_the_command_installs_one_page(kind, name, monkeypatch, tmp_path):
+@pytest.mark.parametrize("arguments", [["man", "ct", "install"], ["man", "cli", "install"]])
+def test_there_is_no_install_for_a_single_page(arguments):
+    with pytest.raises(SystemExit):
+        cli.main(arguments)
+
+
+def test_the_command_installs_to_a_path(monkeypatch, capsys, tmp_path):
     seen = []
-    monkeypatch.setattr(commands, "install_page", lambda source: seen.append(source.name) or tmp_path / source.name)
-    assert cli.main(["man", kind, "install"]) == 0
-    assert seen == [name]
+    monkeypatch.setattr(commands, "install_pages", lambda sources, path: seen.append(path) or [tmp_path / "proxmox.1"])
+    assert cli.main(["man", "install", "--path", "somewhere"]) == 0
+    assert seen == [Path("somewhere")]
+    assert "shows it" not in capsys.readouterr().err
 
 
 def test_the_command_reports_the_root_hint(monkeypatch, capsys):
-    def refuse(source):
+    def refuse(sources, path):
         raise ConfigError("run `proxmox man install` as root")
 
-    monkeypatch.setattr(commands, "install_page", refuse)
+    monkeypatch.setattr(commands, "install_pages", refuse)
     assert cli.main(["man", "install"]) == 1
     assert "as root" in capsys.readouterr().err
 
@@ -117,7 +127,7 @@ def test_the_command_line_page_lists_the_install_commands():
     from proxmox.manpage import build_manpage
 
     page = build_manpage()
-    assert '.SS "proxmox man install"' in page and '.SS "proxmox man cli install"' in page
+    assert '.SS "proxmox man install"' in page
 
 
 def test_a_page_is_installed_under_its_own_file_name(page, tmp_path):
@@ -135,3 +145,58 @@ def test_a_page_is_installed_under_its_own_file_name(page, tmp_path):
     )
 
     assert target == wanted / "man1" / "proxmox.ct.1"
+
+
+@pytest.fixture
+def pages(tmp_path: Path) -> list[Path]:
+    source = tmp_path / "source"
+    source.mkdir()
+    paths = [source / name for name in ("proxmox.1", "proxmox.ct.1", "proxmox.vm.1")]
+    for path in paths:
+        path.write_text(path.name, encoding="utf-8")
+    return paths
+
+
+def test_a_directory_gets_the_pages_under_their_names(pages, tmp_path, caplog):
+    target = tmp_path / "new" / "man1"
+    assert explicit_targets(target, pages) == [target / page.name for page in pages]
+    installed = install_pages(pages, target)
+    assert [path.read_text(encoding="utf-8") for path in installed] == [page.name for page in pages]
+    assert installed[0].stat().st_mode & 0o777 == 0o644
+    assert not caplog.records
+
+
+def test_a_page_name_names_the_first_page_and_the_others_follow(pages, tmp_path, caplog):
+    installed = install_pages(pages, tmp_path / "out" / "proxmox.1")
+    assert [path.name for path in installed] == ["proxmox.1", "proxmox.ct.1", "proxmox.vm.1"]
+    assert not caplog.records
+
+
+def test_another_section_is_used_with_a_warning(pages, tmp_path, caplog):
+    installed = install_pages(pages, tmp_path / "test" / "proxmox.3")
+    assert [path.name for path in installed] == ["proxmox.3", "proxmox.ct.3", "proxmox.vm.3"]
+    assert [record.levelname for record in caplog.records] == ["WARNING"]
+    assert "section '3'" in caplog.text
+
+
+def test_another_name_is_used_with_a_warning(pages, tmp_path, caplog):
+    installed = install_pages(pages, tmp_path / "test" / "proxmox-test.1")
+    assert [path.name for path in installed] == ["proxmox-test.1", "proxmox-test.ct.1", "proxmox-test.vm.1"]
+    assert "page name 'proxmox-test'" in caplog.text and "section" not in caplog.text
+
+
+def test_another_name_and_section_warn_twice(pages, tmp_path, caplog):
+    install_pages(pages, tmp_path / "x.2")
+    assert len(caplog.records) == 2
+
+
+def test_an_existing_directory_that_looks_like_a_page_is_a_directory(pages, tmp_path):
+    directory = tmp_path / "proxmox.1"
+    directory.mkdir()
+    assert explicit_targets(directory, pages)[0] == directory / "proxmox.1"
+
+
+def test_install_pages_without_a_path_uses_the_search_path(pages, tmp_path):
+    wanted = tmp_path / "home" / ".local/share/man"
+    installed = install_pages(pages, search_path=lambda: [wanted], environ={}, home=tmp_path / "home", is_root=False)
+    assert [path.parent for path in installed] == [wanted / "man1"] * 3

@@ -36,6 +36,8 @@ STDIO = Path("-")  # as an --output or diff file value: standard output / standa
 
 @dataclass(frozen=True, slots=True)
 class GlobalOptions:
+    """The global options taken out of the command line: verbosity, log file, force and yes."""
+
     verbosity: int = NORMAL
     log_file: Path | None = None
     force: bool = False  # ask nothing: confirmations that need an answer are taken as given
@@ -43,6 +45,7 @@ class GlobalOptions:
 
     @property
     def debug(self) -> bool:
+        """Whether debug output (and a traceback of an internal error) was asked for."""
         return self.verbosity >= DEBUG
 
 
@@ -280,21 +283,26 @@ def _add_man(subparsers: argparse._SubParsersAction) -> None:
     ):
         page_parser = _leaf(pages, page, "man", summary)
         page_parser.set_defaults(page=page)
-        install = _leaf(
-            page_parser.add_subparsers(dest="subcommand", metavar="SUBCOMMAND"),
-            "install",
-            "man_install",
-            f"Install the {page} page where man finds it, so that `man proxmox.{page}` works (a file of its own: "
-            "proxmox.1, proxmox.ct.1 or proxmox.vm.1). Into your own man directory if man searches one (usually "
-            "~/.local/share/man), else, run as root, into /usr/local/share/man.",
-        )
-        install.set_defaults(page=page)
-    _leaf(
+    install = _leaf(
         pages,
         "install",
         "man_install",
-        "Install all the manual pages where man finds them (see `man cli install`).",
-    ).set_defaults(page=None)
+        "Install all three manual pages (proxmox.1, proxmox.ct.1 and proxmox.vm.1) where man finds them, so that "
+        "`man proxmox`, `man proxmox.ct` and `man proxmox.vm` work: into your own man directory if man searches "
+        "one (usually ~/.local/share/man), else, run as root, into /usr/local/share/man. With --path they go "
+        "there instead.",
+    )
+    install.set_defaults(page=None)
+    install.add_argument(
+        "--path",
+        metavar="PATH",
+        type=Path,
+        default=None,
+        help="install into this directory (made if missing) under the names proxmox.1, proxmox.ct.1 and "
+        "proxmox.vm.1; or, if PATH ends in a section like .1, under that name: ~/test/proxmox-test.1 gives "
+        "proxmox-test.1, proxmox-test.ct.1 and proxmox-test.vm.1. A section other than 1 or a name other than "
+        "proxmox is used as given, with a warning",
+    )
 
 
 def _add_pve(subparsers: argparse._SubParsersAction) -> None:
@@ -882,6 +890,7 @@ def _add_destroy(commands: argparse._SubParsersAction, kind: str = KIND_CT) -> N
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the whole command tree, with the options of every command added once, to every parser."""
     parser = _Parser(
         prog="proxmox",
         description=(

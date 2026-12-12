@@ -64,6 +64,7 @@ def gib(size: str) -> str:
 
 
 def canonical_ip(value: str) -> str:
+    """``value`` as a canonical IP address or CIDR (the empty string if it is not one)."""
     try:
         return str(ipaddress.ip_address(value))
     except ValueError:
@@ -80,6 +81,7 @@ def api_bool(value: Any) -> bool:
 
 
 def split_list(text: str) -> list[str]:
+    """Split a list at ``;``, ``,`` and white space; empty items are dropped."""
     return [item for item in re.split(r"[;,\s]+", text) if item]
 
 
@@ -101,6 +103,7 @@ def parse_property_string(text: str, default_key: str | None = None) -> dict[str
 
 
 def number(text: Any) -> int | float:
+    """``text`` as an int if it is whole, else a float."""
     value = float(text)
     return int(value) if value == int(value) else value
 
@@ -136,10 +139,12 @@ def read_options(props: Mapping[str, Any], options: Iterable[Option], *, skip: I
 
 
 def same(desired: Any, current: Any) -> bool:
+    """Whether the desired and the current value are the same (a bool is never equal to an int)."""
     return isinstance(desired, bool) == isinstance(current, bool) and desired == current
 
 
 def compare(changes: list[Change], path: str, desired: Any, current: Any, note: str = "") -> None:
+    """Add a change for ``path`` if the desired value differs; None means: remove it."""
     if desired is None:  # explicitly unset
         if current is not MISSING and current is not None:
             changes.append(Change(path, OP_REMOVE, current, None))
@@ -156,6 +161,7 @@ def compare_mapping(
     current: Mapping[str, Any],
     defaults: Mapping[str, Any],
 ) -> None:
+    """Compare two maps key by key and add the changes."""
     for key, value in desired.items():
         path = f"{prefix}.{key}"
         note = ""
@@ -171,6 +177,7 @@ def compare_collection(
     current: Mapping[str, Mapping[str, Any]],
     defaults: Mapping[str, Any],
 ) -> None:
+    """Compare two collections of labelled items and add the changes."""
     for label, item in desired.items():
         if label not in current:
             changes.append(Change(f"{name}[{label}]", OP_ADD, None, dict(item)))

@@ -135,6 +135,7 @@ def network_string(body: Mapping[str, Any]) -> str:
 
 
 def agent_string(agent: Mapping[str, Any]) -> str:
+    """The ``agent`` property string."""
     return property_string(None, [(api, agent.get(key)) for key, api in _AGENT_OPTIONS])
 
 
@@ -145,14 +146,17 @@ def _special_disk_string(body: Mapping[str, Any], options: tuple[tuple[str, str]
 
 
 def efi_disk_string(body: Mapping[str, Any]) -> str:
+    """The ``efidisk0`` property string."""
     return _special_disk_string(body, _EFI_OPTIONS)
 
 
 def tpm_string(body: Mapping[str, Any]) -> str:
+    """The ``tpmstate0`` property string."""
     return _special_disk_string(body, _TPM_OPTIONS)
 
 
 def boot_order_string(devices: list[str]) -> str:
+    """The ``boot`` property string for an explicit boot order."""
     return "order=" + ";".join(devices)
 
 

@@ -56,6 +56,7 @@ class GuestType:
 
     @property
     def noun(self) -> str:
+        """What the kind calls a guest in messages: ``CT`` or ``VM``."""
         return self.kind.noun
 
     @property

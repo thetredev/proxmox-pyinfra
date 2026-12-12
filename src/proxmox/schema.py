@@ -23,6 +23,8 @@ NEVER: Any = object()  # never reset: cannot change after creation, or says whic
 
 
 class Kind(StrEnum):
+    """The kind of value of an option: text, number, bool, list, map, block and so on."""
+
     TEXT = "text"
     BOOL = "bool"
     INT = "int"
@@ -36,6 +38,8 @@ class Kind(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class Option:
+    """One option of a definition: its names, kind, default, reset value and flags."""
+
     name: str  # in the configuration (HCL) and in canonical form
     kind: Kind
     api: str | None = None  # the name in the API's config (None: not an API option of its own)
@@ -47,14 +51,17 @@ class Option:
 
     @property
     def resettable(self) -> bool:
+        """Whether the option goes back to a value when the file leaves it out."""
         return self.reset is not NEVER
 
     @property
     def reset_value(self) -> Any:
+        """The value the option is reset to."""
         return self.default if self.reset is SAME else self.reset
 
 
 def flag(name: str, default: Any = False, *, api: str | None = None) -> Option:
+    """A bool option."""
     return Option(name, Kind.BOOL, api or name, default)
 
 
@@ -64,14 +71,17 @@ def removed(name: str, kind: Kind, api: str | None = None) -> Option:
 
 
 def create(name: str, kind: Kind, api: str | None) -> Option:
+    """A create-only option (set when the guest is created, never changed)."""
     return Option(name, kind, api, reset=NEVER, create_only=True)
 
 
 def items(name: str, *, reboot: bool = False) -> Option:
+    """An option that holds labelled items."""
     return Option(name, Kind.ITEMS, reset=NEVER, reboot=reboot)
 
 
 def block(name: str, *, api: str | None = None, reboot: bool = False) -> Option:
+    """An option that is a block."""
     return Option(name, Kind.BLOCK, api, reset=NEVER, reboot=reboot)
 
 
@@ -81,10 +91,12 @@ def kept(name: str, kind: Kind, api: str | None = None) -> Option:
 
 
 def names(options: Iterable[Option]) -> tuple[str, ...]:
+    """The names of ``options``."""
     return tuple(option.name for option in options)
 
 
 def by_name(options: Iterable[Option]) -> dict[str, Option]:
+    """``options`` by name."""
     return {option.name: option for option in options}
 
 

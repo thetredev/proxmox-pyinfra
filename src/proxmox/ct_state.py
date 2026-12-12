@@ -80,6 +80,7 @@ class Guest:
 
     @property
     def is_ct(self) -> bool:
+        """Whether this is a container."""
         return self.kind == KIND_CT
 
     @property
@@ -116,13 +117,16 @@ class PveReader:
     """
 
     def __init__(self, api: Api, shell: Shell | None = None) -> None:
+        """Read through ``api``; ``shell`` is only needed for the raw options of a CT."""
         self._api = api
         self.shell = shell
 
     def get(self, path: str, **params: Any) -> Any:
+        """GET ``path`` of the API."""
         return self._api(path).get(**params)
 
     def nodes(self) -> list[str]:
+        """The names of the nodes of the cluster."""
         return [item["node"] for item in self.get("nodes") or []]
 
     def guests(self) -> list[Guest]:

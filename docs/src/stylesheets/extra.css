@@ -1,0 +1,9 @@
+/* Use most of the window width: the theme's grid stops at 61rem, which cuts long lines of code. */
+.md-grid {
+  max-width: 80%;
+}
+/* The repository link in the header: the facts the theme fetches (version, stars, forks) are hidden; the version of
+   the checkout is added by version.css, which `proxmox.docgen site` generates. */
+.md-source__facts {
+  display: none;
+}

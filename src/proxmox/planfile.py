@@ -103,6 +103,7 @@ def _signature(key: bytes, payload: bytes | memoryview) -> bytes:
 
 
 def dumps(plan: Plan, key: bytes) -> bytes:
+    """Serialise and sign ``plan`` with ``key``."""
     payload = msgpack.packb(plan.to_payload(), use_bin_type=True)
     header = _HEADER.pack(plan.version, hashlib.sha256(payload).digest(), _signature(key, payload))
     return MAGIC + header + payload
@@ -204,6 +205,7 @@ def write_plan(plan: Plan, path: Path, key: bytes) -> None:
 
 
 def read_plan(path: Path, key: bytes | None, *, trust: bool = False, kind: str = KIND_CT) -> Plan:
+    """Read a diff file, check its signature (unless ``trust``) and that it is a plan of ``kind``."""
     try:
         with path.open("rb") as handle:
             return read_plan_stream(handle, key, trust=trust, kind=kind)

@@ -37,6 +37,10 @@ dev = [
     "ruff>=0.17.6",
     "ty==1.2.0",  # young: pinned, a new version can add diagnostics
 ]
+docs = [
+    "mkdocstrings[python]>=0.26.1",
+    "zensical>=0.0.34",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -64,7 +68,7 @@ src = ["src", "tests"]
 # defaults: double quotes, spaces, magic trailing comma
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PL", "S", "T20"]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PL", "S", "T20", "D100", "D101", "D102", "D103", "D104", "D105", "D106", "D107"]
 ignore = [
     "PLR0911",  # too many return statements: early returns are the house style
     "PLR0912",  # too many branches
@@ -78,7 +82,9 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "src/proxmox/cli/**" = ["T20"]  # the CLI is where results and errors are printed
+"src/proxmox/pve_firewall_data.py" = ["D1"]
 "tests/**" = [
+    "D1",  # tests need no docstrings
     "S101",  # assert is how pytest checks
     "S105",  # fake passwords and tokens
     "S106",

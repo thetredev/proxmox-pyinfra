@@ -54,6 +54,7 @@ class PublicKeySession(SshParamikoSession):
         *,
         accept_unknown_host_keys: bool = False,
     ):
+        """Create the session; the connection is made by ``connect``."""
         self.public_key_file = public_key
         self.accept_unknown_host_keys = accept_unknown_host_keys
         super().__init__(host, user, port=port, timeout=timeout)  # connects
@@ -240,6 +241,7 @@ def _check_signature(key: paramiko.AgentKey, public_key_file: Path) -> None:
 
 
 def connect_with_public_key(config: SshConfig, *, accept_unknown_host_keys: bool = False) -> PublicKeySession:
+    """Log in with the agent key matching the configured public key."""
     return PublicKeySession(
         config.host,
         config.user,

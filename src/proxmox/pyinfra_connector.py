@@ -58,11 +58,13 @@ class PveLxcConnector(BaseConnector):
     handles_execution = True
 
     def __init__(self, state: State, host: Host) -> None:
+        """Create the connector for ``host`` (an SSH connection to the node underneath)."""
         super().__init__(state, host)
         self.ssh = SSHConnector(state, host)
 
     @staticmethod
     def make_names_data(name: str | None) -> Iterator[tuple[str, dict, list[str]]]:
+        """Turn ``@pve_lxc/<node>/<vmid>`` into a host name and its data."""
         node, vmid = parse_name(name)
         yield (
             f"@{NAME}/{node}/{vmid}",
@@ -72,9 +74,11 @@ class PveLxcConnector(BaseConnector):
 
     @property
     def vmid(self) -> str:
+        """The ID of the CT as text."""
         return str(int(self.host.data.get("pve_vmid")))
 
     def connect(self) -> None:
+        """Connect to the node over SSH."""
         self.ssh.connect()
         status, output = self.ssh.run_shell_command(StringCommand("pct", "status", self.vmid))
         if not status:
@@ -86,6 +90,7 @@ class PveLxcConnector(BaseConnector):
             raise ConnectError(f"CT {self.vmid} is not running: {output.stdout.strip()}")
 
     def disconnect(self) -> None:
+        """Disconnect from the node."""
         self.ssh.disconnect()
 
     def run_shell_command(
@@ -95,6 +100,7 @@ class PveLxcConnector(BaseConnector):
         print_input: bool = False,
         **arguments: Any,
     ) -> tuple[bool, CommandOutput]:
+        """Run ``command`` in the CT with ``pct exec``, over the node's SSH connection."""
         control_arguments = extract_control_arguments(cast("ConnectorArguments", arguments))  # for the node's SSH
         # Always wrap in a shell: the result is `<shell> -c '<command>'`, a single quoted word for
         # the node's shell, so pipes, redirects and `&&` run in the CT, never on the node.

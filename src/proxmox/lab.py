@@ -59,6 +59,8 @@ class LabError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class LabConfig:
+    """Settings of the lab VM: image, ports, credentials, and whether it runs without KVM."""
+
     image: Path = DEFAULT_IMAGE
     api_port: int = 8006
     ssh_port: int = 2206
@@ -76,6 +78,7 @@ class LabConfig:
         software: bool = False,
         cpu_count: Callable[[], int | None] = os.cpu_count,
     ) -> LabConfig:
+        """Read the settings from ``environ`` (``PROXMOX_E2E_*``)."""
         if software:
             return cls(
                 image=Path(environ.get(ENV_IMAGE) or DEFAULT_IMAGE),
@@ -228,6 +231,7 @@ class LabVm:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        """Prepare a lab VM; nothing is started until ``start``."""
         self.config = config
         self.popen = popen
         self.api_probe = api_probe
@@ -241,15 +245,18 @@ class LabVm:
 
     @property
     def pid(self) -> int | None:
+        """The process ID of QEMU, or None if it is not running."""
         return None if self.process is None else self.process.pid
 
     @property
     def socket_path(self) -> Path:
+        """The path of QEMU's monitor socket."""
         if self.workdir is None:
             raise LabError("the lab VM was not started")
         return self.workdir / "monitor.sock"
 
     def start(self) -> None:
+        """Start QEMU with the lab image (read-only, ``snapshot=on``)."""
         self.workdir = Path(tempfile.mkdtemp(prefix="pve-lab-"))
         self.process = self.popen(
             qemu_command(self.config, self.socket_path),
@@ -260,6 +267,7 @@ class LabVm:
         )
 
     def alive(self) -> bool:
+        """Whether QEMU is still running."""
         return self.process is not None and self.process.poll() is None
 
     def wait_until_ready(self) -> str:
@@ -314,6 +322,7 @@ class LabVm:
 
 
 def unclean_shutdown_message(pid: int | None) -> str:
+    """The message printed when the guest does not power off: how to kill QEMU."""
     return (
         "Couldn't cleanly shutdown the Proxmox end-to-end testing VM.\n"
         f"Kill it yourself with: kill -9 {pid if pid is not None else '<pid>'}"

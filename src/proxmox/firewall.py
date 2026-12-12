@@ -127,6 +127,7 @@ FIREWALL_STEP_SHAPES: tuple[tuple[str, re.Pattern[str], frozenset[str]], ...] = 
 
 
 def validate_firewall(data: Mapping[str, Any], networks: frozenset[str]) -> None:
+    """Validate a ``firewall`` block; ``networks`` are the network labels its options may name."""
     block = single_block(data, "firewall", _FIREWALL_KEYS)
     if block is None:
         return
@@ -475,6 +476,7 @@ def canonical_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def canonical_firewall(block: Mapping[str, Any]) -> dict[str, Any]:
+    """The canonical form of a ``firewall`` block."""
     out: dict[str, Any] = {}
     options = {key: block[key] for key in FIREWALL_OPTION_KEYS if key in block}
     if options:
@@ -557,6 +559,7 @@ def complete_firewall(wanted: Mapping[str, Any] | None, live: Mapping[str, Any])
 def diff_firewall(
     changes: list[Change], desired: Mapping[str, Any], current: Mapping[str, Any], use_defaults: bool
 ) -> None:
+    """Add the changes between the desired and the current firewall to ``changes``."""
     if "options" in desired:
         defaults = _FIREWALL_DEFAULTS if use_defaults else {}
         compare_mapping(changes, "firewall", desired["options"], current.get("options", {}), defaults)

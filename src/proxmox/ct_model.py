@@ -181,6 +181,7 @@ def canonical_domains(domains: list[str] | str | None) -> list[str] | str | None
 
 
 def canonical_volume(body: Mapping[str, Any]) -> dict[str, Any]:
+    """The canonical form of a mount point or root file system block."""
     out = dict(body)
     if "size" in out:
         out["size"] = format_size(parse_size(out["size"]))
@@ -190,6 +191,7 @@ def canonical_volume(body: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def canonical_network(body: Mapping[str, Any]) -> dict[str, Any]:
+    """The canonical form of a network block (its MAC address upper case)."""
     out = {key: value for key, value in body.items() if not (key == "mac_address" and value is None)}
     if "mac_address" in out:
         out["mac_address"] = out["mac_address"].upper()

@@ -91,7 +91,11 @@ def redact(params: Any) -> Any:
 
 
 class Terminal(Protocol):
-    def isatty(self) -> bool: ...
+    """Anything that can say whether it is a terminal (a stream)."""
+
+    def isatty(self) -> bool:
+        """Whether the stream is a terminal."""
+        ...
 
 
 def use_color(stream: Terminal) -> bool:
@@ -108,12 +112,15 @@ class Reporter:
     """
 
     def __init__(self, verbosity: int = NORMAL) -> None:
+        """Create a reporter with the given verbosity."""
         self.verbosity = verbosity
 
     def __call__(self, text: str) -> None:
+        """Report ``text`` (same as ``info``)."""
         self.info(text)
 
     def info(self, text: str) -> None:
+        """Write ``text`` to standard error unless quiet."""
         if self.verbosity > QUIET:
             print(text, file=sys.stderr, flush=True)  # noqa: T201 - the one place messages are printed
 

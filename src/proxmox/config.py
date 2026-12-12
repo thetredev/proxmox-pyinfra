@@ -48,6 +48,7 @@ class Environment:
     origins: dict[str, str] = field(default_factory=dict)
 
     def get(self, name: str, default: str | None = None) -> str | None:
+        """The value of ``name`` (from the file, else the environment), or ``default``."""
         return self.values.get(name, default)
 
 
@@ -264,9 +265,11 @@ class Settings:
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None, env_file: Path | None = DEFAULT_ENV_FILE) -> Settings:
+        """Read the settings from ``environ`` and the ``.env`` file (the file wins)."""
         env = load_environment(environ, env_file)
         return cls(PveConfig.from_environment(env, env_file), env)
 
     @cached_property
     def ssh(self) -> SshConfig | None:
+        """The SSH login settings, or None if no SSH key is configured."""
         return SshConfig.from_environment(self.pve.host, self.environment)

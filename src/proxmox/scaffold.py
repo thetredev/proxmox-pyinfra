@@ -138,6 +138,8 @@ def pyinfra_requirement() -> str:
 
 @dataclass(frozen=True, slots=True)
 class Created:
+    """A file ``init`` wrote or kept."""
+
     path: Path
     kept: bool  # True: it existed and was left alone
 

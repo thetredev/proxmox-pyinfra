@@ -86,7 +86,9 @@ class Session(Protocol):
         stdin: bytes | None = ...,
         timeout: float | None = ...,
         on_output: Output | None = ...,
-    ) -> tuple[str, str, int]: ...
+    ) -> tuple[str, str, int]:
+        """Run ``command`` on the node; return its output, error output and exit status."""
+        ...
 
 
 Connect = Callable[[SshConfig], Session]
@@ -102,19 +104,28 @@ class Shell(Protocol):
         stdin: bytes | None = ...,
         timeout: float | None = ...,
         on_output: Output | None = ...,
-    ) -> tuple[str, str, int]: ...
+    ) -> tuple[str, str, int]:
+        """Run ``command`` on the node; return its output, error output and exit status."""
+        ...
 
-    def check(self) -> Check: ...
+    def check(self) -> Check:
+        """Check that the login works."""
+        ...
 
-    def read_ct_config(self, node: str, vmid: int) -> str: ...
+    def read_ct_config(self, node: str, vmid: int) -> str:
+        """Read the config file of the CT."""
+        ...
 
-    def write_ct_config(self, node: str, vmid: int, previous: str, text: str) -> None: ...
+    def write_ct_config(self, node: str, vmid: int, previous: str, text: str) -> None:
+        """Replace the config file of the CT, if it is still ``previous``."""
+        ...
 
 
 class NodeShell:
     """Reads and writes CT config files on the node as the configured SSH user (root)."""
 
     def __init__(self, config: SshConfig, connect: Connect | None = None) -> None:
+        """Remember the login settings; the connection opens on first use."""
         self._config = config
         self._connect = connect  # None: ssh_session.connect_with_public_key, imported when needed
         self._session: Session | None = None
@@ -163,6 +174,7 @@ class NodeShell:
         return Check(subject, CHECK_OK, f"raw LXC options are written over SSH as {where}")
 
     def read_ct_config(self, node: str, vmid: int) -> str:
+        """The text of the CT's config file, read over SSH."""
         path = conf_path(node, vmid)
         stdout, stderr, status = self.run(["cat", path])
         if status != 0:

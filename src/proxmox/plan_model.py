@@ -33,6 +33,8 @@ class Op(StrEnum):
 
 
 class CheckStatus(StrEnum):
+    """The result of a check: ok, failed, unchecked or hint."""
+
     OK = "ok"
     FAILED = "failed"  # blocks the apply
     UNCHECKED = "unchecked"  # could not be verified: always reported, never treated as fine
@@ -117,6 +119,8 @@ class Step:
 
 @dataclass(slots=True)
 class Plan:
+    """A plan: what to change on a guest, the checks, the steps and the state it was made from."""
+
     kind: str  # the kind of guest (ct_state.GuestKind): "lxc" for a CT
     action: str  # ACTION_CREATE, ACTION_UPDATE or ACTION_NONE
     hostname: str
@@ -148,10 +152,12 @@ class Plan:
 
     @property
     def failed_checks(self) -> list[Check]:
+        """The checks that failed (they block an apply)."""
         return [check for check in self.checks if check.status == CHECK_FAILED]
 
     @property
     def has_changes(self) -> bool:
+        """Whether the plan changes anything."""
         return bool(self.changes)
 
     def to_payload(self) -> dict[str, Any]:
