@@ -7,9 +7,14 @@ root_dir=$(git rev-parse --show-toplevel)
 docker build -t proxmox-cli-e2e ${root_dir}/docker
 
 get_env_value () {
-    local env_var=${1}
     grep -v '^#' ${root_dir}/.env | grep "^${1}=" | cut -d= -f2-
 }
+
+# the lab's CA bundle is a file of the host: it is mounted where the container expects it (PROXMOX_E2E_CA_BUNDLE)
+ca_bundle=$(get_env_value 'PROXMOX_E2E_CA_BUNDLE')
+case "${ca_bundle}" in
+  "~/"*) ca_bundle="${HOME}/${ca_bundle#"~/"}" ;;
+esac
 
 # KVM is passed through only where the host has it (a runner without it fails on a missing device): without it the
 # entrypoint runs the lab in software mode (--software, as the CI job says too)
@@ -23,6 +28,8 @@ docker run --rm $kvm_options \
   -e UV_LINK_MODE=copy \
   -e UV_PROJECT_ENVIRONMENT=/opt/venv \
   -e PROXMOX_E2E_TOKEN_VALUE=$(get_env_value 'PROXMOX_E2E_TOKEN_VALUE') \
+  -e PROXMOX_E2E_SSL_FINGERPRINT=$(get_env_value 'PROXMOX_E2E_SSL_FINGERPRINT') \
+  -e PROXMOX_E2E_CA_BUNDLE=/run/pve-root-ca.pem \
   -e PROXMOX_E2E_SSH_PRIVKEY_BASE64=$(get_env_value 'PROXMOX_E2E_SSH_PRIVKEY_BASE64') \
   -e PROXMOX_E2E_IMAGE=$(get_env_value 'PROXMOX_E2E_IMAGE') \
   -e PROXMOX_E2E_USER=$(get_env_value 'PROXMOX_E2E_USER') \
@@ -32,4 +39,5 @@ docker run --rm $kvm_options \
   -v $(pwd):/src \
   -v /dev/null:/src/.env:ro \
   -v /var/lib/pve-lab:/var/lib/pve-lab:ro \
+  -v ${ca_bundle}:/run/pve-root-ca.pem:ro \
   -it proxmox-cli-e2e ${@}

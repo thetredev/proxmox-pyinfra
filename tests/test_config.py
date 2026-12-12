@@ -272,6 +272,54 @@ def test_a_ca_bundle_contradicts_verification_off(tmp_path):
         PveConfig.from_env({**VALID_ENV, "PROXMOX_CA_BUNDLE": str(bundle), "PROXMOX_VERIFY_SSL": "no"})
 
 
+FINGERPRINT = "ab" * 32
+
+
+def test_a_fingerprint_is_kept_lower_case_without_colons():
+    colons = ":".join(FINGERPRINT[index : index + 2] for index in range(0, 64, 2)).upper()
+
+    config = PveConfig.from_env({**VALID_ENV, "PROXMOX_SSL_FINGERPRINT": colons})
+
+    assert config.ssl_fingerprint == FINGERPRINT
+
+
+@pytest.mark.parametrize("value", ["ab" * 31, "ab" * 33, "zz" * 32])
+def test_a_fingerprint_must_be_a_sha256_digest(value):
+    with pytest.raises(ConfigError, match="PROXMOX_SSL_FINGERPRINT must be the SHA-256 fingerprint"):
+        PveConfig.from_env({**VALID_ENV, "PROXMOX_SSL_FINGERPRINT": value})
+
+
+def test_a_fingerprint_alone_is_the_check_so_the_chain_is_not_verified(caplog):
+    config = PveConfig.from_env({**VALID_ENV, "PROXMOX_SSL_FINGERPRINT": FINGERPRINT})
+
+    assert config.verify_ssl is False and config.verify is False
+    assert config.ssl_fingerprint == FINGERPRINT
+    assert caplog.text == ""
+
+
+def test_a_fingerprint_with_verification_on_checks_the_chain_as_well():
+    config = PveConfig.from_env({**VALID_ENV, "PROXMOX_SSL_FINGERPRINT": FINGERPRINT, "PROXMOX_VERIFY_SSL": "yes"})
+
+    assert config.verify is True
+
+
+def test_a_fingerprint_with_a_ca_bundle_checks_both(tmp_path):
+    bundle = tmp_path / "pve-root-ca.pem"
+    bundle.write_text("-----BEGIN CERTIFICATE-----\n")
+
+    config = PveConfig.from_env({**VALID_ENV, "PROXMOX_CA_BUNDLE": str(bundle), "PROXMOX_SSL_FINGERPRINT": FINGERPRINT})
+
+    assert config.verify == str(bundle)
+    assert config.ssl_fingerprint == FINGERPRINT
+
+
+def test_a_fingerprint_with_verification_off_is_not_warned_about(caplog):
+    config = PveConfig.from_env({**VALID_ENV, "PROXMOX_SSL_FINGERPRINT": FINGERPRINT, "PROXMOX_VERIFY_SSL": "off"})
+
+    assert config.verify is False
+    assert caplog.text == ""
+
+
 def test_empty_dotenv_value_does_not_hide_environment(isolated_cwd):
     write_env_file(isolated_cwd, "PROXMOX_HOST=\n")
 

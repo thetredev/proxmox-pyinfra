@@ -21,6 +21,8 @@ take their clock, probes and process factory as arguments, so the regular suite 
 - `ENV_TOKEN_NAME`
 - `ENV_USER`
 - `ENV_SSH_PUBKEY`
+- `ENV_CA_BUNDLE`
+- `ENV_SSL_FINGERPRINT`
 - `ENV_TEMPLATE`
 - `ENV_STORAGE`
 - `DEFAULT_IMAGE`
@@ -119,6 +121,17 @@ def qemu_command(config: LabConfig, monitor: Path) -> list[str]
 
 The QEMU command line. `snapshot=on` is not optional: the image must never be written.
 
+### `tls_environment`
+
+```python
+def tls_environment(e2e: Environment) -> dict[str, str]
+```
+
+The `PROXMOX_*` variables that check the lab's certificate: its CA bundle and its fingerprint, both required.
+
+Raises:
+    ConfigError: if either `PROXMOX_E2E_CA_BUNDLE` or `PROXMOX_E2E_SSL_FINGERPRINT` is not set.
+
 ### `tool_environment`
 
 ```python
@@ -128,7 +141,6 @@ def tool_environment(e2e: Environment, config: LabConfig, *, agent: str | None) 
 The `PROXMOX_*` variables that point the tool at the lab, made from the `PROXMOX_E2E_*` ones.
 
 Only these variables (and the SSH agent socket): the developer's own `PROXMOX_*` settings do not apply.
-The certificate is not verified (the lab's is self-signed), like `curl -k`.
 
 ### `api_status`
 

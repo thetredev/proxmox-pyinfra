@@ -38,6 +38,23 @@ def test_create_client_verifies_with_the_ca_bundle(fake_proxmox_api, tmp_path):
     assert fake_proxmox_api.instances[0].kwargs["verify_ssl"] == str(tmp_path / "ca.pem")
 
 
+def test_create_client_pins_the_fingerprint_on_every_connection(fake_proxmox_api):
+    fingerprint = "ab" * 32
+    config = PveConfig(host="h", user="u", token_name="t", token_value="v", ssl_fingerprint=fingerprint)
+
+    create_client(config)
+
+    session = fake_proxmox_api.instances[0]._store["session"]
+    assert session.get_adapter("https://h:8006").poolmanager.connection_pool_kw["assert_fingerprint"] == fingerprint
+
+
+def test_create_client_without_a_fingerprint_pins_nothing(fake_proxmox_api):
+    create_client(make_config())
+
+    session = fake_proxmox_api.instances[0]._store["session"]
+    assert "assert_fingerprint" not in session.get_adapter("https://pve.example.invalid").poolmanager.connection_pool_kw
+
+
 def test_every_api_call_is_logged_without_secrets(caplog):
     caplog.set_level("DEBUG", logger="proxmox")
     api = LoggedApi(FakeApi({"nodes": [{"node": "pve"}], "POST nodes/pve/lxc": "UPID:x"}))

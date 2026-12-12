@@ -22,6 +22,7 @@ the token of the environment to a host of its own choosing.
 - `ENV_TOKEN_VALUE`
 - `ENV_VERIFY_SSL`
 - `ENV_CA_BUNDLE`
+- `ENV_SSL_FINGERPRINT`
 - `ENV_SSH_PUBKEY`
 - `ENV_SSH_USER`
 - `ENV_SSH_PORT`
@@ -87,6 +88,7 @@ API token credentials for a single Proxmox VE node.
 - `token_value: str`
 - `verify_ssl: bool`
 - `ca_bundle: Path | None`
+- `ssl_fingerprint: str | None`
 
 #### `verify`
 
@@ -107,7 +109,10 @@ def from_env(cls, environ: Mapping[str, str] | None=None, env_file: Path | None=
 Build the configuration from environment variables and an optional .env file.
 
 Required: PROXMOX_HOST, PROXMOX_USER, PROXMOX_TOKEN_NAME, PROXMOX_TOKEN_VALUE.
-Optional: PROXMOX_VERIFY_SSL (default: true), PROXMOX_CA_BUNDLE (a PEM file).
+Optional: PROXMOX_VERIFY_SSL, PROXMOX_CA_BUNDLE (a PEM file), PROXMOX_SSL_FINGERPRINT (the SHA-256 of
+the node's certificate, colons optional). Without PROXMOX_VERIFY_SSL the chain is checked, unless only a
+fingerprint is given: the fingerprint is then the check. Given both a CA bundle and a fingerprint, both
+are checked.
 
 See `load_environment` for where the values come from. Warns if the `.env` file can
 be read by other users, and if the certificate is not verified.
@@ -115,7 +120,8 @@ be read by other users, and if the certificate is not verified.
 Raises:
     ConfigError: if a required variable is missing or empty, PROXMOX_HOST and
         PROXMOX_TOKEN_VALUE come from different places, PROXMOX_VERIFY_SSL is not a
-        recognised boolean, or PROXMOX_CA_BUNDLE is not a file (or verification is off).
+        recognised boolean, PROXMOX_CA_BUNDLE is not a file (or verification is off), or
+        PROXMOX_SSL_FINGERPRINT is not a SHA-256 fingerprint.
 
 #### `from_environment`
 
@@ -219,6 +225,12 @@ def _require_same_origin(env: Environment, first: str, second: str) -> None
 ```
 
 The host and the token of one login must come from the same place.
+
+### `_fingerprint`
+
+```python
+def _fingerprint(value: str | None) -> str | None
+```
 
 ### `_ca_bundle`
 

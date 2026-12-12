@@ -734,7 +734,13 @@ def test_clean_env_strips_the_api_credentials():
 
     assert clean_env(environ) == {"PATH": "/bin", "PROXMOX_HOST": "pve", "PROXMOX_SSH_USER": "root"}
     assert environ == before
-    assert set(STRIPPED_ENV) == {"PROXMOX_TOKEN_VALUE", "PROXMOX_TOKEN_NAME", "PROXMOX_USER", "PROXMOX_CA_BUNDLE"}
+    assert set(STRIPPED_ENV) == {
+        "PROXMOX_TOKEN_VALUE",
+        "PROXMOX_TOKEN_NAME",
+        "PROXMOX_USER",
+        "PROXMOX_CA_BUNDLE",
+        "PROXMOX_SSL_FINGERPRINT",
+    }
 
 
 def test_clean_env_strips_anything_named_like_a_pve_token_and_keeps_the_rest():

@@ -48,7 +48,7 @@ uv run pytest --end-to-end-only       # only the end-to-end tests (the coverage 
 uv run pytest --end-to-end --software # the same, without KVM (an emulated VM, much slower)
 ```
 
-They read their settings from the environment or the repository's `.env` file: `PROXMOX_E2E_IMAGE` (the lab image), `PROXMOX_E2E_TOKEN_VALUE` (an API token of the lab), `PROXMOX_E2E_SSH_PUBKEY` (a public key the lab accepts; its private half is in the SSH agent), and, for the container and VM tests, `PROXMOX_E2E_TEMPLATE` and `PROXMOX_E2E_STORAGE`. A test whose settings are missing skips itself.
+They read their settings from the environment or the repository's `.env` file: `PROXMOX_E2E_IMAGE` (the lab image), `PROXMOX_E2E_TOKEN_VALUE` (an API token of the lab), `PROXMOX_E2E_SSH_PUBKEY` (a public key the lab accepts; its private half is in the SSH agent), `PROXMOX_E2E_CA_BUNDLE` and `PROXMOX_E2E_SSL_FINGERPRINT` (both required: the lab's CA certificate, `/etc/pve/pve-root-ca.pem`, and the SHA-256 of its API certificate, `/etc/pve/local/pveproxy-ssl.pem`), and, for the container and VM tests, `PROXMOX_E2E_TEMPLATE` and `PROXMOX_E2E_STORAGE`. Without the API token the tests skip; without the CA bundle or the fingerprint they fail.
 
 `docker/e2e-alpine.sh` runs the same tests in a container (Alpine, QEMU, KVM where the host has it), with the lab image mounted from `/var/lib/pve-lab`.
 

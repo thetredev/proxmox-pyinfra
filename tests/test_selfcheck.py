@@ -244,7 +244,11 @@ def test_the_check_command_fails_when_a_check_fails(pve_env, monkeypatch, capsys
 
 # --- `proxmox check --prepare-e2e` -----------------------------------------------------------
 
-E2E = {"PROXMOX_E2E_TOKEN_VALUE": "00000000-0000-0000-0000-000000000000"}
+E2E = {
+    "PROXMOX_E2E_TOKEN_VALUE": "00000000-0000-0000-0000-000000000000",
+    "PROXMOX_E2E_CA_BUNDLE": __file__,
+    "PROXMOX_E2E_SSL_FINGERPRINT": "00" * 32,
+}
 
 
 class FakeLab:
@@ -296,7 +300,8 @@ def test_check_prepare_e2e_checks_the_lab_with_the_e2e_settings_and_shuts_it_dow
 
     assert lab_vm.calls == ["start", "wait", "shutdown"]
     config = seen[0]
-    assert config.host == "127.0.0.1:8006" and config.verify_ssl is False and config.user == "root@pam"
+    assert config.host == "127.0.0.1:8006" and config.verify_ssl is True and config.user == "root@pam"
+    assert config.ca_bundle == Path(__file__) and config.ssl_fingerprint == "00" * 32
     captured = capsys.readouterr()
     assert "starting the lab VM from /lab/pve.qcow2" in captured.err
     assert "[ok] pve api" in captured.out

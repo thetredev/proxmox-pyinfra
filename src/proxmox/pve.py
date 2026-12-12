@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
 lazy from proxmoxer import ProxmoxAPI
+lazy from requests.adapters import DEFAULT_POOLSIZE, HTTPAdapter
 
 from proxmox.config import PveConfig
 from proxmox.report import redact
@@ -105,15 +106,23 @@ def _since(started: float) -> float:
 
 def create_client(config: PveConfig) -> LoggedApi:
     """Create an API client authenticated with the configured API token."""
-    return LoggedApi(
-        ProxmoxAPI(
-            config.host,
-            user=config.user,
-            token_name=config.token_name,
-            token_value=config.token_value,
-            verify_ssl=config.verify,  # a bool, or the path of a CA bundle (passed on to requests)
-        )
+    api = ProxmoxAPI(
+        config.host,
+        user=config.user,
+        token_name=config.token_name,
+        token_value=config.token_value,
+        verify_ssl=config.verify,  # a bool, or the path of a CA bundle (passed on to requests)
     )
+    if config.ssl_fingerprint is not None:
+        _pin_fingerprint(api, config.ssl_fingerprint)
+    return LoggedApi(api)
+
+
+def _pin_fingerprint(api: Any, fingerprint: str) -> None:
+    """Also check the certificate of every connection against the fingerprint (urllib3's ``assert_fingerprint``)."""
+    adapter = HTTPAdapter()
+    adapter.init_poolmanager(DEFAULT_POOLSIZE, DEFAULT_POOLSIZE, assert_fingerprint=fingerprint)
+    api._store["session"].mount("https://", adapter)  # proxmoxer keeps its requests session in its store
 
 
 def get_version(client: Any) -> str:

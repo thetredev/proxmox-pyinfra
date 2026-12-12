@@ -1,8 +1,8 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Everything generated: the manual pages, their copies in docs/man/man1 and README.md there, docs/reference, docs/src.
-set -euo pipefail
+set -eu
 
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+cd "$(dirname "$0")/.."
 gen/genman.sh
 gen/genman-install.sh
 gen/genman-readme.sh

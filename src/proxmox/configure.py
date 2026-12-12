@@ -35,7 +35,13 @@ CT_FILE = "ct.hcl"
 DATA_FLAG = "--data"  # pyinfra 3.11.3: `--data KEY=VALUE`, may be repeated
 # The PVE API login never reaches pyinfra. Variables are stripped by name, not allowed by name:
 # a deploy may read variables of its own from the environment.
-STRIPPED_ENV = ("PROXMOX_TOKEN_VALUE", "PROXMOX_TOKEN_NAME", "PROXMOX_USER", "PROXMOX_CA_BUNDLE")
+STRIPPED_ENV = (
+    "PROXMOX_TOKEN_VALUE",
+    "PROXMOX_TOKEN_NAME",
+    "PROXMOX_USER",
+    "PROXMOX_CA_BUNDLE",
+    "PROXMOX_SSL_FINGERPRINT",
+)
 
 WAIT_INTERVAL = 2.0
 DEFAULT_WAIT_TIMEOUT = 10  # seconds: for the CT to be online, and for an SSH address to answer (see find_ssh_address)

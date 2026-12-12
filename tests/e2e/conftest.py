@@ -10,7 +10,7 @@ import pytest
 import e2e_plugin
 from e2e_cts import Cts, LabApi
 from e2e_lab import ENV_FILE
-from proxmox.config import Environment, Settings
+from proxmox.config import ConfigError, Environment, Settings
 from proxmox.lab import (
     ENV_SSH_PUBKEY,
     ENV_STORAGE,
@@ -22,6 +22,7 @@ from proxmox.lab import (
     LabConfig,
     LabVm,
     e2e_environment,
+    tls_environment,
     unclean_shutdown_message,
 )
 from proxmox.pve import create_client
@@ -80,8 +81,13 @@ def lab_env(lab: Lab, e2e_env: Environment, monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("PROXMOX_USER", e2e_env.get(ENV_USER) or "root@pam")
     monkeypatch.setenv("PROXMOX_TOKEN_NAME", e2e_env.get(ENV_TOKEN_NAME) or "proxmox-cli")
     monkeypatch.setenv("PROXMOX_TOKEN_VALUE", token)
-    monkeypatch.setenv("PROXMOX_VERIFY_SSL", "false")  # always like curl -k: the lab certificate is self-signed
-    for name in ("PROXMOX_CA_BUNDLE", "PROXMOX_SSH_PUBKEY", "PROXMOX_SSH_USER", "PROXMOX_SSH_PORT"):
+    try:
+        tls = tls_environment(e2e_env)
+    except ConfigError as error:
+        pytest.fail(str(error))
+    for name, value in tls.items():
+        monkeypatch.setenv(name, value)
+    for name in ("PROXMOX_VERIFY_SSL", "PROXMOX_SSH_PUBKEY", "PROXMOX_SSH_USER", "PROXMOX_SSH_PORT"):
         monkeypatch.delenv(name, raising=False)
     return lab
 

@@ -474,7 +474,15 @@ def test_the_options_are_registered():
 
 def test_the_tool_environment_points_at_the_lab_with_the_e2e_settings(monkeypatch):
     monkeypatch.setenv("HOME", "/home/someone")
-    e2e = lab.e2e_environment(None, {"PROXMOX_E2E_TOKEN_VALUE": "t", "PROXMOX_E2E_SSH_PUBKEY": "~/key.pub"})
+    e2e = lab.e2e_environment(
+        None,
+        {
+            "PROXMOX_E2E_TOKEN_VALUE": "t",
+            "PROXMOX_E2E_SSH_PUBKEY": "~/key.pub",
+            "PROXMOX_E2E_CA_BUNDLE": "~/pve-root-ca.pem",
+            "PROXMOX_E2E_SSL_FINGERPRINT": "AB:CD",
+        },
+    )
     # the developer's own PROXMOX_* settings never reach the tool
     e2e.values["PROXMOX_HOST"] = "the-real-node"
 
@@ -485,15 +493,24 @@ def test_the_tool_environment_points_at_the_lab_with_the_e2e_settings(monkeypatc
         "PROXMOX_USER": "root@pam",
         "PROXMOX_TOKEN_NAME": "proxmox-cli",
         "PROXMOX_TOKEN_VALUE": "t",
-        "PROXMOX_VERIFY_SSL": "false",
         "PROXMOX_SSH_PORT": "12206",
         "PROXMOX_SSH_PUBKEY": "/home/someone/key.pub",
+        "PROXMOX_CA_BUNDLE": "/home/someone/pve-root-ca.pem",
+        "PROXMOX_SSL_FINGERPRINT": "AB:CD",
         "SSH_AUTH_SOCK": "/run/agent.sock",
     }
 
 
 def test_the_tool_environment_takes_the_user_and_token_name_and_skips_what_is_not_set():
-    e2e = lab.e2e_environment(None, {"PROXMOX_E2E_TOKEN_VALUE": "t", "PROXMOX_E2E_USER": "me@pam"})
+    e2e = lab.e2e_environment(
+        None,
+        {
+            "PROXMOX_E2E_TOKEN_VALUE": "t",
+            "PROXMOX_E2E_USER": "me@pam",
+            "PROXMOX_E2E_CA_BUNDLE": "/ca.pem",
+            "PROXMOX_E2E_SSL_FINGERPRINT": "00" * 32,
+        },
+    )
     e2e.values["PROXMOX_E2E_TOKEN_NAME"] = "ci"
 
     environ = lab.tool_environment(e2e, LabConfig(), agent=None)
@@ -505,6 +522,31 @@ def test_the_tool_environment_takes_the_user_and_token_name_and_skips_what_is_no
 def test_the_tool_environment_needs_the_lab_token():
     with pytest.raises(ConfigError, match="PROXMOX_E2E_TOKEN_VALUE"):
         lab.tool_environment(lab.e2e_environment(None, {}), LabConfig(), agent=None)
+
+
+@pytest.mark.parametrize(
+    ("settings", "missing"),
+    [
+        ({}, "PROXMOX_E2E_CA_BUNDLE and PROXMOX_E2E_SSL_FINGERPRINT"),
+        ({"PROXMOX_E2E_CA_BUNDLE": "/ca.pem"}, "PROXMOX_E2E_SSL_FINGERPRINT"),
+        ({"PROXMOX_E2E_SSL_FINGERPRINT": "00" * 32}, "PROXMOX_E2E_CA_BUNDLE"),
+    ],
+)
+def test_the_lab_certificate_needs_its_ca_bundle_and_its_fingerprint(settings, missing):
+    with pytest.raises(ConfigError, match=missing):
+        lab.tls_environment(lab.e2e_environment(None, settings))
+
+
+def test_the_lab_certificate_is_checked_with_both(monkeypatch):
+    monkeypatch.setenv("HOME", "/home/someone")
+    e2e = lab.e2e_environment(
+        None, {"PROXMOX_E2E_CA_BUNDLE": "~/pve-root-ca.pem", "PROXMOX_E2E_SSL_FINGERPRINT": "00" * 32}
+    )
+
+    assert lab.tls_environment(e2e) == {
+        "PROXMOX_CA_BUNDLE": "/home/someone/pve-root-ca.pem",
+        "PROXMOX_SSL_FINGERPRINT": "00" * 32,
+    }
 
 
 def test_the_lab_is_listening_once_the_api_and_the_ssh_port_answer():

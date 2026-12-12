@@ -735,6 +735,9 @@ Read from the environment and from a *.env* file in the working directory (the f
 **PROXMOX\_CA\_BUNDLE**
 :   a PEM file to verify the node's certificate with
 
+**PROXMOX\_SSL\_FINGERPRINT**
+:   the SHA-256 of the node's certificate (colons optional): checked on every connection
+
 **PROXMOX\_SSH\_PUBKEY**
 :   the PUBLIC key file of the SSH login to the node; the private key must be in the agent
 

@@ -40,6 +40,10 @@ ENVIRONMENT = (
     (config.ENV_TOKEN_VALUE, "the secret of the API token (must come from the same place as PROXMOX_HOST)"),
     (config.ENV_VERIFY_SSL, "true (default) or false: verify the node's TLS certificate"),
     (config.ENV_CA_BUNDLE, "a PEM file to verify the node's certificate with"),
+    (
+        config.ENV_SSL_FINGERPRINT,
+        "the SHA-256 of the node's certificate (colons optional): checked on every connection",
+    ),
     (config.ENV_SSH_PUBKEY, "the PUBLIC key file of the SSH login to the node; the private key must be in the agent"),
     (config.ENV_SSH_USER, "the SSH user (default root)"),
     (config.ENV_SSH_PORT, "the SSH port (default 22)"),

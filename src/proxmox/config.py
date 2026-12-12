@@ -8,6 +8,7 @@ the token of the environment to a host of its own choosing.
 
 import logging
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -26,6 +27,7 @@ ENV_TOKEN_NAME = "PROXMOX_TOKEN_NAME"  # noqa: S105 - the name of a variable, no
 ENV_TOKEN_VALUE = "PROXMOX_TOKEN_VALUE"  # noqa: S105 - likewise
 ENV_VERIFY_SSL = "PROXMOX_VERIFY_SSL"
 ENV_CA_BUNDLE = "PROXMOX_CA_BUNDLE"
+ENV_SSL_FINGERPRINT = "PROXMOX_SSL_FINGERPRINT"
 ENV_SSH_PUBKEY = "PROXMOX_SSH_PUBKEY"
 ENV_SSH_USER = "PROXMOX_SSH_USER"
 ENV_SSH_PORT = "PROXMOX_SSH_PORT"
@@ -78,6 +80,7 @@ class PveConfig:
     token_value: str
     verify_ssl: bool = True
     ca_bundle: Path | None = None  # verify the node's certificate against this CA (PEM)
+    ssl_fingerprint: str | None = None  # the SHA-256 of the node's certificate, lower-case hex without colons
 
     @property
     def verify(self) -> bool | str:
@@ -93,7 +96,10 @@ class PveConfig:
         """Build the configuration from environment variables and an optional .env file.
 
         Required: PROXMOX_HOST, PROXMOX_USER, PROXMOX_TOKEN_NAME, PROXMOX_TOKEN_VALUE.
-        Optional: PROXMOX_VERIFY_SSL (default: true), PROXMOX_CA_BUNDLE (a PEM file).
+        Optional: PROXMOX_VERIFY_SSL, PROXMOX_CA_BUNDLE (a PEM file), PROXMOX_SSL_FINGERPRINT (the SHA-256 of
+        the node's certificate, colons optional). Without PROXMOX_VERIFY_SSL the chain is checked, unless only a
+        fingerprint is given: the fingerprint is then the check. Given both a CA bundle and a fingerprint, both
+        are checked.
 
         See ``load_environment`` for where the values come from. Warns if the ``.env`` file can
         be read by other users, and if the certificate is not verified.
@@ -101,7 +107,8 @@ class PveConfig:
         Raises:
             ConfigError: if a required variable is missing or empty, PROXMOX_HOST and
                 PROXMOX_TOKEN_VALUE come from different places, PROXMOX_VERIFY_SSL is not a
-                recognised boolean, or PROXMOX_CA_BUNDLE is not a file (or verification is off).
+                recognised boolean, PROXMOX_CA_BUNDLE is not a file (or verification is off), or
+                PROXMOX_SSL_FINGERPRINT is not a SHA-256 fingerprint.
         """
         return cls.from_environment(load_environment(environ, env_file), env_file)
 
@@ -115,9 +122,15 @@ class PveConfig:
         if env_file is not None and env_file.is_file():
             warn_if_readable_by_others(env_file)
 
-        verify_ssl = _parse_bool(env.get(ENV_VERIFY_SSL) or "true", ENV_VERIFY_SSL)
-        ca_bundle = _ca_bundle(env.get(ENV_CA_BUNDLE), verify_ssl)
-        if not verify_ssl:
+        ca_bundle_value = env.get(ENV_CA_BUNDLE)
+        fingerprint = _fingerprint(env.get(ENV_SSL_FINGERPRINT))
+        verify_setting = env.get(ENV_VERIFY_SSL)
+        if verify_setting is None:
+            verify_ssl = bool(ca_bundle_value) or fingerprint is None
+        else:
+            verify_ssl = _parse_bool(verify_setting, ENV_VERIFY_SSL)
+        ca_bundle = _ca_bundle(ca_bundle_value, verify_ssl)
+        if not verify_ssl and fingerprint is None:
             log.warning(
                 "the certificate of the PVE API is not verified (%s=false); set %s to a copy of the "
                 "node's /etc/pve/pve-root-ca.pem instead",
@@ -131,6 +144,7 @@ class PveConfig:
             token_value=env.values[ENV_TOKEN_VALUE],
             verify_ssl=verify_ssl,
             ca_bundle=ca_bundle,
+            ssl_fingerprint=fingerprint,
         )
 
 
@@ -151,6 +165,18 @@ def warn_if_readable_by_others(path: Path) -> None:
         log.warning(
             "%s is accessible by other users (mode %03o) and can hold the API token: chmod 600 %s", path, mode, path
         )
+
+
+def _fingerprint(value: str | None) -> str | None:
+    if not value:
+        return None
+    digest = value.replace(":", "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ConfigError(
+            f"{ENV_SSL_FINGERPRINT} must be the SHA-256 fingerprint of the node's certificate "
+            f"(64 hex digits, colons optional), got {len(digest)} characters"
+        )
+    return digest
 
 
 def _ca_bundle(value: str | None, verify_ssl: bool) -> Path | None:

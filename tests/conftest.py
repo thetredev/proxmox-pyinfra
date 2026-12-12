@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from coverage_report import remove_coverage_gitignore
 from proxmox import pve
@@ -131,6 +132,7 @@ class FakeProxmoxAPI:
         self.host = host
         self.kwargs = kwargs
         self.version = FakeVersionEndpoint(self.responses, self.error)
+        self._store = {"session": requests.Session()}  # proxmoxer keeps its requests session here
         FakeProxmoxAPI.instances.append(self)
 
     def __call__(self, path: str) -> FakeEndpoint:

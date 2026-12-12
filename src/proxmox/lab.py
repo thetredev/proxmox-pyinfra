@@ -29,6 +29,8 @@ ENV_TOKEN_VALUE = "PROXMOX_E2E_TOKEN_VALUE"  # noqa: S105 - the name of a variab
 ENV_TOKEN_NAME = "PROXMOX_E2E_TOKEN_NAME"  # noqa: S105 - likewise
 ENV_USER = "PROXMOX_E2E_USER"
 ENV_SSH_PUBKEY = "PROXMOX_E2E_SSH_PUBKEY"
+ENV_CA_BUNDLE = "PROXMOX_E2E_CA_BUNDLE"  # the lab's CA certificate (its /etc/pve/pve-root-ca.pem), a file
+ENV_SSL_FINGERPRINT = "PROXMOX_E2E_SSL_FINGERPRINT"  # the SHA-256 of the lab's API certificate
 ENV_TEMPLATE = "PROXMOX_E2E_TEMPLATE"  # a vztmpl volume on the lab, like local:vztmpl/almalinux-9-....tar.xz
 ENV_STORAGE = "PROXMOX_E2E_STORAGE"  # a storage for the root disks that can snapshot (ZFS, LVM-thin, ...)
 DEFAULT_IMAGE = Path("/var/lib/pve-lab/pve.qcow2")
@@ -138,11 +140,29 @@ def qemu_command(config: LabConfig, monitor: Path) -> list[str]:
     ]  # fmt: skip
 
 
+def tls_environment(e2e: Environment) -> dict[str, str]:
+    """The ``PROXMOX_*`` variables that check the lab's certificate: its CA bundle and its fingerprint, both required.
+
+    Raises:
+        ConfigError: if either ``PROXMOX_E2E_CA_BUNDLE`` or ``PROXMOX_E2E_SSL_FINGERPRINT`` is not set.
+    """
+    ca_bundle = e2e.get(ENV_CA_BUNDLE)
+    fingerprint = e2e.get(ENV_SSL_FINGERPRINT)
+    if not (ca_bundle and fingerprint):
+        missing = [
+            name for name, value in ((ENV_CA_BUNDLE, ca_bundle), (ENV_SSL_FINGERPRINT, fingerprint)) if not value
+        ]
+        raise ConfigError(
+            f"set {' and '.join(missing)}: the lab's certificate is checked against both (the CA bundle is the "
+            f"lab's /etc/pve/pve-root-ca.pem, the fingerprint the SHA-256 of its API certificate)"
+        )
+    return {"PROXMOX_CA_BUNDLE": str(Path(ca_bundle).expanduser()), "PROXMOX_SSL_FINGERPRINT": fingerprint}
+
+
 def tool_environment(e2e: Environment, config: LabConfig, *, agent: str | None) -> dict[str, str]:
     """The ``PROXMOX_*`` variables that point the tool at the lab, made from the ``PROXMOX_E2E_*`` ones.
 
     Only these variables (and the SSH agent socket): the developer's own ``PROXMOX_*`` settings do not apply.
-    The certificate is not verified (the lab's is self-signed), like ``curl -k``.
     """
     token = e2e.get(ENV_TOKEN_VALUE)
     if not token:
@@ -152,8 +172,8 @@ def tool_environment(e2e: Environment, config: LabConfig, *, agent: str | None) 
         "PROXMOX_USER": e2e.get(ENV_USER) or "root@pam",
         "PROXMOX_TOKEN_NAME": e2e.get(ENV_TOKEN_NAME) or "proxmox-cli",
         "PROXMOX_TOKEN_VALUE": token,
-        "PROXMOX_VERIFY_SSL": "false",
         "PROXMOX_SSH_PORT": str(config.ssh_port),
+        **tls_environment(e2e),
     }
     pubkey = e2e.get(ENV_SSH_PUBKEY)
     if pubkey:

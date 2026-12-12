@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Regenerate gen/logo/favicon/ (a clean build) and the copies the website needs, under docs/src/: the favicon and
 # the other icons a browser (or a phone's home screen) looks for. One master, favicon.svg: a solid slate rounded
 # square holding the logo's interlocking "P" and "C" in white (the full mark, with the orange "L" and the green
@@ -24,9 +24,9 @@
 # a <link rel="manifest"> in <head>, which nothing here can add, a browser will not find them on its own.
 #
 # Needs rsvg-convert and ImageMagick (magick); not run by gen/genall.sh (this does not change with the code).
-set -euo pipefail
+set -eu
 
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+cd "$(dirname "$0")/.."
 
 directory="gen/logo/favicon"
 background="#3D4652"

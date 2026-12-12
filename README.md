@@ -374,7 +374,7 @@ an error that tells you to run it as root.
 
 The pages are generated from the command line definition and `configs/*.hcl`, so they always match
 the tool. When you change either in a checkout, regenerate them with `gen/genman.sh` in the repository root
-(a bash script that runs `uv run python -m proxmox.manpage` and rewrites `src/proxmox/data/proxmox.1`,
+(a POSIX sh script that runs `uv run python -m proxmox.manpage` and rewrites `src/proxmox/data/proxmox.1`,
 `proxmox.ct.1` and `proxmox.vm.1`). Commit the result; a test fails if a page is stale.
 
 ### Documentation website
@@ -955,15 +955,23 @@ what is never reset.
 
 The PVE API login is read from the environment or from a `.env` file in the working directory
 (the file wins): `PROXMOX_HOST`, `PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`, and
-optionally `PROXMOX_VERIFY_SSL` and `PROXMOX_CA_BUNDLE`.
+optionally `PROXMOX_CA_BUNDLE`, `PROXMOX_SSL_FINGERPRINT` and `PROXMOX_VERIFY_SSL`.
 
 - `PROXMOX_HOST` and `PROXMOX_TOKEN_VALUE` must come from the same place: both from `.env`, or both
   from the environment. Otherwise the command stops with an error, so that a `.env` file in a
   directory you happen to be in cannot send the token of your environment to a host of its own.
 - A `.env` file that other users can read (or write) is warned about: `chmod 600 .env`.
 - The node's certificate is verified. PVE signs it with its own CA: copy the node's
-  `/etc/pve/pve-root-ca.pem` and set `PROXMOX_CA_BUNDLE` to that file. `PROXMOX_VERIFY_SSL=false`
-  turns verification off (a warning says so every time); use it only as a last resort.
+  `/etc/pve/pve-root-ca.pem` and set `PROXMOX_CA_BUNDLE` to that file.
+- Or pin the certificate by its fingerprint, as Proxmox does for cluster joins and Proxmox Backup
+  Server: `PROXMOX_SSL_FINGERPRINT` is the SHA-256 of the certificate the node serves (colons
+  optional). On the node, `openssl x509 -noout -fingerprint -sha256 -in /etc/pve/local/pveproxy-ssl.pem`
+  prints it. With only a fingerprint set, the fingerprint is
+  the check and the CA chain is not verified.
+- If both are set, both are checked: the chain must verify against `PROXMOX_CA_BUNDLE` and the
+  certificate must match the fingerprint.
+- `PROXMOX_VERIFY_SSL=false` turns the chain check off (a warning says so every time, unless a
+  fingerprint is set); use it only as a last resort. It cannot be combined with `PROXMOX_CA_BUNDLE`.
 
 Two things cannot be done with an API token, so they are read and written over SSH, with
 proxmoxer's `ssh_paramiko` session:
@@ -1010,7 +1018,7 @@ proxmox ct configure testct.hcl -i ~/myinfras/infra -- --dry   # a pyinfra flag,
 ```
 
 **Security:** `deploy.py` and `inventories/host.py` are arbitrary Python scripts that run on your machine (that is what pyinfra does; the inventory is also read once by an isolated `python -I` process to count its hosts). Only point `configure` at directories you trust. The PVE API credentials
-(`PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`, `PROXMOX_CA_BUNDLE`, and any variable
+(`PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_VALUE`, `PROXMOX_CA_BUNDLE`, `PROXMOX_SSL_FINGERPRINT`, and any variable
 named `PROXMOX_TOKEN*` or `*_TOKEN_VALUE`) are removed from pyinfra's environment; other variables
 stay, so a deploy can read its own.
 

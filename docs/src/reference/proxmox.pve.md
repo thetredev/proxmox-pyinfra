@@ -182,3 +182,11 @@ Return the running Proxmox VE version, e.g. `"8.2.4"`.
 ```python
 def _since(started: float) -> float
 ```
+
+### `_pin_fingerprint`
+
+```python
+def _pin_fingerprint(api: Any, fingerprint: str) -> None
+```
+
+Also check the certificate of every connection against the fingerprint (urllib3's `assert_fingerprint`).

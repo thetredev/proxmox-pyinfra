@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Regenerate gen/logo/ (a clean build: the directory is removed and rewritten every time): the proxmox-cli logo,
 # an interlocking "P", "C" and "L" mark (P and C as open, overlapping letterforms in one slate color, L solid
 # orange) with a green CLI prompt chevron and cursor trailing above the L, and "proxmox-cli" underneath ("proxmox"
@@ -16,14 +16,14 @@
 #
 # Needs rsvg-convert, ImageMagick (magick) and the Liberation Sans font (the wordmark); not run by gen/genall.sh
 # (the logo does not change with the code).
-set -euo pipefail
+set -eu
 
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+cd "$(dirname "$0")/.."
 
 directory="gen/logo"
-widths=(320 640 1280 2560)
+widths="320 640 1280 2560"
 # a 480x400 viewBox: PNG heights follow at the same aspect ratio (480:400 = 6:5)
-height_for() { echo $(((${1} * 400 + 239) / 480)); }
+height_for() { echo $((($1 * 400 + 239) / 480)); }
 
 rm -rf "${directory}"
 mkdir -p "${directory}"
@@ -65,11 +65,11 @@ mark "#5B6472" "#8A93A3" >"${directory}/logo-dark.svg"  # lighter slate: the log
 
 for variant in light dark; do
 	svg="${directory}/logo-${variant}.svg"
-	for width in "${widths[@]}"; do
+	for width in ${widths}; do
 		rsvg-convert --width "${width}" --height "$(height_for "${width}")" \
 			--output "${directory}/logo-${variant}-${width}.png" "${svg}"
 	done
 	rsvg-convert --format pdf --output "${directory}/logo-${variant}.pdf" "${svg}"
 	magick "${directory}/logo-${variant}-1280.png" "${directory}/logo-${variant}.webp"
-	echo "wrote ${#widths[@]} PNG width(s), logo-${variant}.pdf and logo-${variant}.webp" >&2
+	echo "wrote the PNG widths ${widths}, logo-${variant}.pdf and logo-${variant}.webp" >&2
 done
