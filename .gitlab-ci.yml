@@ -41,8 +41,10 @@ variables:
 lint:
   stage: test
   image: astral/uv:python3.15-alpine3.23
-  script:
+  before_script:
+    - apk add --no-cache git
     - uv sync --locked
+  script:
     - uv run ruff check
     - uv run ruff format --check
     - uv run ty check
@@ -72,9 +74,9 @@ unit-tests-and-docs:
   variables:
     ARTIFACT_VERSION: ${CI_COMMIT_SHORT_SHA}
   before_script:
-    - apk add --no-cache rsvg-convert imagemagick font-liberation libwebp-tools
-  script:
+    - apk add --no-cache git rsvg-convert imagemagick font-liberation libwebp-tools
     - uv sync --locked
+  script:
     - uv run pytest --junitxml=docs/generated/coverage/junit.xml --cov-report=term --cov-report=xml:docs/generated/coverage/cobertura.xml
     - ./gen/genall.sh
   artifacts:
