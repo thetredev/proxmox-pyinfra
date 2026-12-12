@@ -662,10 +662,12 @@ def _add_ct_apply_options(parser: argparse.ArgumentParser) -> None:
         help=(
             "apply only these parts of the diff file, by their HCL path, comma separated (or repeat the option): "
             "a block (network, rootfs, firewall), one item (network.net0 or network.eth0, mount_point[/srv]) or one "
-            "option (rootfs.size, network.net0.bridge, firewall.rule[2], firewall.alias.lan). The rest of the "
-            "diff file is not applied (and listed afterwards); the node still has to be as planned. Only for a CT "
-            "that exists: a new CT can only be created fully. A label with a dot goes in brackets, "
-            "network[eth0.100]"
+            "option (rootfs.size, network.net0.bridge, firewall.rule[2], firewall.alias.lan). An option can also be "
+            "given a value for this apply, PATH=VALUE (hostname=web, network.net0.bridge='testbridge', "
+            'tags=["a","b"]); the diff file itself is not changed, and the assigned option is applied with the '
+            "selected parts. The rest of the diff file is not applied (and listed afterwards); the node still has to "
+            "be as planned. Only for a CT that exists: a new CT can only be created fully. A label with a dot goes in "
+            "brackets, network[eth0.100]; a value with a comma goes in quotes"
         ),
     )
 

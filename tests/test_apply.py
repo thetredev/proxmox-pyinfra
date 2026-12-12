@@ -1,3 +1,4 @@
+import copy
 import time
 from dataclasses import replace
 from typing import Any
@@ -13,7 +14,7 @@ from proxmox import apply as apply_module
 from proxmox.apply import ApplyError, ApplyInterrupted, StateChangedError, apply_plan
 from proxmox.plan import PlanError
 from proxmox.plan_model import Check, Step, state_digest
-from proxmox.selection import Selection
+from proxmox.selection import Selection, SelectionError
 from proxmox.ssh import ShellError
 from proxmox.tasks import Timing
 
@@ -1254,3 +1255,109 @@ def test_a_selection_that_finds_the_node_already_in_place_applies_nothing(monkey
 
     assert (result.executed, api.writes) == (0, [])
     assert "Nothing to apply: the node already matches the configuration (selected parts)." in messages
+
+
+# --- assignments (--hcl path=value) applied with the plan ----------------------------------------
+
+
+def test_an_assignment_alone_applies_only_its_option_and_the_stored_plan_is_not_changed():
+    plan = drifted_plan()
+    stored = copy.deepcopy(plan.desired)
+    api = FakeApi(drifted_responses())
+
+    result, _, _ = run(plan, api, select=pick("memory.dedicated=1024"))
+
+    assert api.writes == [("PUT", "nodes/pve/lxc/100/config", {"memory": 1024, "digest": "cfg-digest-1"})]
+    assert result.executed == 1 and len(result.not_applied) == 10
+    assert plan.desired == stored  # the diff file's plan is what the file said
+
+
+def test_an_assignment_and_a_selector_together_apply_both():
+    api = FakeApi(drifted_responses())
+
+    run(drifted_plan(), api, select=pick("memory.swap,memory.dedicated=1024"))
+
+    ((method, path, body),) = api.writes
+    assert (method, path) == ("PUT", "nodes/pve/lxc/100/config")
+    assert body["memory"] == 1024 and body["swap"] == 128
+
+
+def test_an_assignment_of_a_hostname_renames_the_ct_the_file_names():
+    api = FakeApi(drifted_responses())
+
+    result, _, _ = run(drifted_plan(), api, select=pick("hostname=web"))
+
+    assert api.writes and "web" in str(api.writes)
+    assert result.vmid == 100
+
+
+def test_an_assignment_adds_the_network_the_node_lacks():
+    api = FakeApi(drifted_responses())  # net1 is missing on the node: the plan adds it
+
+    result, _, _ = run(drifted_plan(), api, select=pick("network.net1.bridge=vmbr0"))
+
+    assert any("bridge=vmbr0" in str(params) for _, _, params in api.writes)
+    assert [change.path for change in result.not_applied if change.path.startswith("network")] == ["network[net2]"]
+
+
+def test_an_assignment_whose_value_is_in_place_applies_nothing_and_is_not_an_error():
+    api = FakeApi(drifted_responses())
+
+    result, messages, _ = run(drifted_plan(), api, select=pick("hostname=alma"))
+
+    assert (result.executed, api.writes) == (0, [])
+    assert "Nothing to apply: the node already matches the configuration (selected parts)." in messages
+
+
+def test_a_selector_that_picks_nothing_next_to_an_assignment_stops_before_anything_is_written():
+    api = FakeApi(drifted_responses())
+
+    with pytest.raises(ApplyError, match=r"^--hcl tags picks no change of the diff file"):
+        run(drifted_plan(), api, select=pick("tags,memory.dedicated=1024"))
+
+    assert api.writes == []
+
+
+@pytest.mark.parametrize(
+    ("assignment", "message"),
+    [
+        ("hostname='not valid!'", "the configuration with these values is not valid"),
+        ("memory.dedicated=lots", "is not a whole number"),
+        ("nope=1", "unknown option 'nope'"),
+    ],
+)
+def test_an_assignment_that_is_not_valid_stops_before_anything_is_written(assignment, message):
+    api = FakeApi(drifted_responses())
+
+    with pytest.raises(SelectionError, match=message):
+        run(drifted_plan(), api, select=pick(assignment))
+
+    assert api.writes == []
+
+
+def test_an_assignment_with_a_node_that_changed_needs_replan_like_a_selection():
+    api = FakeApi(alma_responses())  # the node is not as the plan saw it
+
+    with pytest.raises(StateChangedError):
+        run(drifted_plan(), api, select=pick("memory.dedicated=1024"))
+    assert api.writes == []
+
+
+def test_an_assignment_with_replan_is_planned_again_with_the_value_given():
+    api = FakeApi(alma_responses())
+
+    result, messages, _ = run(drifted_plan(), api, force=True, select=pick("memory.dedicated=1024"))
+
+    assert result.replanned is True
+    assert ("PUT", "nodes/pve/lxc/100/config", {"memory": 1024, "digest": "cfg-digest-1"}) in api.writes
+    assert any("--replan" in message for message in messages)
+
+
+def test_an_assignment_cannot_create_a_ct_in_parts():
+    plan = build(new_ct_responses())[0]
+    api = FakeApi(new_ct_responses())
+
+    with pytest.raises(ApplyError, match=r"^CT alma does not exist yet"):
+        run(plan, api, select=pick("hostname=web"))
+
+    assert api.requests == []

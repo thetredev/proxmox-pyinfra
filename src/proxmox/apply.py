@@ -184,9 +184,16 @@ def _check_selection(plan: Plan, select: Selection) -> None:
         raise ApplyError(
             f"{noun} {plan.hostname} does not exist yet: a new {noun} can only be created fully (no --hcl)"
         )
-    unmatched = select.unmatched(plan.changes, plan.desired, plan.prior or {})
+    if not select.assignments:  # an assignment changes the plan: it is checked once that plan is made
+        _check_picked(plan, select)
+
+
+def _check_picked(plan: Plan, select: Selection) -> None:
+    """Every selector of ``--hcl`` has to pick a change of ``plan`` (selected or not)."""
+    changes = [*plan.changes, *plan.deselected]
+    unmatched = select.unmatched(changes, plan.desired, plan.prior or {})
     if unmatched:
-        have = ", ".join(change.path for change in plan.changes) or "none"
+        have = ", ".join(change.path for change in changes) or "none"
         raise ApplyError(f"--hcl {', '.join(unmatched)} picks no change of the diff file (changes: {have})")
 
 
@@ -219,6 +226,8 @@ def _verified_plan(
     progress("\n".join(f"  {line}" for line in drift.lines))
     progress("Planning the stored configuration again against the node as it is now.\n")
     fresh = replan(plan, reader, confirm=confirm, select=select)
+    if select is not None and select.assignments:
+        _check_picked(fresh, select)
     if not fresh.ok:
         failed = "; ".join(check.detail for check in fresh.failed_checks)
         raise ApplyError(f"the configuration cannot be applied to the node as it is now: {failed}")
@@ -227,6 +236,8 @@ def _verified_plan(
 
 def _selected_plan(plan: Plan, reader: PveReader, confirm: Confirm, select: Selection) -> Plan:
     selected = replan(plan, reader, confirm=confirm, select=select)
+    if select.assignments:  # without assignments the selectors were checked against the stored plan
+        _check_picked(selected, select)
     if not selected.ok:
         failed = "; ".join(check.detail for check in selected.failed_checks)
         raise ApplyError(f"the selected parts cannot be applied: {failed}")
@@ -236,9 +247,15 @@ def _selected_plan(plan: Plan, reader: PveReader, confirm: Confirm, select: Sele
 def replan(plan: Plan, reader: PveReader, *, confirm: Confirm, select: Selection | None = None) -> Plan:
     """The configuration a plan was made from, planned again against the node as it is now.
 
-    The plan's kind of guest must be one this tool manages (a loaded plan's is, see ``planfile.check_plan``).
+    With assignments of ``select`` (``--hcl path=value``) the configuration is the stored one with those values set
+    (the stored plan is not changed). The plan's kind of guest must be one this tool manages (a loaded plan's is,
+    see ``planfile.check_plan``).
     """
-    desired = dict(plan.desired)
+    kind = guest_type(plan.kind)
+    config, desired = plan.config, dict(plan.desired)
+    if select is not None and select.assignments:
+        config = select.apply_assignments(plan.config, vmid=plan.vmid)
+        desired = kind.canonicalize(config)
     if plan.vmid is not None:
         desired["vmid"] = plan.vmid
     return plan_desired(
@@ -248,7 +265,8 @@ def replan(plan: Plan, reader: PveReader, *, confirm: Confirm, select: Selection
         config_sha256=plan.config_sha256,
         confirm=confirm,
         destroy_volumes=any(step.method == METHOD_DESTROY for step in plan.steps),
-        guest_type=guest_type(plan.kind),
+        config=config,
+        guest_type=kind,
         select=select,
     )
 

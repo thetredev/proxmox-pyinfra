@@ -499,3 +499,321 @@ def test_a_new_ct_can_only_be_created_fully():
         PlanError, match="a new CT can only be created fully: --hcl \\(memory\\) works on an existing CT"
     ):
         build(new_ct_responses(), select=pick("memory"))
+
+
+# --- assignments (--hcl path=value) ----------------------------------------------------------
+
+import copy  # noqa: E402
+
+from plan_samples import alma_config  # noqa: E402
+from proxmox.ct_model import canonicalize  # noqa: E402
+
+
+def assign(*values: str) -> Selection:
+    return Selection.parse(values)
+
+
+def configured(assignment: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The alma configuration with one assignment applied (a new dict)."""
+    return assign(assignment).apply_assignments(alma_config() if config is None else config, vmid=100)
+
+
+def canonical(assignment: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    return canonicalize(configured(assignment, config))
+
+
+def with_alias_and_ipset() -> dict[str, Any]:
+    config = copy.deepcopy(alma_config())
+    config["firewall"][0]["alias"] = [{"lan": {"cidr": "10.0.0.0/8", "comment": "office"}}]
+    config["firewall"][0]["ipset"] = [{"lan": {"comment": "hosts", "entry": [{"cidr": "10.0.0.0/24"}]}}]
+    return config
+
+
+def with_dotted_label() -> dict[str, Any]:
+    config = copy.deepcopy(alma_config())
+    config["mount_point"].append({"/data.v1": {"storage": "ct", "size": "1G"}})
+    return config
+
+
+def with_device() -> dict[str, Any]:
+    config = copy.deepcopy(alma_config())
+    config["device"] = [{"/dev/fuse": {"deny_write": False}}]
+    return config
+
+
+# --- the syntax of an assignment ---------------------------------------------------------------
+
+
+def test_an_assignment_is_an_item_of_its_own_and_a_selector_too():
+    selection = assign("hostname=web,memory")
+
+    assert [selector.text for selector in selection.selectors] == ["memory"]
+    assert [item.text for item in selection.assignments] == ["hostname=web"]
+    assert [item.raw for item in selection.assignments] == ["web"]
+    assert str(selection) == "memory,hostname=web"
+
+
+def test_an_assignment_alone_is_a_selection():
+    selection = assign("hostname=web")
+
+    assert selection.selectors == () and len(selection.assignments) == 1
+
+
+@pytest.mark.parametrize(
+    ("value", "raw"),
+    [
+        ("hostname=web", "web"),
+        ("hostname = web", "web"),
+        ("hostname='web'", "web"),
+        ('hostname="web"', "web"),
+        ("description='a, b'", "a, b"),
+        ('description="a=b, c"', "a=b, c"),
+        ("hostname=", ""),
+        ("hostname=''", ""),
+        ("hostname='it''s'", "it''s"),  # quotes only come off around the whole value
+    ],
+)
+def test_the_value_is_what_follows_the_equals_sign_without_its_quotes(value, raw):
+    (item,) = assign(value).assignments
+
+    assert (item.selector.text, item.raw) == (value.split("=", 1)[0].strip(), raw)
+
+
+@pytest.mark.parametrize("assignment", ["firewall.alias.lan=x", "firewall.ipset.lan.entry[10.0.0.0/24]=x"])
+def test_a_firewall_part_that_is_not_one_option_is_refused(assignment):
+    with pytest.raises(SelectionError, match="an assignment sets one firewall option"):
+        configured(assignment, with_alias_and_ipset())
+
+
+def test_a_comma_in_quotes_does_not_separate_items():
+    selection = assign("description='a,b',memory.dedicated=1024")
+
+    assert [item.raw for item in selection.assignments] == ["a,b", "1024"]
+    assert [selector.text for selector in selection.selectors] == []
+    assert [item.text for item in selection.assignments] == ["description='a,b'", "memory.dedicated=1024"]
+
+
+def test_a_json_list_keeps_its_commas():
+    (item,) = assign('tags=["a","b,c"]').assignments
+
+    assert item.raw == '["a","b,c"]'
+
+
+def test_an_equals_sign_inside_brackets_belongs_to_the_path():
+    selection = assign("network[a=b].bridge=vmbr1")
+
+    assert selection.assignments[0].selector.text == "network[a=b].bridge"
+    assert selection.assignments[0].raw == "vmbr1"
+
+
+@pytest.mark.parametrize(
+    ("values", "message"),
+    [
+        (["=web"], "is not a path"),
+        (["hostname=web,"], "empty selector"),
+        (["description='a,b"], "unbalanced quotes"),
+        (['tags=["a",b"]'], "unbalanced"),
+        (["tags=[a,b=1"], "unbalanced brackets"),
+    ],
+)
+def test_a_malformed_assignment_is_refused(values, message):
+    with pytest.raises(SelectionError, match=message):
+        Selection.parse(values)
+
+
+# --- the value, typed by the option ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("assignment", "expected"),
+    [
+        ("hostname=web", "web"),
+        ("hostname='web'", "web"),
+        ("description='x'", "x"),
+        ("memory.dedicated=1024", 1024),
+        ("memory.swap=0", 0),
+        ("start_on_boot=true", True),
+        ("start_on_boot=false", False),
+        ("cpu.limit=2", 2),
+        ("cpu.limit=1.5", 1.5),
+        ('tags=["b","a"]', ["a", "b"]),
+        ("tags=solo", ["solo"]),
+        ('dns.domain="example.com"', "example.com"),  # one name stays a string, as in the file
+        ('environment={"A":"1"}', {"A": "1"}),
+    ],
+)
+def test_a_value_takes_the_type_of_its_option(assignment, expected):
+    result = canonical(assignment)
+    name = assignment.split("=", 1)[0]
+    if "." in name:
+        block, option = name.split(".")
+        assert result[block][option] == expected
+    else:
+        assert result[name] == expected
+
+
+@pytest.mark.parametrize(
+    ("assignment", "message"),
+    [
+        ("memory.dedicated=1.5", "is not a whole number"),
+        ("memory.dedicated=lots", "is not a whole number"),
+        ("start_on_boot=yes", "is not a boolean: true or false"),
+        ("cpu.limit=fast", "is not a number"),
+        ("tags=[1,]", "is not JSON"),
+        ("tags=[1,", "unbalanced brackets"),
+        ("environment=[1]", "a map is written as JSON"),
+        ("environment=KEY", "is not JSON"),
+    ],
+)
+def test_a_value_that_does_not_fit_its_option_is_refused(assignment, message):
+    with pytest.raises(SelectionError, match=message):
+        configured(assignment)
+
+
+# --- the option an assignment names -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("assignment", "config", "check"),
+    [
+        ("network.net0.bridge=vmbr9", None, lambda c: c["networks"]["net0"]["bridge"] == "vmbr9"),
+        ("network.eth1.bridge=vmbr9", None, lambda c: c["networks"]["net1"]["bridge"] == "vmbr9"),
+        ("network[net1].firewall=false", None, lambda c: c["networks"]["net1"]["firewall"] is False),
+        ("mount_point[/data.v1].size=2G", with_dotted_label(), lambda c: c["mount_points"]["/data.v1"]["size"] == "2G"),
+        ("mount_point[/srv].size=2G", None, lambda c: c["mount_points"]["/srv"]["size"] == "2G"),
+        ("mount_point[/srv].backup=false", None, lambda c: c["mount_points"]["/srv"]["backup"] is False),
+        ("rootfs.size=4G", None, lambda c: c["rootfs"]["size"] == "4G"),
+        ("device[/dev/fuse].deny_write=true", with_device(), lambda c: c["devices"]["/dev/fuse"]["deny_write"] is True),
+        ("firewall.policy_in=DROP", None, lambda c: c["firewall"]["options"]["policy_in"] == "DROP"),
+        ("firewall.enable=false", None, lambda c: c["firewall"]["options"]["enable"] is False),
+        (
+            "firewall.alias.lan.cidr=10.1.0.0/16",
+            with_alias_and_ipset(),
+            lambda c: c["firewall"]["aliases"]["lan"]["cidr"] == "10.1.0.0/16",
+        ),
+        (
+            "firewall.alias.LAN.comment=branch",
+            with_alias_and_ipset(),
+            lambda c: c["firewall"]["aliases"]["lan"]["comment"] == "branch",
+        ),
+        (
+            "firewall.ipset.lan.comment=lab",
+            with_alias_and_ipset(),
+            lambda c: c["firewall"]["ipsets"]["lan"]["comment"] == "lab",
+        ),
+        ("memory.dedicated=1024", None, lambda c: c["memory"]["dedicated"] == 1024),
+        ("hostname=web", None, lambda c: c["hostname"] == "web"),
+    ],
+)
+def test_an_assignment_sets_the_option_it_names(assignment, config, check):
+    result = canonical(assignment, config)
+
+    assert check(result)
+
+
+def test_the_option_is_set_in_the_file_shape_and_the_rest_of_the_file_is_kept():
+    result = configured("network.net0.bridge=vmbr9")
+
+    assert result["network"][0]["net0"]["bridge"] == "vmbr9"
+    assert result["network"][0]["net0"]["name"] == "eth0"  # the rest of net0 stays
+    assert result["network"][1]["net1"]["bridge"] == "vmbr1"  # and the other networks
+    assert result["hostname"] == "alma" and result["vmid"] == 100
+
+
+def test_the_configuration_given_is_not_changed():
+    config = with_alias_and_ipset()
+    before = copy.deepcopy(config)
+
+    assign("hostname=web,network.net0.bridge=vmbr9,firewall.alias.lan.cidr=1.2.3.4/32").apply_assignments(config)
+
+    assert config == before
+
+
+def test_several_assignments_on_the_same_block_all_apply():
+    result = canonical("memory.dedicated=1024,memory.swap=256")
+
+    assert result["memory"] == {"dedicated": 1024, "swap": 256}
+
+
+def test_an_assignment_can_change_the_vmid_to_the_one_given_only_by_the_caller():
+    result = assign("hostname=web").apply_assignments(alma_config(), vmid=101)
+
+    assert result["vmid"] == 101
+
+
+@pytest.mark.parametrize(
+    ("assignment", "message"),
+    [
+        ("vmid=5", "vmid names the CT"),
+        ("password=secret", "a password is not given on the command line"),
+        ("lxc.cgroup2.devices_allow=x", "raw LXC options cannot be assigned"),
+        ("bootstrap.chroot=x", "bootstrap scripts cannot be assigned"),
+        ("nope=1", "unknown option 'nope'"),
+        ("memory.nope=1", "unknown option 'nope'"),
+        ("memory=5", "memory is a block: assign one of its options, like memory.dedicated"),
+        ("network=5", "an assignment sets one option of one item"),
+        ("network.net9.bridge=x", "there is no network 'net9'"),
+        ("network.bridge=x", "an assignment sets one option of one item"),
+        ("firewall=5", "an assignment sets one firewall option"),
+        ("firewall.options=5", "an assignment sets one firewall option"),
+        ("firewall.rule[2].action=DROP", "firewall rules cannot be assigned"),
+        ("firewall.rule.action=DROP", "firewall rules cannot be assigned"),
+        ("firewall.alias.nope.cidr=1.2.3.4/32", "there is no firewall alias 'nope'"),
+        ("firewall.policy_in.x=1", "an assignment sets one firewall option"),
+        ("network.net0.name[x]=1", "an assignment sets one option of one item"),
+    ],
+)
+def test_an_assignment_that_names_no_option_is_refused(assignment, message):
+    with pytest.raises(SelectionError, match=message):
+        configured(assignment)
+
+
+def test_an_alias_that_does_not_exist_is_refused_and_an_existing_one_is_named():
+    with pytest.raises(SelectionError, match=r"there is no firewall alias 'nope' \(known: lan\)"):
+        configured("firewall.alias.nope.cidr=1.2.3.4/32", with_alias_and_ipset())
+
+
+def test_a_value_the_configuration_rejects_is_refused_with_the_reason():
+    with pytest.raises(SelectionError, match=r"the configuration with these values is not valid: .*hostname"):
+        configured("hostname='not valid!'")
+
+
+def test_the_result_is_validated_as_a_whole():
+    with pytest.raises(SelectionError, match="is not valid"):
+        configured("memory.dedicated=-5")
+
+
+def test_the_selection_of_an_assignment_is_the_option_and_the_items_and_blocks_around_it():
+    from plan_samples import build, drifted_responses
+
+    plan, _ = build(drifted_responses())
+    config = configured("network.net1.bridge=vmbr9")
+    desired = canonicalize(config)
+    selection = assign("network.net1.bridge=vmbr9")
+    changes = plan.changes
+
+    selected, left = selection.split(changes, desired, plan.prior or {})
+
+    assert all(change.path.startswith("network[net1]") for change in selected)
+    assert "network[net1]" in [change.path for change in selected]
+    assert len(selected) + len(left) == len(changes)
+
+
+def test_an_assignment_on_a_path_with_no_change_selects_nothing_and_is_not_unmatched():
+    from plan_samples import build, drifted_responses
+
+    plan, _ = build(drifted_responses())
+    desired = canonicalize(configured("hostname=alma"))
+
+    assert assign("hostname=alma").unmatched(plan.changes, desired, plan.prior or {}) == []
+    assert assign("tags").unmatched(plan.changes, desired, plan.prior or {}) == ["tags"]
+
+
+def test_a_selector_next_to_an_assignment_is_still_checked_against_the_changes():
+    from plan_samples import build, drifted_responses
+
+    plan, _ = build(drifted_responses())
+    desired = canonicalize(configured("memory.dedicated=1024"))
+    selection = assign("memory.swap,tags,memory.dedicated=1024")
+
+    assert selection.unmatched(plan.changes, desired, plan.prior or {}) == ["tags"]

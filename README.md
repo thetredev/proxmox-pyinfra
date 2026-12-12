@@ -23,7 +23,8 @@ $ proxmox ct apply alma.plan               # create or update the CT
   documented in [configs/ct.hcl](configs/ct.hcl) and [configs/vm.hcl](configs/vm.hcl).
 - **Plan before apply**: a dry run shows every change and every failed check. Plans can be stored as signed
   files and applied later, like `git push`: nothing happens if the node changed in the meantime.
-- **Apply in parts**: `ct apply --hcl network.eth0.bridge` applies only the picked options, items or blocks.
+- **Apply in parts**: `ct apply --hcl network.eth0.bridge` applies only the picked options, items or blocks;
+  `--hcl hostname=web` gives an option another value for one apply, without changing the diff file.
 - **The file is the whole truth**: what a file leaves out is reset to the Proxmox default.
 - **Bootstrap**: shell scripts that run once for a new CT, on the node and inside the booted CT.
 - **Configure the inside** of a CT with your own [pyinfra](https://github.com/pyinfra-dev/pyinfra) deploy,
@@ -492,6 +493,21 @@ proxmox ct apply <diff file> --hcl network.eth0.bridge,network.eth0.ip6      # t
 # afterwards ("Not applied (not selected by --hcl ...)"); that is not an error. A selector that picks no
 # change of the diff file is an error, and so is a picked change that is still different afterwards.
 # `ct apply <config file> --plan --hcl ...` works the same.
+
+# Give an option a value for this apply (`PATH=VALUE`, existing CTs only). The diff file is not changed. An
+# assigned option is also a selector: only the picked parts are applied, and the other changes are listed as
+# not applied. Values are typed by the option: text (quotes around it are removed), true/false, whole numbers,
+# numbers, lists and maps (JSON; a bare value for a list is a list of one). A value with a comma is quoted.
+proxmox ct apply <diff file> --hcl hostname=web,network.net0.bridge='testbridge'
+proxmox ct apply <diff file> --hcl "description='lab, e2e'"
+proxmox ct apply <diff file> --hcl 'tags=["e2e","lab"]',memory.dedicated=1024
+# An assignment is checked like the file would be: an invalid value stops before anything is written, and a
+# bridge the node lacks fails its check. The assignable paths are the top-level options, the block options
+# (memory.dedicated, rootfs.size, dns.domain, ...), the options of a network, mount point or device by its
+# label (network.net0.bridge, network.eth1.bridge, mount_point[/srv].size), and firewall options
+# (firewall.policy_in=DROP, firewall.alias.lan.cidr=10.0.0.0/8, firewall.ipset.trusted.comment=...). Not
+# assignable: the vmid, a password (set `password_env` or `password_file` in the file), raw `lxc` options,
+# bootstrap scripts, firewall rules and entries: those change the file.
 
 # Boot the CT afterwards (`-b`), whatever `boot` in the config file says.
 proxmox ct apply <diff file> --boot

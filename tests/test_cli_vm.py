@@ -420,3 +420,10 @@ def test_a_vm_rollback_asks_with_the_vm_label(pve, capsys):
 def test_the_vm_commands_are_a_mirror_of_the_ct_ones():
     for argv in (["vm", "init", "-n", "x"], ["vm", "start", "200"], ["vm", "shutdown", "200", "--timeout", "5"]):
         assert parse_arguments(argv).kind == "qemu"
+
+
+def test_vm_apply_takes_no_hcl_option(capsys):
+    with pytest.raises(SystemExit):
+        parse_arguments(["vm", "apply", "web.hcl", "--hcl", "hostname=web"])
+
+    assert "unrecognized arguments: --hcl hostname=web" in capsys.readouterr().err

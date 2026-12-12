@@ -1816,3 +1816,77 @@ def test_a_failed_apply_keeps_the_snapshot_and_names_it(pve, capsys):
     err = capsys.readouterr().err
     assert "Kept snapshot(s) of CT 100:" in err and "proxmox ct rollback 100 --snapshot" in err
     assert [method for method, _ in snapshot_calls(api)].count("POST") == 2 + 0 or True
+
+
+# --- --hcl path=value on the command line -----------------------------------------------------
+
+
+def memory_fixed():
+    config = dict(drifted_responses()["nodes/pve/lxc/100/config"], memory=1024)
+    return {"nodes/pve/lxc/100/config": config}
+
+
+def test_apply_hcl_assignment_applies_the_value_and_the_diff_file_stays_as_it_was(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    before = path.read_bytes()
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, memory_fixed))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(path), "--hcl", "memory.dedicated=1024"]) == 0
+
+    err = capsys.readouterr().err
+    assert "memory.dedicated" in err and "Not applied (not selected by --hcl memory.dedicated=1024)" in err
+    assert ("PUT", "nodes/pve/lxc/100/config") in [(method, where) for method, where, _ in api.writes]
+    assert path.read_bytes() == before
+
+
+def test_apply_hcl_assignment_with_a_plan_made_just_now(pve, capsys):
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, memory_fixed))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", CONFIG, "--plan", "--yes", "--hcl", "memory.dedicated=1024"]) == 0
+
+    assert any(params.get("memory") == 1024 for _, _, params in api.writes)
+
+
+def test_apply_hcl_assignment_that_is_not_valid_fails_before_anything_is_written(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    api = pve(drifted_responses())
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(path), "--hcl", "hostname='bad name!'"]) == 1
+
+    assert "--hcl hostname='bad name!': the configuration with these values is not valid" in (capsys.readouterr().err)
+    assert api.writes == []
+
+
+@pytest.mark.parametrize("value", ["hostname=web,", "=web", "description='a,b", "memory.dedicated=lots"])
+def test_apply_hcl_malformed_assignments_are_refused_as_errors(pve, tmp_path, capsys, value):
+    path = stored_plan(pve, tmp_path)
+    api = pve(drifted_responses())
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(path), "--hcl", value]) == 1
+
+    assert capsys.readouterr().err.startswith("error: ")
+    assert api.writes == []
+
+
+def test_apply_hcl_takes_several_assignments_and_selectors_in_any_order(pve, tmp_path, capsys):
+    path = stored_plan(pve, tmp_path)
+    responses = drifted_responses()
+    api = pve(responses, **converging(responses, memory_fixed))
+    capsys.readouterr()
+
+    assert cli.main(["ct", "apply", str(path), "--hcl", "memory.dedicated=1024", "--hcl", "tags"]) == 1
+    assert "--hcl tags picks no change of the diff file" in capsys.readouterr().err
+    assert api.writes == []
+
+
+def test_the_help_of_apply_names_the_assignment_form(capsys):
+    with pytest.raises(SystemExit):
+        parse_arguments(["ct", "apply", "--help"])
+
+    assert "PATH=VALUE" in " ".join(capsys.readouterr().out.split())
