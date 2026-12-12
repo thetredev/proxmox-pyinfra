@@ -77,8 +77,10 @@ unit-tests-and-docs:
     - apk add --no-cache git rsvg-convert imagemagick font-liberation libwebp-tools
     - uv sync --locked
   script:
-    - uv run pytest --junitxml=docs/generated/coverage/junit.xml --cov-report=term --cov-report=xml:docs/generated/coverage/cobertura.xml
+    - uv run pytest
     - ./gen/genall.sh
+    - cp coverage/junit.xml docs/generated/coverage/junit.xml
+    - cp coverage/cobertura.xml docs/generated/coverage/cobertura.xml
   artifacts:
     name: ${ARTIFACT_NAME}
     paths:
@@ -187,8 +189,6 @@ unit-tests-and-docs:
 #   rules:
 #     - if: $CI_SERVER_HOST != "gitlab.com"
 
-# This will generate/download docs etc. in the future as well,
-# hence why we're collecting everything to deploy to pages here.
 .pages:
   stage: deploy
   pages: true
@@ -207,16 +207,13 @@ unit-tests-and-docs:
   rules:
     - if: $CI_COMMIT_TAG
       when: always
-    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG == null
       when: never
     - !reference [.ci_artifact_version, rules]
 
 # since we had to rename the test jobs....
 pages:public:
   extends: .pages
-  needs:
-    - job: unit-tests-and-docs
-      artifacts: true
   rules:
     - !reference [.pages, rules]
     #- if: $CI_SERVER_HOST == "gitlab.com"

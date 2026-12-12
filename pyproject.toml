@@ -50,7 +50,7 @@ docs = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--cov --cov-report=term-missing --cov-report=html:coverage"
+addopts = "--cov --cov-report=term-missing --cov-report=html:coverage --junitxml=coverage/junit.xml --cov-report=xml:coverage/cobertura.xml"
 
 [tool.coverage.run]
 source = ["proxmox"]
