@@ -4,6 +4,9 @@
 
 variables:
   UV_LINK_MODE: copy
+  # the version comes from git (versioning.py): full history and the tags, not a shallow clone
+  GIT_DEPTH: "0"
+  GIT_FETCH_EXTRA_FLAGS: --tags
   ARTIFACT_NAME: ${CI_PROJECT_NAME}__${CI_JOB_NAME}__${ARTIFACT_VERSION}
 
 .ci_rules:
@@ -72,11 +75,17 @@ unit-tests-and-docs:
     - apk add --no-cache rsvg-convert imagemagick font-liberation libwebp-tools
   script:
     - uv sync --locked
+    - uv run pytest --junitxml=docs/generated/coverage/junit.xml --cov-report=term --cov-report=xml:docs/generated/coverage/cobertura.xml
     - ./gen/genall.sh
   artifacts:
     name: ${ARTIFACT_NAME}
     paths:
       - docs
+    reports:
+      junit: docs/generated/coverage/junit.xml
+      coverage_report:
+        coverage_format: cobertura
+        path: docs/generated/coverage/cobertura.xml
   rules:
     - !reference [.ci_rules, rules]
     - !reference [.ci_artifact_version, rules]
